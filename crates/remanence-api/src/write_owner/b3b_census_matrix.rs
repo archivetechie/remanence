@@ -765,6 +765,7 @@ fn run_cell(
     if path == PathKind::Readiness {
         let registry = crate::operations::OperationRegistry::default();
         let handle = registry.register(operation_id, "media_readiness_wait");
+        let transitions_before = readiness_transition_rows(index.path(), operation_id).len();
         let poll = crate::write_owner::readiness::poll_drive_media_readiness(
             &mut index,
             &mut drive,
@@ -807,7 +808,7 @@ fn run_cell(
             assert_eq!(outcome.completion, Completion::Unknown, "{label}");
         }
         assert!(
-            !readiness_transition_rows(index.path(), operation_id).is_empty(),
+            readiness_transition_rows(index.path(), operation_id).len() > transitions_before,
             "{label}: no persisted wait decision"
         );
         assert_counts(*commands.lock().unwrap(), before, dispatches, extra, label);
