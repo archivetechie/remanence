@@ -139,13 +139,14 @@ impl B7rLibraryFault {
     }
 
     fn arm(&self, operation: b7lib::Id) {
+        let tail = self.tail.lock().unwrap();
         let frames = self.frames.lock().unwrap();
         let (record, receipt) = frames.last().unwrap();
         let started = record.operation_recorded().unwrap();
         assert_eq!(started.operation, operation);
         assert_eq!(started.kind, b7lib::OperationKind::TapeCloseout);
         assert!(matches!(started.event, b7lib::OperationEvent::Started(_)));
-        assert_eq!(self.tail.lock().unwrap().0, receipt.sequence);
+        assert_eq!(tail.0, receipt.sequence);
         *self.target.lock().unwrap() = Some((
             operation,
             b7lib::DecisionRef {
@@ -1630,6 +1631,18 @@ async fn b7_fix2_operator_wake_order_and_worker_early_failure_audit() {
         panic!("early worker Failed")
     };
     assert_eq!(failure.summary.as_str(), error.message());
+    assert_eq!(
+        records
+            .iter()
+            .filter(
+                |(record, _)| record.operation_recorded().is_some_and(|operation| {
+                    operation.operation == started.operation
+                        && matches!(operation.event, b7lib::OperationEvent::Started(_))
+                })
+            )
+            .count(),
+        1
+    );
     let fault = B7rLibraryFault::new(released.manifest.library_uuid(), &early_replay);
     let library_dir = released.manifest.library_root().to_path_buf();
     let (root, state) = released.reopen().unwrap();
