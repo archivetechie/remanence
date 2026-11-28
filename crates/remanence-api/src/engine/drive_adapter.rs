@@ -493,7 +493,7 @@ fn mount_error(error: crate::MountError) -> ActorFailure {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 fn pinned_error(error: crate::pool_write::PinnedTapeError) -> ActorFailure {
     let capacity = match &error {

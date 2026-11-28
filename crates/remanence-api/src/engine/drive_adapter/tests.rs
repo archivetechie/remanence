@@ -16,7 +16,7 @@ const SERIAL: &str = "STEP1-MOUNTED";
 // This is only passed to the injected transport, never opened as a device.
 const DEVICE: &str = "/virtual/step1-drive";
 
-struct Transport {
+pub(crate) struct Transport {
     inner: ModelTransport,
     commands: Arc<Mutex<Vec<Vec<u8>>>>,
     fault: Arc<Mutex<Option<u8>>>,
@@ -268,7 +268,7 @@ impl SgTransport for Transport {
         self.inner.set_timeout_for(class);
     }
 }
-struct Fixture {
+pub(crate) struct Fixture {
     root: tempfile::TempDir,
     world: SharedVirtualWorld,
     commands: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -291,7 +291,7 @@ impl Fixture {
     }
     /// This fixture's physical Bootstrap and delimiter are already complete.
     /// Publish that actual fact for fault tests which begin after initialization.
-    fn initialized(parity: bool) -> (Self, StateHandle) {
+    pub(crate) fn initialized(parity: bool) -> (Self, StateHandle) {
         let (fixture, state) = Self::new(parity);
         fixture.publish_initialized(&state, parity);
         (fixture, state)
@@ -424,7 +424,7 @@ tape_catalog_dir = "{0}/cache"
             state,
         )
     }
-    fn reopen(&self) -> std::result::Result<StateHandle, remanence_state::StateError> {
+    pub(crate) fn reopen(&self) -> std::result::Result<StateHandle, remanence_state::StateError> {
         StateHandle::open_with_config(
             remanence_state::StatePaths::from_config(
                 self.root.path().join("config.toml"),
@@ -433,7 +433,7 @@ tape_catalog_dir = "{0}/cache"
             self.config.clone(),
         )
     }
-    fn owner(&self, state: StateHandle) -> MountedDrive {
+    pub(crate) fn owner(&self, state: StateHandle) -> MountedDrive {
         self.owner_with_recovery_observer(state, false)
     }
     fn owner_with_recovery_observer(
@@ -476,7 +476,7 @@ tape_catalog_dir = "{0}/cache"
         }
         owner
     }
-    fn request(&self, name: &str) -> crate::WriteObjectToPoolRequest {
+    pub(crate) fn request(&self, name: &str) -> crate::WriteObjectToPoolRequest {
         let path = self.root.path().join(name);
         std::fs::write(&path, name.as_bytes()).unwrap();
         crate::WriteObjectToPoolRequest {
