@@ -5419,7 +5419,7 @@ fn test_changer_library(serial: &str) -> Library {
 }
 
 #[cfg(target_os = "linux")]
-fn open_test_drive_with_tur_script(
+pub(crate) fn open_test_drive_with_tur_script(
     library_serial: &str,
     tur_senses: Vec<Option<Vec<u8>>>,
 ) -> (DriveHandle, RecordingLog) {
@@ -5550,7 +5550,7 @@ impl<T: SgTransport> SgTransport for TurScriptTransport<T> {
 }
 
 #[cfg(target_os = "linux")]
-fn readiness_fixed_sense(key: u8, asc: u8, ascq: u8) -> Vec<u8> {
+pub(crate) fn readiness_fixed_sense(key: u8, asc: u8, ascq: u8) -> Vec<u8> {
     let mut sense = vec![0u8; 32];
     sense[0] = 0x70;
     sense[2] = key & 0x0f;
