@@ -1,7 +1,25 @@
 //! B9 review regressions through real actors, admission, and model-only media.
-use super::b6b_fix_tests::{native_records_in, selection};
+use super::b6b_fix_tests::native_records_in;
 use super::*;
 use remanence_state::tape_log::Record as NativeRecord;
+
+/// Leave the bound native log without an owner or a cached observation.
+pub(super) fn b9r_cold_cut(state: &crate::ApiState, recovery: bool) {
+    let authority = TapeAuthority::open(
+        state.checkpoint_journal_dir.as_ref(),
+        TAPE,
+        state.index_path.as_ref(),
+    )
+    .unwrap();
+    let lease = if recovery {
+        authority.acquire_exclusive_for_terminal_recovery()
+    } else {
+        authority.acquire_exclusive()
+    }
+    .unwrap();
+    drop(lease);
+    assert_eq!(authority.observation_replay_count(), 0);
+}
 
 /// Open through the dispatch loop so actor ownership participates in every assertion.
 async fn live_actor(root: &DurabilityRoot) -> (crate::ApiState, DrivePool, Uuid) {
@@ -137,9 +155,10 @@ async fn b9_fix_live_session_refuses_robotics_and_health_promptly() {
 #[tokio::test]
 async fn b9_fix_cold_preparation_leaves_other_rpc_and_shutdown_admissible() {
     use crate::pb::catalog_server::Catalog;
-    let root = tempfile::tempdir().unwrap();
-    let world = super::b7_tests::due_tape(root.path()).await;
-    let mut state = super::b7_tests::state(root.path());
+    let mut root = DurabilityRoot::new(BARCODE, true);
+    let world = model_world(BARCODE, true);
+    typed_due_tape(&root, world.clone()).await;
+    let mut state = root.api_state();
     state.library_snapshot = Some(library_snapshot_cell(
         world.lock().unwrap().library_snapshot(),
     ));
@@ -153,27 +172,23 @@ async fn b9_fix_cold_preparation_leaves_other_rpc_and_shutdown_admissible() {
     );
     state.drive_pool = Some(pool.clone());
     let other = [0xe1; 16];
-    {
-        let mut index = state.catalog.write_handle();
-        if let Some(pool) = &state.drive_pool {
-            index.set_readiness_observer(pool.readiness_wake.clone());
-        }
-        index
-    }
-    .provision_tape(ProvisionTapeInput {
-        tape_uuid: other,
-        voltag: "OTHER".into(),
-        block_size: BLOCK,
-        parity: ParityConfig::None,
-        force: false,
-    })
-    .unwrap();
-    // A distinct log path has no warm observer cache from fixture construction.
-    let cold = root.path().join("cold");
-    std::fs::create_dir(&cold).unwrap();
-    let name = format!("{}.remtape", Uuid::from_bytes(TAPE).simple());
-    std::fs::copy(state.checkpoint_journal_dir.join(&name), cold.join(&name)).unwrap();
-    state.checkpoint_journal_dir = Arc::new(cold);
+    root.state
+        .provision_tape_with_media(
+            ProvisionTapeInput {
+                tape_uuid: other,
+                voltag: "OTHER".into(),
+                block_size: BLOCK,
+                parity: ParityConfig::None,
+                force: false,
+            },
+            remanence_state::LabelProvenance::Operator,
+            Some(MediaObservation {
+                generation: LtoGen::Lto9,
+                source: GenerationSource::Operator,
+            }),
+        )
+        .unwrap();
+    b9r_cold_cut(&state, false);
     let authority = TapeAuthority::open(
         state.checkpoint_journal_dir.as_ref(),
         TAPE,
@@ -244,10 +259,13 @@ async fn b9_fix_cold_preparation_leaves_other_rpc_and_shutdown_admissible() {
 #[tokio::test]
 async fn b4b2c_shutdown_before_manual_reconciliation_preserves_native_log() {
     for accepted in [false, true] {
-        let root = tempfile::tempdir().unwrap();
-        let world = setup(root.path());
-        let selected = selection(root.path(), &world, false);
-        let mut state = super::b7_tests::state(root.path());
+        let root = DurabilityRoot::new(BARCODE, false);
+        let world = model_world(BARCODE, false);
+        let selected = SelectedTape {
+            parity_config: ParityConfig::None,
+            ..selected()
+        };
+        let mut state = root.api_state();
         state.library_snapshot = Some(library_snapshot_cell(
             world.lock().unwrap().library_snapshot(),
         ));
@@ -261,9 +279,22 @@ async fn b4b2c_shutdown_before_manual_reconciliation_preserves_native_log() {
         );
         state.drive_pool = Some(pool.clone());
         std::fs::create_dir_all(state.checkpoint_journal_dir.as_ref()).unwrap();
-        let mut index = state.catalog.write_handle();
+        let index = state.catalog.write_handle();
+        let operation = root
+            .state
+            .library_runtime()
+            .begin_manual_finalization(
+                remanence_state::library_log::Accepted {
+                    actor_fingerprint: "b4b2c".into(),
+                    idempotency_key: Some(*Uuid::from_u128(0xb4b2c2).as_bytes()),
+                    request_fingerprint: [0x2c; 32],
+                    subject: Some(Uuid::from_bytes(TAPE).to_string().as_str().into()),
+                },
+                AuditActor::System,
+            )
+            .unwrap();
         let request = ManualFinalizeTapeActorRequest {
-            candidate_operation_id: Uuid::from_u128(0xb4b2c1),
+            candidate_operation_id: Uuid::from_bytes(operation),
             actor: AuditActor::System,
             actor_fingerprint: "b4b2c".into(),
             idempotency_key: Uuid::from_u128(0xb4b2c2),
@@ -316,43 +347,37 @@ async fn b4b2c_shutdown_before_manual_reconciliation_preserves_native_log() {
         drop(source);
         writer.begin_finalization(&intent).unwrap();
         if accepted {
-            // Crash cut: the DB transaction committed; the native preparation
-            // still needs its acceptance append on the next recovery attempt.
-            index
-                .accept_manual_terminal_finalization_with(
-                    remanence_state::ManualTerminalFinalizationAcceptanceInput {
-                        tape_uuid: TAPE,
-                        expected_pool_id: request.expected_pool_id.clone(),
-                        expected_assignment_generation: request.assignment_generation,
-                        actor_fingerprint: request.actor_fingerprint.clone(),
-                        operation_kind: FINALIZE_TAPE_OPERATION_KIND.into(),
-                        idempotency_key: request.idempotency_key,
+            // The library acceptance is durable; the native Prepared still awaits reconciliation.
+            let snapshot = writer.freeze().unwrap();
+            let runtime = root.state.library_runtime();
+            let at = runtime
+                .manual_prepared_reference(&snapshot, operation)
+                .unwrap();
+            let acceptance = runtime
+                .accept_manual_finalization(
+                    &snapshot,
+                    remanence_state::library_log::ManualFinalizationAccepted {
+                        at,
+                        operation,
+                        actor_fingerprint: request.actor_fingerprint.as_str().into(),
+                        idempotency_key: *request.idempotency_key.as_bytes(),
                         request_fingerprint: request.request_fingerprint,
-                        operation_id: request.candidate_operation_id,
-                        projection: remanence_state::TerminalFinalizationProjectionInput {
-                            tape_uuid: TAPE,
-                            trigger: intent.trigger,
-                            operation_id: Some(request.candidate_operation_id),
-                            progress: intent.progress,
-                            edition_digest: intent.edition_digest,
-                            layout_digest: intent.layout.layout_digest,
-                            outcome: remanence_state::TerminalFinalizationOutcome::InProgress,
-                            updated_at_utc: None,
-                        },
+                        assignment_generation: request.assignment_generation,
                     },
-                    || Ok(()),
+                    request.actor.clone(),
                 )
                 .unwrap();
+            assert_eq!(
+                acceptance.status,
+                remanence_state::library_runtime::terminal::ManualAcceptanceStatus::Applied
+            );
         }
         drop(writer);
         drop(index);
-        let cold = root.path().join("cold");
-        std::fs::create_dir(&cold).unwrap();
         let name = format!("{}.remtape", Uuid::from_bytes(TAPE).simple());
-        std::fs::copy(state.checkpoint_journal_dir.join(&name), cold.join(&name)).unwrap();
-        state.checkpoint_journal_dir = Arc::new(cold);
         let path = state.checkpoint_journal_dir.join(&name);
         let before = std::fs::read(&path).unwrap();
+        b9r_cold_cut(&state, true);
         let authority = TapeAuthority::open(
             state.checkpoint_journal_dir.as_ref(),
             TAPE,

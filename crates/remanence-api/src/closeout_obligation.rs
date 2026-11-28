@@ -1397,13 +1397,39 @@ mod fix_tests {
         }
     }
 
+    /// Open a threaded model cartridge at the readiness seed's own endpoint.
+    fn readiness_model_library() -> remanence_library::LibraryHandle {
+        use remanence_chaos::model::{ModelTransport, VirtualTape, VirtualWorld};
+        use std::sync::Arc;
+        let mut world = VirtualWorld::single_drive("model", 1, "DRV-TEST", 0x400, 1);
+        world.put_tape_in_drive(1, "TAPE", None, VirtualTape::default());
+        let world = Arc::new(Mutex::new(world));
+        let library = world.lock().unwrap().library_snapshot();
+        library
+            .open_with(
+                &remanence_library::StaticAllowlist::new(["model"]),
+                move |path| {
+                    let role = world.lock().unwrap().role_for_path(path).unwrap();
+                    Ok(Box::new(ModelTransport::new(world.clone(), role)))
+                },
+            )
+            .unwrap()
+    }
+
     #[test]
     fn b7_fix2_readiness_clearance_wakes_only_affected_tape() {
-        let root = tempfile::tempdir().unwrap();
-        let mut index = remanence_state::projector::open(root.path().join("state.sqlite"))
-            .map(|catalog| catalog.write_handle())
-            .unwrap();
-        let id = Uuid::new_v4();
+        let typed = crate::tests::TypedRoot::open();
+        let mut index = typed.catalog().write_handle();
+        let id = Uuid::from_bytes(
+            index
+                .library_runtime()
+                .unwrap()
+                .start_owned_operation(
+                    remanence_state::library_log::OperationKind::MediaReadinessWait,
+                    remanence_state::AuditActor::System,
+                )
+                .unwrap(),
+        );
         index
             .record_media_readiness_operation(remanence_state::MediaReadinessOperationInput {
                 operation_id: id,
@@ -1415,20 +1441,16 @@ mod fix_tests {
                 barcode: Some("TAPE".into()),
                 source_slot: None,
                 media_generation: Some(9),
-                media_family: None,
-                phase: "poll".into(),
+                media_family: Some(remanence_state::LtoGen::Lto9),
+                phase: "readiness_poll".into(),
                 state: "becoming_ready".into(),
                 dirty_scope: Some("drive".into()),
                 deadline_at_utc: None,
                 evidence_path: None,
             })
             .unwrap();
-        let state = ApiState::new({
-            let index = index;
-            let catalog = remanence_state::projector::open(index.path()).unwrap();
-            drop(index);
-            catalog
-        });
+        drop(index);
+        let state = typed.api_state();
         let key = ([0xf3; 16], 1);
         let other = ([0xf4; 16], 1);
         for key in [key, other] {
@@ -1442,6 +1464,11 @@ mod fix_tests {
         assert_eq!(state.closeout_work.claim(Instant::now(), false), vec![key]);
         // Clearance can precede publication of the refusal: polling the typed
         // operation after failure must still remember it.
+        let mut library = readiness_model_library();
+        let mut drive = library
+            .open_drive(1, &remanence_library::StaticAllowlist::new(["model"]))
+            .unwrap();
+        let probe = drive.probe_media_readiness(remanence_library::MediaFamily::Lto9OrLater);
         {
             let mut index = state.catalog.write_handle();
             if let Some(pool) = &state.drive_pool {
@@ -1450,7 +1477,7 @@ mod fix_tests {
             index
         }
         .record_media_readiness_transition(remanence_state::MediaReadinessTransitionInput {
-            completion_evidence: None,
+            completion_evidence: Some((&probe.outcome().evidence).into()),
             operation_id: id,
             phase: None,
             state: "ready".into(),

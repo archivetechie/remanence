@@ -695,22 +695,8 @@ fn run_cell(
     let (mut drive, commands, _admission) = open_cell(command, completion, path);
     let _context = drive.scoped_outcome_context(context(path, command));
     let typed = crate::tests::TypedRoot::open_with_tapes(&[([93; 16], "MATRIX93L9")]);
-    // The readiness cells record an operation naming a drive serial, which the typed runtime
-    // accepts only for a drive its library log has observed; `TypedRoot` observes none. Those
-    // cells touch no fence and no tape, so they keep a plain catalog; every other cell runs over
-    // the typed root. The plain catalog takes the fixture-only SQL readiness arm
-    // (`#[cfg(any(test, feature = "fixtures"))]`): production refuses that arm without a runtime
-    // ("readiness requires shared LibraryAuthority", `remanence-state/src/projector/handle.rs`).
-    // So these cells do not prove typed readiness persistence; converting them waits for a typed
-    // fixture that observes a drive.
-    let legacy_root = tempfile::tempdir().unwrap();
-    let mut index = if path == PathKind::Readiness {
-        remanence_state::projector::open(legacy_root.path().join("state.sqlite"))
-            .map(|catalog| catalog.write_handle())
-            .unwrap()
-    } else {
-        typed.catalog().write_handle()
-    };
+    // Every cell reads the typed projection; readiness owns a source operation on its drive.
+    let mut index = typed.catalog().write_handle();
     let world = Arc::new(Mutex::new(VirtualWorld::single_drive(
         "C9", 0x100, "C9D", 0x400, 1,
     )));
@@ -741,10 +727,40 @@ fn run_cell(
                 direct_replay_fault: None,
             });
     }
-    let operation_id = Uuid::new_v4();
-    if path == PathKind::Readiness {
-        record_unthreaded_readiness_operation(&mut index, "C9", operation_id);
-    }
+    let operation_id = if path == PathKind::Readiness {
+        let runtime = index.library_runtime().unwrap();
+        drive.set_motion_authority(Arc::new(runtime.clone()));
+        let id = Uuid::from_bytes(
+            runtime
+                .start_owned_operation(
+                    remanence_state::library_log::OperationKind::MediaReadinessWait,
+                    AuditActor::System,
+                )
+                .unwrap(),
+        );
+        index
+            .record_media_readiness_operation(remanence_state::MediaReadinessOperationInput {
+                operation_id: id,
+                run_id: None,
+                endpoint: drive.endpoint().durable_key().unwrap().clone(),
+                changer_sg: None,
+                drive_sg: None,
+                drive_serial: Some("C9A".into()),
+                barcode: None,
+                source_slot: None,
+                media_generation: Some(9),
+                media_family: Some(LtoGen::Lto9),
+                phase: "readiness_poll".into(),
+                state: "planned".into(),
+                dirty_scope: Some("drive+tape".into()),
+                deadline_at_utc: None,
+                evidence_path: None,
+            })
+            .unwrap();
+        id
+    } else {
+        Uuid::new_v4()
+    };
     let before = (*commands.lock().unwrap(), census::total());
     if path == PathKind::Readiness {
         let registry = crate::operations::OperationRegistry::default();
@@ -762,7 +778,7 @@ fn run_cell(
                     poll_interval: std::time::Duration::ZERO,
                 },
                 cartridge_in_drive: true,
-                phase: "census",
+                phase: "readiness_poll",
             },
             &handle,
         )

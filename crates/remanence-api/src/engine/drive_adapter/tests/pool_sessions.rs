@@ -5,7 +5,6 @@ use crate::pool_write::*;
 use remanence_parity::{ParityScheme, SchemeId, TapeFileKind, TapeReportPublisher};
 use remanence_state::authority::row_fixtures::RowAuthority as TapeRowAuthority;
 use remanence_state::authority::TapeAuthorityView;
-use remanence_state::AuditSink as _;
 use remanence_state::{TapeAuthority, TerminalFinalizationProgress};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -464,10 +463,90 @@ fn batch_of_one_core_journals_tape_for_later_daemon_admission() {
     );
 }
 
+/// Read complete host history against the bound native tape and expected provisioned geometry.
+fn checked_received_terminal(
+    library_dir: &Path,
+    tape_dir: &Path,
+    sqlite_path: &Path,
+    library_uuid: [u8; 16],
+    expected_parity: Option<&remanence_state::library_log::ParityScheme>,
+    segments: &mut std::collections::BTreeMap<String, Vec<u8>>,
+) -> (
+    remanence_state::library_log::store::Replay,
+    Vec<(
+        remanence_state::library_log::Record,
+        remanence_state::library_log::store::Receipt,
+    )>,
+) {
+    use remanence_state::library_log::{native_view::NativeTapeView, store, Tag};
+    let entries = TapeAuthority::list_entries(tape_dir).unwrap();
+    assert_eq!(
+        entries,
+        vec![tape_dir.join(format!("{}.remtape", uuid::Uuid::from_bytes(UUID).simple()))]
+    );
+    let mut native = std::fs::File::open(&entries[0]).unwrap();
+    remanence_state::tape_log::store::Header::decode(&mut native, UUID).unwrap();
+    let view = NativeTapeView::probe(tape_dir, sqlite_path).unwrap();
+    let mut received = Vec::new();
+    let replay = store::replay_observed_with_received(
+        library_dir,
+        library_uuid,
+        &view,
+        &mut |_| Ok(()),
+        &mut |record, receipt| {
+            received.push((record.clone(), receipt.clone()));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(replay.refusal.is_none(), "{:?}", replay.refusal);
+    assert!(replay.fold.pending.is_empty());
+    assert!(!replay.segments.is_empty());
+    assert!(received
+        .iter()
+        .any(|(record, _)| record.reprovision().is_some_and(|provision| {
+            provision.tape.uuid == UUID
+                && provision.label.as_ref().map(|label| label.as_str()) == Some("HAND")
+                && provision.medium.record_size == 262144
+                && provision.parity_scheme.as_ref() == expected_parity
+        })));
+    assert!(received
+        .iter()
+        .all(|(record, _)| record.tag() != Tag::RecoveryRecorded));
+    *segments = replay
+        .segments
+        .iter()
+        .map(|segment| {
+            assert!(matches!(
+                segment.tail,
+                remanence_state::log_frame::Tail::Complete
+            ));
+            let bytes = std::fs::read(library_dir.join(&segment.name)).unwrap();
+            assert_eq!(segment.through, bytes.len() as u64);
+            (segment.name.clone(), bytes)
+        })
+        .collect();
+    (replay, received)
+}
+
 #[test]
 fn watermark_seal_journals_exact_terminal_authority_and_host_suffix() {
     for parity_enabled in [false, true] {
         let (mut f, state) = Fixture::new(parity_enabled);
+        let library_uuid = state.library_runtime().manifest().library_uuid();
+        let library_dir = state
+            .library_runtime()
+            .manifest()
+            .library_root()
+            .to_path_buf();
+        let tape_dir = state.library_runtime().manifest().tape_root().to_path_buf();
+        let sqlite_path = state.paths().sqlite_path.clone();
+        let expected_parity = parity_enabled.then(|| remanence_state::library_log::ParityScheme {
+            id: "mounted".into(),
+            data_blocks_per_stripe: 4,
+            parity_blocks_per_stripe: 2,
+            stripes_per_neighborhood: 2,
+        });
         drop(state);
         f.config.tape_pools[0].capacity_cap_bytes = Some(3 * 1024 * 1024 * 1024);
         f.config.tape_pools[0].watermark_low = 0.000001;
@@ -530,27 +609,33 @@ fn watermark_seal_journals_exact_terminal_authority_and_host_suffix() {
             assert!(actor.open_session("default").is_err());
         }
         actor.finish().unwrap();
+        let mut prefix_segments = std::collections::BTreeMap::new();
+        let (before, prefix) = checked_received_terminal(
+            &library_dir,
+            &tape_dir,
+            &sqlite_path,
+            library_uuid,
+            expected_parity.as_ref(),
+            &mut prefix_segments,
+        );
         let state = f.reopen().unwrap();
-        let session_id = uuid::Uuid::from_u128(0x9901);
-        remanence_state::FileAuditLog::open(&state.paths().audit_dir, true)
-            .unwrap()
-            .append(remanence_state::AuditEventRecord {
-                actor: remanence_state::AuditActor::System,
-                source_layer: remanence_state::SourceLayer::Layer5,
-                operation_id: None,
-                session_id: Some(session_id),
-                idempotency_key: None,
-                event: AuditEvent::SessionOpened,
-                subject: remanence_state::AuditSubject {
-                    kind: "write".into(),
-                    id: Some(session_id.to_string()),
-                },
-                detail: std::collections::BTreeMap::from([(
-                    "session_kind".into(),
-                    ciborium::Value::Text("write".into()),
-                )]),
-            })
+        let operation = state
+            .library_runtime()
+            .start_owned_operation(
+                remanence_state::library_log::OperationKind::TapeCloseout,
+                remanence_state::AuditActor::System,
+            )
             .unwrap();
+        drop(state);
+        let mut segments = std::collections::BTreeMap::new();
+        let (after, received) = checked_received_terminal(
+            &library_dir,
+            &tape_dir,
+            &sqlite_path,
+            library_uuid,
+            expected_parity.as_ref(),
+            &mut segments,
+        );
         crate::tests::assert_one_native_seal(&f.config.journal.dir.join("tapes"), UUID);
         let audit = FileAuditLog::replay(&f.config.audit.dir).unwrap();
         assert_eq!(
@@ -562,10 +647,33 @@ fn watermark_seal_journals_exact_terminal_authority_and_host_suffix() {
             0
         );
         assert!(audit.windows(2).all(|p| p[1].sequence == p[0].sequence + 1));
+        // The source Started suffix now proves host-writer continuity after terminal completion.
+        assert_eq!(received.len(), prefix.len() + 1);
+        assert_eq!(&received[..prefix.len()], prefix.as_slice());
+        for (name, bytes) in prefix_segments {
+            assert!(segments.get(&name).unwrap().starts_with(&bytes));
+        }
+        let (record, receipt) = received.last().unwrap();
+        let started = record.operation_recorded().unwrap();
+        assert_eq!(started.operation, operation);
         assert_eq!(
-            audit.last().map(|r| &r.event),
-            Some(&AuditEvent::SessionOpened)
+            started.kind,
+            remanence_state::library_log::OperationKind::TapeCloseout
         );
+        assert_eq!(started.previous, None);
+        assert!(matches!(
+            started.event,
+            remanence_state::library_log::OperationEvent::Started(_)
+        ));
+        assert_eq!(record.envelope.actor, remanence_state::AuditActor::System);
+        assert_eq!(
+            record.envelope.source_layer,
+            remanence_state::SourceLayer::Layer5
+        );
+        assert_eq!(record.envelope.operation_id, Some(operation));
+        assert_eq!(record.envelope.session_id, None);
+        assert_eq!(receipt.sequence, before.last_sequence + 1);
+        assert_eq!(after.last_sequence, receipt.sequence);
     }
 }
 
