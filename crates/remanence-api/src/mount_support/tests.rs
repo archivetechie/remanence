@@ -1265,7 +1265,7 @@ fn ephemeral_open_and_mount_leave_all_durable_authority_unchanged() {
     let mut backend = backend(&mut state, &world, &root.path().join("locks"), fault()).unwrap();
     let mounted = backend.mount(target()).unwrap();
     backend.release(mounted);
-    seed_open_session(
+    seed_native_open_session(
         &mut state,
         remanence_library::DriveKey::new("LIB", 0x100),
         [0x44; 16],
@@ -1391,6 +1391,69 @@ fn catalogless_manifest_named_members_use_a_disjoint_payload_namespace() {
     }
 }
 
+/// Seed an unresolved native write session and refresh its typed projection.
+fn seed_native_open_session(
+    state: &mut StateHandle,
+    endpoint: remanence_library::DriveKey,
+    tape: TapeUuid,
+) -> uuid::Uuid {
+    use remanence_state::authority::TapeAuthorityView as _;
+    let id = uuid::Uuid::new_v4();
+    state.catch_up_authority_projection().unwrap();
+    state
+        .provision_tape_with_media(
+            remanence_state::ProvisionTapeInput {
+                tape_uuid: tape,
+                voltag: "LIBRARY".into(),
+                block_size: BLOCK,
+                parity: crate::ParityConfig::None,
+                force: false,
+            },
+            remanence_state::LabelProvenance::Operator,
+            Some(remanence_state::MediaObservation {
+                generation: LtoGen::Lto9,
+                source: GenerationSource::Operator,
+            }),
+        )
+        .unwrap();
+    let authority = remanence_state::TapeAuthority::open(
+        state.paths().journal_dir.join("tapes"),
+        tape,
+        &state.paths().sqlite_path,
+    )
+    .unwrap();
+    let mut lease = authority.acquire_exclusive().unwrap();
+    lease
+        .publish_initialized(
+            BLOCK,
+            None,
+            remanence_state::tape_log::CommitCursor {
+                partition: 0,
+                lba: 2,
+            },
+        )
+        .unwrap();
+    lease
+        .open_session(
+            *id.as_bytes(),
+            "2026-11-02T00:00:00Z".into(),
+            remanence_state::tape_log::SessionDrive {
+                serial: "DRV-TEST".into(),
+                vendor: None,
+                product: None,
+                endpoint: (&endpoint).into(),
+                drive_uuid: None,
+            },
+        )
+        .unwrap();
+    drop(lease);
+    let snapshot = authority.freeze().unwrap();
+    state.library_runtime().refresh_native(&snapshot).unwrap();
+    state.library_runtime().catch_up().unwrap();
+    id
+}
+
+#[allow(dead_code)]
 fn seed_open_session(
     state: &mut StateHandle,
     endpoint: remanence_library::DriveKey,

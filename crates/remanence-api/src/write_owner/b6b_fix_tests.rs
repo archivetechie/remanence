@@ -311,6 +311,7 @@ pub(super) fn native_records_in(directory: &Path) -> Vec<NativeRecord> {
 }
 
 /// Keep the media bootstrap and selected geometry identical for both policies.
+#[allow(dead_code)]
 pub(super) fn selection(
     root: &Path,
     world: &Arc<Mutex<VirtualWorld>>,

@@ -231,18 +231,11 @@ async fn b9_closeout_authorizes_operation_control_roles() {
 /// A cold observer waiting on the native lock must leave a single runtime worker free.
 #[tokio::test(flavor = "current_thread")]
 async fn b9_cold_observation_lock_does_not_block_runtime() {
-    let root = tempfile::tempdir().unwrap();
-    super::b7_tests::due_tape(root.path()).await;
-    let mut state = super::b7_tests::state(root.path());
-    let cold = root.path().join("cold");
-    std::fs::create_dir(&cold).unwrap();
-    let name = format!("{}.remtape", Uuid::from_bytes(TAPE).simple());
-    std::fs::copy(
-        root.path().join("journals/tapes").join(&name),
-        cold.join(&name),
-    )
-    .unwrap();
-    state.checkpoint_journal_dir = Arc::new(cold);
+    let root = DurabilityRoot::new(BARCODE, true);
+    let world = model_world(BARCODE, true);
+    typed_due_tape(&root, world).await;
+    let state = root.api_state();
+    super::b9_fix_tests::b9r_cold_cut(&state, false);
     let authority = TapeAuthority::open(
         state.checkpoint_journal_dir.as_ref(),
         TAPE,

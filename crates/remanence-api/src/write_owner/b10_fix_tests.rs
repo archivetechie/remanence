@@ -46,6 +46,7 @@ fn seat_tape(world: &Arc<Mutex<VirtualWorld>>, id: TapeUuid, label: &str, bay: u
 }
 
 /// Start real actors with shared lifecycle maps, leaving worker startup explicit.
+#[allow(dead_code)]
 fn actor_state(
     root: &Path,
     world: Arc<Mutex<VirtualWorld>>,
@@ -430,6 +431,7 @@ async fn b10_fix_fill_oldest_ignores_unrelated_worker_recency() {
 }
 
 /// A complete uncommitted Object remains after a simulated process crash.
+#[allow(dead_code)]
 async fn crash_tail(root: &Path) -> Arc<Mutex<VirtualWorld>> {
     let world = setup(root);
     let lifecycle = DrivePoolLifecycle::default();
@@ -557,13 +559,132 @@ async fn b10_fix_parked_crash_tail_uses_other_tape_and_preserves_refusal() {
     }
 }
 
+/// Preserve an assigned writer's committed prefix and physical suffix at its crash cut.
+async fn b10r_assigned_crash_tail(
+    root: DurabilityRoot,
+    world: Arc<Mutex<VirtualWorld>>,
+) -> DurabilityRoot {
+    let lifecycle = DrivePoolLifecycle::default();
+    let (tx, opened, thread) = root
+        .writer(open_model_library(world), selected(), |cfg, _| {
+            cfg.lifecycle = Some(lifecycle.clone());
+        })
+        .await;
+    let id = opened.unwrap();
+    append_actor_test_file(
+        &tx,
+        id,
+        root.path().join("committed"),
+        "committed",
+        "committed",
+        b"committed",
+    )
+    .await;
+    let (reply, received) = oneshot::channel();
+    tx.send(DriveCommand::Checkpoint {
+        session_id: id,
+        trigger: CheckpointTrigger::Explicit,
+        expected_batch_id: None,
+        reply: Some(reply),
+    })
+    .await
+    .unwrap();
+    received.await.unwrap().unwrap();
+    append_actor_test_file(
+        &tx,
+        id,
+        root.path().join("foreign"),
+        "foreign",
+        "foreign",
+        b"complete crash tail",
+    )
+    .await;
+    lifecycle
+        .shutdown_deadline
+        .set(std::time::Instant::now())
+        .unwrap();
+    lifecycle.shutting_down.store(true, Ordering::SeqCst);
+    // Preserve the idle actor's projection, including its committed WAL, before Abort.
+    let paths = root.state.paths().clone();
+    let config = root.state.config().clone();
+    let mut catalog_image = Vec::new();
+    for suffix in ["", "-wal"] {
+        let path = PathBuf::from(format!("{}{suffix}", paths.sqlite_path.display()));
+        match std::fs::read(&path) {
+            Ok(bytes) => catalog_image.push((path, bytes)),
+            Err(error) if suffix == "-wal" && error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => panic!("copy catalog file {}: {error}", path.display()),
+        }
+    }
+    let (reply, received) = oneshot::channel();
+    tx.send(DriveCommand::Abort {
+        session_id: id,
+        reason: None,
+        reply,
+    })
+    .await
+    .unwrap();
+    received.await.unwrap().unwrap();
+    thread.join().unwrap();
+    let name = format!("{}.remtape", Uuid::from_bytes(TAPE).simple());
+    let path = TapeAuthority::list_entries(root.tape_dir())
+        .unwrap()
+        .into_iter()
+        .find(|path| path.file_name().is_some_and(|file| file == name.as_str()))
+        .unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let mut cursor = std::io::Cursor::new(&bytes);
+    remanence_state::tape_log::store::Header::decode(&mut cursor, TAPE).unwrap();
+    let mut decoder = remanence_state::tape_log::codec::Decoder::at(
+        &bytes[cursor.position() as usize..],
+        1,
+        cursor.position(),
+    );
+    let mut cut = None;
+    while let Some(frame) = decoder.next_frame().unwrap() {
+        if matches!(
+            frame.record,
+            remanence_state::tape_log::Record::SessionEnded(_)
+        ) {
+            cut = Some(frame.offset);
+        }
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_len(cut.unwrap())
+        .unwrap();
+    // The crash omitted Abort's native ending and its projection. Reopen the saved pool config.
+    let DurabilityRoot { state, typed } = root;
+    drop(state);
+    for suffix in ["", "-wal", "-shm"] {
+        let path = PathBuf::from(format!("{}{suffix}", paths.sqlite_path.display()));
+        match std::fs::remove_file(&path) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => panic!("remove disposable SQLite file {}: {error}", path.display()),
+        }
+    }
+    for (path, bytes) in catalog_image {
+        std::fs::write(path, bytes).unwrap();
+    }
+    let state = remanence_state::StateHandle::open_with_config(paths, config).unwrap();
+    DurabilityRoot { state, typed }
+}
+
 /// An undiscovered operator refusal also falls through to the other seated tape.
 #[tokio::test]
 async fn b10_fix_pool_reselects_on_operator_admission_refusal() {
-    let root = tempfile::tempdir().unwrap();
-    let world = crash_tail(root.path()).await;
-    add_tape(root.path(), &world, OTHER, "ZZZ002L9", BAY + 1);
-    let state = actor_state(root.path(), world, PoolSelectionPolicyName::CompleteOrFill);
+    let root = DurabilityRoot::with_tapes(
+        &[(TAPE, BARCODE), (OTHER, "ZZZ002L9")],
+        &[TAPE, OTHER],
+        true,
+    );
+    let world = model_world(BARCODE, true);
+    seat_tape(&world, OTHER, "ZZZ002L9", BAY + 1);
+    let root = b10r_assigned_crash_tail(root, world.clone()).await;
+    let state = pooled_actor_state(&root, world, PoolSelectionPolicyName::CompleteOrFill);
     let session = open(&state, None).await.unwrap();
     assert_eq!(session.tape_uuid, Some(OTHER.to_vec()));
     close(&state, &session).await;
