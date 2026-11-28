@@ -1,8 +1,241 @@
 //! Obligation regressions using real native commits and model-only drive I/O.
 use super::*;
 use crate::closeout_obligation::{scan, summary};
+use remanence_state::library_log as b7lib;
+
+/// Release the bound authority while retaining its temporary root and API attachments.
+/// Reopening delegates to the same production root/configuration used by the writer.
+struct B7rRoot {
+    typed: crate::tests::TypedRoot,
+    paths: remanence_state::StatePaths,
+    config: remanence_state::RemConfig,
+    manifest: remanence_state::authority_manifest::AuthorityManifest,
+    library_snapshot: Option<Arc<RwLock<Arc<crate::LibrarySnapshot>>>>,
+    drive_pool: Option<DrivePool>,
+    operations: crate::operations::OperationRegistry,
+}
+
+impl B7rRoot {
+    fn release(root: DurabilityRoot, api: crate::ApiState) -> Self {
+        let paths = root.state.paths().clone();
+        let config = root.state.config().clone();
+        let manifest = root.state.library_runtime().manifest().clone();
+        let library_snapshot = api.library_snapshot.clone();
+        let drive_pool = api.drive_pool.clone();
+        let operations = api.operations.clone();
+        drop(api);
+        let DurabilityRoot { state, mut typed } = root;
+        drop(state);
+        typed.release();
+        Self {
+            typed,
+            paths,
+            config,
+            manifest,
+            library_snapshot,
+            drive_pool,
+            operations,
+        }
+    }
+
+    fn reopen(self) -> Result<(DurabilityRoot, crate::ApiState), remanence_state::StateError> {
+        let state = remanence_state::StateHandle::open_with_config(self.paths, self.config)?;
+        let root = DurabilityRoot {
+            state,
+            typed: self.typed,
+        };
+        let mut api = root.api_state();
+        api.library_snapshot = self.library_snapshot;
+        api.drive_pool = self.drive_pool;
+        api.operations = self.operations;
+        Ok((root, api))
+    }
+}
+
+/// Read the entire received library history with all runtime clones released.
+/// Segment bytes retain the full source, including records outside applied projections.
+fn b7r_received(
+    root: &B7rRoot,
+    segments: &mut BTreeMap<String, Vec<u8>>,
+) -> (
+    b7lib::store::Replay,
+    Vec<(b7lib::Record, b7lib::store::Receipt)>,
+) {
+    let manifest = remanence_state::authority_manifest::AuthorityManifest::preflight(&root.paths)
+        .unwrap()
+        .unwrap();
+    assert_eq!(manifest, root.manifest);
+    let view =
+        b7lib::native_view::NativeTapeView::probe(manifest.tape_root(), &root.paths.sqlite_path)
+            .unwrap();
+    let mut received = Vec::new();
+    let replay = b7lib::store::replay_observed_with_received(
+        manifest.library_root(),
+        manifest.library_uuid(),
+        &view,
+        &mut |_| Ok(()),
+        &mut |record, receipt| {
+            received.push((record.clone(), receipt.clone()));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(
+        replay.refusal.is_none(),
+        "received replay refusal: {:?}",
+        replay.refusal
+    );
+    assert!(replay.fold.pending.is_empty());
+    assert!(received.iter().any(|(record, _)| {
+        record.reprovision().is_some_and(|provision| {
+            provision.tape.uuid == TAPE
+                && provision.tape.incarnation == 1
+                && provision.label.as_ref().map(|label| label.as_str()) == Some(BARCODE)
+                && provision.label_provenance == Some(b7lib::LabelProvenance::Operator)
+                && provision.medium.record_size == BLOCK
+                && provision.parity_scheme.is_some()
+        })
+    }));
+    *segments = replay
+        .segments
+        .iter()
+        .map(|segment| {
+            assert!(matches!(
+                segment.tail,
+                remanence_state::log_frame::Tail::Complete
+            ));
+            assert_eq!(
+                segment.header.as_ref().unwrap().log_uuid,
+                manifest.library_uuid()
+            );
+            let bytes = std::fs::read(manifest.library_root().join(&segment.name)).unwrap();
+            assert_eq!(segment.through, bytes.len() as u64);
+            (segment.name.clone(), bytes)
+        })
+        .collect();
+    (replay, received)
+}
+
+/// Observe candidate frames and refuse exactly the armed terminal append before host effect.
+/// The durable-file wrapper performs all successful host writes and namespace operations.
+#[derive(Clone)]
+struct B7rLibraryFault {
+    library_uuid: b7lib::Id,
+    tail: Arc<Mutex<(u64, b7lib::Hash)>>,
+    frames: Arc<Mutex<Vec<(b7lib::Record, b7lib::store::Receipt)>>>,
+    target: Arc<Mutex<Option<(b7lib::Id, b7lib::DecisionRef)>>>,
+    tripped: Arc<Mutex<Vec<(b7lib::Record, b7lib::store::Receipt)>>>,
+}
+
+impl B7rLibraryFault {
+    fn new(library_uuid: b7lib::Id, replay: &b7lib::store::Replay) -> Self {
+        Self {
+            library_uuid,
+            tail: Arc::new(Mutex::new((replay.last_sequence, replay.terminal_hash))),
+            frames: Default::default(),
+            target: Default::default(),
+            tripped: Default::default(),
+        }
+    }
+
+    fn arm(&self, operation: b7lib::Id) {
+        let frames = self.frames.lock().unwrap();
+        let (record, receipt) = frames.last().unwrap();
+        let started = record.operation_recorded().unwrap();
+        assert_eq!(started.operation, operation);
+        assert_eq!(started.kind, b7lib::OperationKind::TapeCloseout);
+        assert!(matches!(started.event, b7lib::OperationEvent::Started(_)));
+        assert_eq!(self.tail.lock().unwrap().0, receipt.sequence);
+        *self.target.lock().unwrap() = Some((
+            operation,
+            b7lib::DecisionRef {
+                sequence: receipt.sequence,
+                record_uuid: receipt.record_uuid,
+            },
+        ));
+    }
+}
+
+/// Per-handle adapter; successful operations are intentionally effect-free here.
+struct B7rLibraryFaultFile(B7rLibraryFault);
+
+impl remanence_library::durable_file::DurableFile for B7rLibraryFaultFile {
+    fn append(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut tail = self.0.tail.lock().unwrap();
+        if bytes.len() == b7lib::codec::HEADER_LEN as usize {
+            if let Ok(header) = b7lib::codec::Header::decode(&mut &bytes[..], self.0.library_uuid) {
+                assert_eq!(header.first_sequence, tail.0 + 1);
+                assert_eq!(header.previous_segment_hash, tail.1);
+                return Ok(());
+            }
+        }
+        let mut decoder = b7lib::codec::Decoder::at(bytes, tail.0 + 1, 0);
+        let frame = decoder
+            .next_frame()
+            .map_err(std::io::Error::other)?
+            .ok_or_else(|| std::io::Error::other("missing candidate frame"))?;
+        let hash = b7lib::codec::verify(&frame, tail.1).map_err(std::io::Error::other)?;
+        assert_eq!(frame.end, bytes.len() as u64);
+        let receipt = b7lib::store::Receipt {
+            sequence: frame.sequence,
+            record_uuid: frame.record.envelope.record_uuid,
+            record_hash: hash,
+            synced: false,
+        };
+        let candidate = (frame.record, receipt);
+        self.0.frames.lock().unwrap().push(candidate.clone());
+        let mut target = self.0.target.lock().unwrap();
+        if let Some((operation, previous)) = *target {
+            if candidate.0.operation_recorded().is_some_and(|value| {
+                value.operation == operation
+                    && value.kind == b7lib::OperationKind::TapeCloseout
+                    && value.previous == Some(previous)
+                    && matches!(value.event, b7lib::OperationEvent::Failed(_))
+            }) {
+                assert_eq!(candidate.1.sequence, previous.sequence + 1);
+                self.0.tripped.lock().unwrap().push(candidate);
+                *target = None;
+                return Err(std::io::Error::other("injected terminal append failure"));
+            }
+        }
+        *tail = (candidate.1.sequence, hash);
+        Ok(())
+    }
+
+    fn sync(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl remanence_library::durable_file::DurableDirectory for B7rLibraryFault {
+    fn create(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<Box<dyn remanence_library::durable_file::DurableFile>> {
+        self.open(path)
+    }
+    fn open(
+        &self,
+        _: &Path,
+    ) -> std::io::Result<Box<dyn remanence_library::durable_file::DurableFile>> {
+        Ok(Box::new(B7rLibraryFaultFile(self.clone())))
+    }
+    fn rename(&self, _: &Path, _: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn rename_noreplace(&self, _: &Path, _: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn sync(&self, _: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn set_len(&self, _: &Path, _: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Commit a short epoch, then exercise the B6c cutoff to leave durable debt.
+#[allow(dead_code)]
 pub(super) async fn due_tape(root: &Path) -> Arc<Mutex<VirtualWorld>> {
     let world = setup(root);
     let lifecycle = DrivePoolLifecycle::default();
@@ -63,10 +296,11 @@ pub(super) fn state(root: &Path) -> crate::ApiState {
 
 #[tokio::test]
 async fn b7_restart_replays_deadline_and_crash_debt_without_ending_or_mounting() {
-    let root = tempfile::tempdir().unwrap();
-    let world = due_tape(root.path()).await;
+    let root = DurabilityRoot::new(BARCODE, true);
+    let world = model_world(BARCODE, true);
+    typed_due_tape(&root, world.clone()).await;
     let before = world.lock().unwrap().command_log.len();
-    let state = state(root.path());
+    let state = root.api_state();
     scan(&state).unwrap();
     scan(&state).unwrap();
     assert!(state.closeout_work.contains((TAPE, 1)));
@@ -97,13 +331,15 @@ async fn b7_restart_replays_deadline_and_crash_debt_without_ending_or_mounting()
             end = Some(frame.offset);
         }
     }
+    let released = B7rRoot::release(root, state);
     std::fs::OpenOptions::new()
         .write(true)
         .open(&path)
         .unwrap()
         .set_len(end.unwrap())
         .unwrap();
-    let restarted = state_for_crash(root.path());
+    // Startup fences this tape's SQL-ahead cut without synthesizing a native ending.
+    let (_root, restarted) = released.reopen().unwrap();
     scan(&restarted).unwrap();
     assert!(restarted.closeout_work.contains((TAPE, 1)));
     assert!(
@@ -112,6 +348,7 @@ async fn b7_restart_replays_deadline_and_crash_debt_without_ending_or_mounting()
     );
     assert_eq!(world.lock().unwrap().command_log.len(), before);
 }
+#[allow(dead_code)]
 fn state_for_crash(root: &Path) -> crate::ApiState {
     state(root)
 }
@@ -120,11 +357,12 @@ fn state_for_crash(root: &Path) -> crate::ApiState {
 /// suppresses live debt, but startup recreates that debt after SQLite loss.
 #[tokio::test]
 async fn current_empty_rebuild_retired_closeout_debt_exclusion_lost() {
-    let root = tempfile::tempdir().unwrap();
-    let world = due_tape(root.path()).await;
+    let root = DurabilityRoot::new(BARCODE, true);
+    let world = model_world(BARCODE, true);
+    typed_due_tape(&root, world.clone()).await;
     let before_commands = world.lock().unwrap().command_log.len();
-    {
-        let state = state(root.path());
+    let released = {
+        let state = root.api_state();
         scan(&state).unwrap();
         assert!(state.closeout_work.contains((TAPE, 1)));
         {
@@ -141,29 +379,19 @@ async fn current_empty_rebuild_retired_closeout_debt_exclusion_lost() {
         .unwrap();
         scan(&state).unwrap();
         assert!(!state.closeout_work.contains((TAPE, 1)));
-    }
-    std::fs::remove_file(root.path().join("state.sqlite")).unwrap();
-    for name in ["state.sqlite-wal", "state.sqlite-shm"] {
-        match std::fs::remove_file(root.path().join(name)) {
+        B7rRoot::release(root, state)
+    };
+    std::fs::remove_file(&released.paths.sqlite_path).unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let mut path = released.paths.sqlite_path.as_os_str().to_os_string();
+        path.push(suffix);
+        match std::fs::remove_file(path) {
             Ok(()) => (),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => panic!("remove disposable SQLite sidecar: {e}"),
         }
     }
-    let state = state(root.path());
-    crate::startup_checkpoint::replay_checkpoint_journal_projections_with_audit(
-        &mut {
-            let mut index = state.catalog.write_handle();
-            if let Some(pool) = &state.drive_pool {
-                index.set_readiness_observer(pool.readiness_wake.clone());
-            }
-            index
-        },
-        &state.checkpoint_journal_dir,
-        &state.audit_dir,
-        &state.audit_append_lock,
-    )
-    .unwrap();
+    let (_root, state) = released.reopen().unwrap();
     scan(&state).unwrap();
     assert!(state.closeout_work.contains((TAPE, 1)));
     assert_ne!(
@@ -402,9 +630,10 @@ async fn b7_selection_prefers_debt_but_keeps_pinned_identity_and_capacity() {
 
 #[tokio::test]
 async fn b7_worker_waits_for_owner_retries_dispatch_and_merges_seal_debt() {
-    let root = tempfile::tempdir().unwrap();
-    let world = due_tape(root.path()).await;
-    let mut state = state(root.path());
+    let root = DurabilityRoot::new(BARCODE, true);
+    let world = model_world(BARCODE, true);
+    typed_due_tape(&root, world.clone()).await;
+    let mut state = root.api_state();
     let library = open_model_library(world);
     state.library_snapshot = Some(library_snapshot_cell(library.library().clone()));
     let (changer, mut changer_rx) = mpsc::channel(2);
@@ -456,12 +685,18 @@ async fn b7_worker_waits_for_owner_retries_dispatch_and_merges_seal_debt() {
     assert!(state.closeout_work.contains((TAPE, 1)));
     // A subsequent barrier records a seal trigger after a settled drive error.
     // Startup must merge both predicates into the existing finalization route.
-    let sealed_root = tempfile::tempdir().unwrap();
-    setup(sealed_root.path());
-    let directory = sealed_root.path().join("journals/tapes");
+    let first_root = B7rRoot::release(root, state);
+    let sealed_root = DurabilityRoot::new(BARCODE, true);
+    let sealed_world = model_world(BARCODE, true);
+    typed_due_tape(&sealed_root, sealed_world.clone()).await;
+    let mut state = sealed_root.api_state();
+    state.library_snapshot = first_root.library_snapshot.clone();
+    state.drive_pool = first_root.drive_pool.clone();
+    let directory = sealed_root.tape_dir();
     std::fs::create_dir_all(&directory).unwrap();
-    std::fs::create_dir_all(sealed_root.path().join("audit")).unwrap();
-    let path = TapeAuthority::list_entries(&*state.checkpoint_journal_dir)
+    std::fs::create_dir_all(&sealed_root.state.paths().audit_dir).unwrap();
+    let released = B7rRoot::release(sealed_root, state);
+    let path = TapeAuthority::list_entries(&directory)
         .unwrap()
         .pop()
         .unwrap();
@@ -487,9 +722,17 @@ async fn b7_worker_waits_for_owner_retries_dispatch_and_merges_seal_debt() {
         &bytes[..cut.unwrap() as usize],
     )
     .unwrap();
-    state.index_path = Arc::new(sealed_root.path().join("state.sqlite"));
-    state.checkpoint_journal_dir = Arc::new(directory);
-    state.audit_dir = Arc::new(sealed_root.path().join("audit"));
+    std::fs::remove_file(&released.paths.sqlite_path).unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let mut path = released.paths.sqlite_path.as_os_str().to_os_string();
+        path.push(suffix);
+        match std::fs::remove_file(path) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => panic!("remove disposable SQLite sidecar: {e}"),
+        }
+    }
+    let (_sealed_root, state) = released.reopen().unwrap();
     let authority =
         TapeAuthority::open(&*state.checkpoint_journal_dir, TAPE, &state.index_path).unwrap();
     let mut lease = authority.acquire_exclusive().unwrap();
@@ -996,9 +1239,10 @@ async fn b7_fix_worker_waits_for_drive_without_reserving_memory() {
 
 #[tokio::test]
 async fn b7_fix_scan_skips_bad_entries_prunes_keys_and_reprojects_out_of_scope() {
-    let root = tempfile::tempdir().unwrap();
-    let world = due_tape(root.path()).await;
-    let state = state(root.path()); // no operated library/drive at all
+    let root = DurabilityRoot::new(BARCODE, true);
+    let world = model_world(BARCODE, true);
+    typed_due_tape(&root, world.clone()).await;
+    let state = root.api_state(); // no operated library/drive at all
     let before = world.lock().unwrap().command_log.len();
     std::fs::write(
         state.checkpoint_journal_dir.join("000-malformed.remtape"),
@@ -1290,9 +1534,10 @@ async fn b7_fix2_finalizing_worker_refuses_pinned_read_closeout_and_finalize() {
 /// native-lease refusal still has a Started/Failed pair with the same identity.
 #[tokio::test]
 async fn b7_fix2_operator_wake_order_and_worker_early_failure_audit() {
-    let root = tempfile::tempdir().unwrap();
-    let world = due_tape(root.path()).await;
-    let mut state = state(root.path());
+    let root = DurabilityRoot::new(BARCODE, true);
+    let world = model_world(BARCODE, true);
+    typed_due_tape(&root, world.clone()).await;
+    let mut state = root.api_state();
     state.library_snapshot = Some(library_snapshot_cell(
         world.lock().unwrap().library_snapshot(),
     ));
@@ -1311,8 +1556,12 @@ async fn b7_fix2_operator_wake_order_and_worker_early_failure_audit() {
                 &state,
                 TAPE,
                 None,
-                crate::closeout_progress::CloseoutProgress::new(Uuid::new_v4(), TAPE, None)
-                    .unwrap(),
+                crate::closeout_progress::CloseoutProgress::for_owner(
+                    &crate::write_owner::TerminalAuthority::from_api(&state).unwrap(),
+                    TAPE,
+                    true,
+                )
+                .unwrap(),
             )
             .await
         }
@@ -1343,6 +1592,9 @@ async fn b7_fix2_operator_wake_order_and_worker_early_failure_audit() {
     )
     .await
     .unwrap();
+    let released = B7rRoot::release(root, state);
+    let (_, baseline) = b7r_received(&released, &mut BTreeMap::new());
+    let (root, state) = released.reopen().unwrap();
     let authority = remanence_state::TapeAuthority::open(
         &*state.checkpoint_journal_dir,
         TAPE,
@@ -1354,21 +1606,34 @@ async fn b7_fix2_operator_wake_order_and_worker_early_failure_audit() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::Unavailable);
-    let records = FileAuditLog::replay(&*state.audit_dir).unwrap();
-    let failed = records
-        .iter()
-        .rev()
-        .find(|r| r.event == AuditEvent::OperationFailed)
-        .unwrap();
-    let started = records
-        .iter()
-        .filter(|r| {
-            r.operation_id == failed.operation_id && r.event == AuditEvent::OperationStarted
-        })
-        .count();
-    assert_eq!(started, 1);
-    assert!(failed.detail.contains_key("reason"));
     drop(_lease);
+    drop(authority);
+    let released = B7rRoot::release(root, state);
+    let (early_replay, records) = b7r_received(&released, &mut BTreeMap::new());
+    let suffix = &records[baseline.len()..];
+    assert_eq!(suffix.len(), 2);
+    let started = suffix[0].0.operation_recorded().unwrap();
+    let failed = suffix[1].0.operation_recorded().unwrap();
+    assert_eq!(started.kind, b7lib::OperationKind::TapeCloseout);
+    assert_eq!(failed.kind, started.kind);
+    assert_eq!(failed.operation, started.operation);
+    assert!(matches!(started.event, b7lib::OperationEvent::Started(_)));
+    assert_eq!(started.previous, None);
+    assert_eq!(
+        failed.previous,
+        Some(b7lib::DecisionRef {
+            sequence: suffix[0].1.sequence,
+            record_uuid: suffix[0].1.record_uuid,
+        })
+    );
+    let b7lib::OperationEvent::Failed(failure) = &failed.event else {
+        panic!("early worker Failed")
+    };
+    assert_eq!(failure.summary.as_str(), error.message());
+    let fault = B7rLibraryFault::new(released.manifest.library_uuid(), &early_replay);
+    let library_dir = released.manifest.library_root().to_path_buf();
+    let (root, state) = released.reopen().unwrap();
+    let registration = register(library_dir, Arc::new(fault.clone()));
     let worker = tokio::spawn({
         let state = state.clone();
         async move { crate::mount::closeout_worker_attempt(&state, TAPE, None).await }
@@ -1377,13 +1642,14 @@ async fn b7_fix2_operator_wake_order_and_worker_early_failure_audit() {
         .await
         .unwrap()
         .unwrap();
-    let DriveCommand::CloseoutTape { reply, .. } = command else {
+    let DriveCommand::CloseoutTape {
+        reply, progress, ..
+    } = command
+    else {
         panic!("worker dispatch")
     };
     // A terminal audit failure must not replace the actual refusal classification.
-    let saved_audit = root.path().join("saved-audit");
-    std::fs::rename(&*state.audit_dir, &saved_audit).unwrap();
-    std::fs::write(&*state.audit_dir, b"block audit append").unwrap();
+    fault.arm(*progress.id.as_bytes());
     reply
         .send(Err(Status::failed_precondition(
             "write-protected original refusal",
@@ -1391,17 +1657,25 @@ async fn b7_fix2_operator_wake_order_and_worker_early_failure_audit() {
         .unwrap();
     let error = worker.await.unwrap().unwrap_err();
     assert_eq!(error.message(), "write-protected original refusal");
-    std::fs::remove_file(&*state.audit_dir).unwrap();
-    std::fs::rename(saved_audit, &*state.audit_dir).unwrap();
+    let trips = fault.tripped.lock().unwrap();
+    assert_eq!(trips.len(), 1);
+    let tripped = trips[0].0.operation_recorded().unwrap();
+    assert_eq!(tripped.operation, *progress.id.as_bytes());
+    assert_eq!(tripped.kind, b7lib::OperationKind::TapeCloseout);
+    assert!(matches!(tripped.event, b7lib::OperationEvent::Failed(_)));
+    drop(trips);
+    let _released = B7rRoot::release(root, state);
+    drop(registration);
 }
 
 /// Retirement removes live debt before reading either a damaged or missing log,
 /// including a loaded drive cached before the retirement.
 #[tokio::test]
 async fn b7_fix2_retired_debt_skips_unreadable_and_missing_logs() {
-    let root = tempfile::tempdir().unwrap();
-    due_tape(root.path()).await;
-    let state = state(root.path());
+    let root = DurabilityRoot::new(BARCODE, true);
+    let world = model_world(BARCODE, true);
+    typed_due_tape(&root, world.clone()).await;
+    let state = root.api_state();
     let mut live = pb::GetLiveStatusResponse {
         libraries: vec![pb::LibraryState {
             drives: vec![pb::Drive {
@@ -1532,9 +1806,24 @@ async fn b9_closeout_completed_replay_precedes_retirement() {
 }
 
 async fn closeout_replay_after_admission_change(finalizing: bool) {
-    let root = tempfile::tempdir().unwrap();
-    due_tape(root.path()).await;
-    let mut state = state(root.path());
+    let mut root = DurabilityRoot::new(BARCODE, true);
+    let world = model_world(BARCODE, true);
+    typed_due_tape(&root, world.clone()).await;
+    let (tx, opened, thread) = root
+        .writer(open_model_library(world.clone()), selected(), |_, _| {})
+        .await;
+    let session_id = opened.unwrap();
+    let (reply, received) = oneshot::channel();
+    tx.send(DriveCommand::Abort {
+        session_id,
+        reason: None,
+        reply,
+    })
+    .await
+    .unwrap();
+    received.await.unwrap().unwrap();
+    thread.join().unwrap();
+    let mut state = root.api_state();
     let request = pb::CloseoutTapeRequest {
         tape_uuid: TAPE.to_vec(),
         expected_pool_id: Some(POOL.into()),
@@ -1545,7 +1834,7 @@ async fn closeout_replay_after_admission_change(finalizing: bool) {
     let original =
         crate::tape_closeout::start(&state, AuditActor::System, request.clone()).unwrap();
     let id = Uuid::from_slice(&original.operation_id).unwrap();
-    // Let the original attempt finish (this state intentionally has no drive).
+    // The debt-free tape completes before requiring a drive.
     tokio::time::timeout(StdDuration::from_secs(2), async {
         while state.operations.is_live(&id) {
             tokio::task::yield_now().await;
@@ -1553,10 +1842,6 @@ async fn closeout_replay_after_admission_change(finalizing: bool) {
     })
     .await
     .unwrap();
-    state
-        .operations
-        .register(id, "tape_closeout")
-        .publish_state(pb::OperationState::Succeeded, &[]);
     let (changer, _rx) = mpsc::channel(1);
     let pool =
         DrivePool::new_for_library(LIBRARY, changer, HashMap::new(), Arc::new(HashMap::new()));
@@ -1569,45 +1854,37 @@ async fn closeout_replay_after_admission_change(finalizing: bool) {
         crate::tape_closeout::start(&state, AuditActor::System, request.clone()).unwrap(),
         original
     );
-    crate::audit_projection::append_operation_audit(
-        &mut {
-            let mut index = state.catalog.write_handle();
-            if let Some(pool) = &state.drive_pool {
-                index.set_readiness_observer(pool.readiness_wake.clone());
-            }
-            index
-        },
-        state.audit_dir.as_ref(),
-        true,
-        &state.audit_append_lock,
-        crate::audit_projection::OperationAuditInput {
-            actor: AuditActor::System,
-            operation_id: id,
-            operation_kind: "tape_closeout",
-            event: remanence_state::AuditEvent::OperationFinished,
-            subject_kind: "tape",
-            subject_id: Some(Uuid::from_bytes(TAPE).to_string()),
-            idempotency_key: Some(
-                Uuid::from_slice(&request.idempotency_key.as_ref().unwrap().value).unwrap(),
-            ),
-            detail: Default::default(),
-        },
-    )
-    .unwrap();
-    {
-        let mut index = state.catalog.write_handle();
-        if let Some(pool) = &state.drive_pool {
-            index.set_readiness_observer(pool.readiness_wake.clone());
-        }
-        index
-    }
+    let key = Uuid::from_slice(&request.idempotency_key.as_ref().unwrap().value).unwrap();
+    let (operation, accepted) = root
+        .state
+        .library_runtime()
+        .operation_request(
+            b7lib::OperationKind::TapeCloseout,
+            &crate::catalog_conversion::audit_actor_fingerprint(&AuditActor::System),
+            *key.as_bytes(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        operation.operation.as_slice(),
+        original.operation_id.as_slice()
+    );
+    assert_eq!(accepted.idempotency_key, Some(*key.as_bytes()));
+    let operations = state.index().unwrap().list_operations().unwrap();
+    assert!(
+        operations
+            .iter()
+            .any(|operation| operation.operation_id == id.to_string()
+                && operation.state == "finished")
+    );
     // Occupied tapes cannot be unassigned. Retirement is the permitted
     // admission change; completed idempotent replay must still win over it.
-    .retire_tape(remanence_state::RetireTapeInput {
-        tape_uuid: TAPE,
-        reason: "completed replay after retirement".into(),
-    })
-    .unwrap();
+    root.state
+        .retire_tape(remanence_state::RetireTapeInput {
+            tape_uuid: TAPE,
+            reason: "completed replay after retirement".into(),
+        })
+        .unwrap();
     state.operations = Default::default();
     assert_eq!(
         crate::tape_closeout::start(&state, AuditActor::System, request).unwrap(),
