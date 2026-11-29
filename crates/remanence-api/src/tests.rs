@@ -46,7 +46,6 @@ use tracing::{Event, Subscriber};
 
 use super::*;
 use crate::append_request::*;
-use crate::audit_projection::*;
 use crate::audit_query_service::*;
 use crate::catalog_conversion::*;
 use crate::drive_collection::*;
@@ -2493,6 +2492,7 @@ tape_catalog_dir = "{0}/cache/tapes"
     );
 }
 
+#[allow(dead_code)]
 fn restart_cycle_checkpoint_record(
     tape_uuid: [u8; 16],
     ordinal: u64,
@@ -2870,455 +2870,745 @@ fn startup_replay_repairs_live_restart_cycle_partial_projection() {
 
 #[test]
 fn startup_replay_retires_only_companion_only_manual_acceptance() {
-    const BLOCK_SIZE: u32 = 256 * 1024;
-    let temp = tempfile::Builder::new()
-        .prefix("remanence-manual-acceptance-restart")
-        .tempdir()
-        .expect("tempdir");
-    let index_path = temp.path().join("rem-state.sqlite");
-    let checkpoint_dir = temp.path().join("tapes");
-    let tape_uuid = [0x93; 16];
-    let operation_id = Uuid::from_u128(0x9301);
-    let idempotency_key = Uuid::from_u128(0x9302);
-    let request_fingerprint = [0x93; 32];
-    let mut index = remanence_state::projector::open(&index_path)
-        .map(|catalog| catalog.write_handle())
-        .expect("open index");
-    index
-        .provision_tape(ProvisionTapeInput {
-            tape_uuid,
-            voltag: "RST003L9".to_string(),
-            block_size: BLOCK_SIZE,
-            parity: ParityConfig::None,
-            force: false,
-        })
-        .expect("provision restart-cycle tape");
-    let journal =
-        remanence_state::authority::fixtures::AuthorityBuilder::new(&checkpoint_dir, tape_uuid)
-            .build()
-            .expect("open checkpoint journal");
-    let mut checkpoint = restart_cycle_checkpoint_record(tape_uuid, 1, 0x74, 1, 3, 3);
-    checkpoint.block_size = BLOCK_SIZE;
-    checkpoint.objects[0].block_size = BLOCK_SIZE;
-    checkpoint.objects[0].object.logical_size_bytes = Some(3 * u64::from(BLOCK_SIZE));
-    journal.append(&checkpoint).expect("fsync checkpoint");
-    replay_checkpoint_journal_projections(&mut index, &checkpoint_dir)
-        .expect("project ordinary checkpoint");
-    let layout = remanence_parity::TerminalTailLayout::new(
-        0,
-        BLOCK_SIZE,
-        checkpoint.next_tape_file_number,
-        checkpoint.eod_lba,
-        3,
-        remanence_parity::index_separation_records(
-            BLOCK_SIZE,
-            remanence_parity::DEFAULT_INDEX_SEPARATION_BYTES,
-        )
-        .expect("gap records"),
-    )
-    .expect("terminal layout");
-    let intent = remanence_state::TerminalFinalizationIntent {
-        tape_uuid,
-        trigger: remanence_state::TerminalFinalizationTrigger::OperatorCloseOut,
-        manual: Some(remanence_state::ManualTerminalFinalizationIdentity {
-            operation_id: *operation_id.as_bytes(),
-            operation_kind: FINALIZE_TAPE_OPERATION_KIND.to_string(),
-            actor_fingerprint: "user:restart-operator".to_string(),
-            idempotency_key: *idempotency_key.as_bytes(),
-            request_fingerprint,
-            assigned_pool_id: None,
-            expected_pool_id: None,
-            assignment_generation: 0,
-            reason: "restart provisional acceptance".to_string(),
-        }),
-        progress: remanence_state::TerminalFinalizationProgress::BeforeReplicaA,
-        recovery_required: false,
-        edition_id: [0x94; 16],
-        edition_sequence: 2,
-        edition_digest: [0x95; 32],
-        writer_version: "restart-manual-test".to_string(),
-        write_timestamp: "2026-08-10T00:00:00Z".to_string(),
-        terminal_prefix: None,
-        layout: remanence_state::TerminalFinalizationLayout::try_from(layout)
-            .expect("persist layout"),
-    };
-    let mut lease = journal
-        .acquire_exclusive()
-        .expect("acquire checkpoint owner");
-    lease
-        .begin_terminal_finalization(&intent)
-        .expect("publish provisional companion");
-    drop(lease);
-
-    replay_checkpoint_journal_projections(&mut index, &checkpoint_dir)
-        .expect("startup retires companion-only acceptance");
-    assert!(journal
-        .terminal_finalization_intent()
-        .expect("read retired provisional companion")
-        .is_none());
-    assert!(index
-        .terminal_finalization(&tape_uuid)
-        .expect("read absent finalization projection")
-        .is_none());
-    assert!(index
-        .idempotency_scope_record(
-            "user:restart-operator",
-            FINALIZE_TAPE_OPERATION_KIND,
-            idempotency_key,
-        )
-        .expect("read absent idempotency binding")
-        .is_none());
-
-    let mut lease = journal
-        .acquire_exclusive()
-        .expect("reacquire checkpoint owner");
-    lease
-        .begin_terminal_finalization(&intent)
-        .expect("republish provisional companion");
-    drop(lease);
-    index
-        .register_idempotency_request(
-            "user:restart-operator",
-            FINALIZE_TAPE_OPERATION_KIND,
-            idempotency_key,
-            request_fingerprint,
-            operation_id,
-            None,
-        )
-        .expect("seed one database half");
-    let half_error = replay_checkpoint_journal_projections(&mut index, &checkpoint_dir)
-        .expect_err("startup refuses one-half acceptance");
-    assert!(
-        half_error.message().contains("not both present"),
-        "{half_error}"
-    );
-    assert!(journal
-        .terminal_finalization_intent()
-        .expect("read retained one-half companion")
-        .is_some());
-
-    index
-        .project_terminal_finalization(remanence_state::TerminalFinalizationProjectionInput {
-            tape_uuid,
-            trigger: intent.trigger,
-            operation_id: Some(operation_id),
-            progress: intent.progress,
-            edition_digest: intent.edition_digest,
-            layout_digest: intent.layout.layout_digest,
-            outcome: remanence_state::TerminalFinalizationOutcome::InProgress,
-            updated_at_utc: None,
-        })
-        .expect("seed finalization projection");
-    rusqlite::Connection::open(&index_path)
-        .expect("open raw index connection")
-        .execute(
-            "delete from idempotency_keys
-                 where actor_fingerprint = ?1
-                   and operation_kind = ?2
-                   and idempotency_key = ?3",
-            rusqlite::params![
-                "user:restart-operator",
-                FINALIZE_TAPE_OPERATION_KIND,
-                idempotency_key.to_string()
-            ],
-        )
-        .expect("remove idempotency half");
-    let projection_half_error = replay_checkpoint_journal_projections(&mut index, &checkpoint_dir)
-        .expect_err("startup refuses projection-only acceptance");
-    assert!(
-        projection_half_error.message().contains("not both present"),
-        "{projection_half_error}"
-    );
-    assert!(journal
-        .terminal_finalization_intent()
-        .expect("read retained projection-only companion")
-        .is_some());
-
-    index
-        .register_idempotency_request(
-            "user:restart-operator",
-            FINALIZE_TAPE_OPERATION_KIND,
-            idempotency_key,
-            request_fingerprint,
-            operation_id,
-            None,
-        )
-        .expect("restore exact second database half");
-    replay_checkpoint_journal_projections(&mut index, &checkpoint_dir)
-        .expect("startup resumes exact two-half acceptance");
-    assert!(journal
-        .terminal_finalization_intent()
-        .expect("read resumable accepted companion")
-        .is_some());
+    // Independent arrangements discriminate source disposition from disposable SQL images.
+    use remanence_state::authority::{TapeAuthorityView, TapeAuthorityWriter};
+    use remanence_state::library_log as lib;
+    use remanence_state::library_runtime::terminal::ManualAcceptanceStatus;
+    use remanence_state::tape_log::Record as NativeRecord;
+    const SOURCE: [u8; 16] = [0x93; 16];
+    const TARGET: [u8; 16] = [0x94; 16];
+    let cases = [
+        "absent_direct",
+        "exact_direct",
+        "absent_startup",
+        "exact_startup",
+        "archived",
+        "at",
+        "actor",
+        "key",
+        "fingerprint",
+        "generation",
+    ];
+    for case in cases {
+        for image in 0..if matches!(case, "at" | "actor" | "key" | "fingerprint" | "generation") {
+            1
+        } else {
+            4
+        } {
+            let archived = case == "archived";
+            let absent = case.starts_with("absent");
+            let mismatch = ["at", "actor", "key", "fingerprint", "generation"]
+                .iter()
+                .position(|name| *name == case);
+            let tapes = if archived {
+                vec![(SOURCE, "RST003L9"), (TARGET, "RST004L9")]
+            } else {
+                vec![(SOURCE, "RST003L9")]
+            };
+            let mut root = TypedRoot::open_with_tapes(&tapes);
+            let paths = root.paths().clone();
+            let config = root.config();
+            let library_uuid = root.library_uuid;
+            root.release();
+            let mut state =
+                remanence_state::StateHandle::open_with_config(paths.clone(), config.clone())
+                    .expect("open typed manual state");
+            let source = t2_ordinary_native(&state, SOURCE, 0x74);
+            let target = archived.then(|| t2_ordinary_native(&state, TARGET, 0x75));
+            drop(state);
+            let prefix = t1_checked_received(&paths, library_uuid);
+            assert!(!prefix.is_empty());
+            state = remanence_state::StateHandle::open_with_config(paths.clone(), config.clone())
+                .unwrap();
+            let request = lib::Accepted {
+                actor_fingerprint: "user:restart-operator".into(),
+                idempotency_key: Some(*Uuid::from_u128(0x9302).as_bytes()),
+                request_fingerprint: [0x93; 32],
+                subject: Some(Uuid::from_bytes(SOURCE).to_string().as_str().into()),
+            };
+            let operation = state
+                .library_runtime()
+                .begin_manual_finalization(request.clone(), lib::AuditActor::local_user())
+                .expect("mint manual request");
+            let generation = state
+                .library_runtime()
+                .tape_state(SOURCE)
+                .unwrap()
+                .assignment_generation;
+            let original_manual = remanence_state::ManualTerminalFinalizationIdentity {
+                operation_id: operation,
+                operation_kind: FINALIZE_TAPE_OPERATION_KIND.into(),
+                actor_fingerprint: request.actor_fingerprint.as_str().into(),
+                idempotency_key: request.idempotency_key.unwrap(),
+                request_fingerprint: request.request_fingerprint,
+                assigned_pool_id: None,
+                expected_pool_id: None,
+                assignment_generation: generation,
+                reason: "restart provisional acceptance".into(),
+            };
+            let mut plan = t2_terminal_plan(&source, Some(original_manual.clone()));
+            if let Some(manual) = &mut plan.manual {
+                match case {
+                    "actor" => manual.actor_fingerprint = "user:other-operator".into(),
+                    "key" => manual.idempotency_key = [0x41; 16],
+                    "fingerprint" => manual.request_fingerprint = [0x42; 32],
+                    "generation" => manual.assignment_generation += 1,
+                    _ => {}
+                }
+            }
+            let mut owner = source
+                .acquire_exclusive()
+                .expect("acquire checkpoint owner");
+            owner
+                .begin_finalization(&plan)
+                .expect("publish provisional companion");
+            let first_at = state
+                .library_runtime()
+                .manual_prepared_reference(&owner.freeze().unwrap(), operation)
+                .unwrap();
+            if case == "at" {
+                assert!(state
+                    .library_runtime()
+                    .manual_acceptance(operation)
+                    .unwrap()
+                    .is_none());
+                owner
+                    .retire_preparation(&plan, false, false)
+                    .expect("retire unaccepted preparation");
+                owner
+                    .begin_finalization(&plan)
+                    .expect("republish provisional companion");
+                let later = state
+                    .library_runtime()
+                    .manual_prepared_reference(&owner.freeze().unwrap(), operation)
+                    .unwrap();
+                assert!(later.sequence > first_at.sequence);
+            }
+            if !absent {
+                state
+                    .library_runtime()
+                    .accept_manual_finalization(
+                        &owner.freeze().unwrap(),
+                        lib::ManualFinalizationAccepted {
+                            at: first_at.clone(),
+                            operation,
+                            actor_fingerprint: request.actor_fingerprint.clone(),
+                            idempotency_key: request.idempotency_key.unwrap(),
+                            request_fingerprint: request.request_fingerprint,
+                            assignment_generation: generation,
+                        },
+                        lib::AuditActor::local_user(),
+                    )
+                    .expect("publish exact source acceptance");
+                assert_eq!(
+                    state
+                        .library_runtime()
+                        .manual_acceptance(operation)
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                    ManualAcceptanceStatus::Applied
+                );
+            }
+            let count_decided = |tape| {
+                t2_native_frames(&paths, tape)
+                    .iter()
+                    .filter(|(_, r)| matches!(r, NativeRecord::FinalizationDecided(_)))
+                    .count()
+            };
+            assert_eq!(count_decided(SOURCE), 0);
+            if archived {
+                owner
+                    .accept_preparation()
+                    .expect("accept SOURCE preparation");
+                assert_eq!(count_decided(SOURCE), 1);
+                t2_advance_terminal(&mut owner, &paths, SOURCE);
+                owner.seal(|| Ok(())).expect("seal SOURCE");
+            }
+            drop(owner);
+            let tape = if archived { TARGET } else { SOURCE };
+            if archived {
+                let outcome = state
+                    .retire_tape(RetireTapeInput {
+                        tape_uuid: SOURCE,
+                        reason: "recycled".into(),
+                    })
+                    .expect("retire sealed SOURCE");
+                assert_eq!(
+                    (
+                        outcome.newly_retired,
+                        outcome.released_voltag.as_deref(),
+                        outcome.instances_marked_missing
+                    ),
+                    (true, Some("RST003L9"), 1)
+                );
+                plan = t2_terminal_plan(target.as_ref().unwrap(), Some(original_manual));
+                let mut owner = target
+                    .as_ref()
+                    .unwrap()
+                    .acquire_exclusive()
+                    .expect("reacquire checkpoint owner");
+                owner
+                    .begin_finalization(&plan)
+                    .expect("TARGET preparation under original request");
+                drop(owner);
+                assert!(state.library_runtime().tape_state(SOURCE).unwrap().retired);
+                assert!(!state.library_runtime().tape_state(TARGET).unwrap().retired);
+            }
+            drop(state);
+            let history_before = t1_checked_received(&paths, library_uuid);
+            let native_path = |id| {
+                paths
+                    .journal_dir
+                    .join("tapes")
+                    .join(format!("{}.remtape", Uuid::from_bytes(id).simple()))
+            };
+            let before_source = std::fs::read(native_path(SOURCE)).unwrap();
+            let before_target = archived.then(|| std::fs::read(native_path(TARGET)).unwrap());
+            let state =
+                remanence_state::StateHandle::open_with_config(paths.clone(), config.clone())
+                    .unwrap();
+            let authority = if archived {
+                target.as_ref().unwrap()
+            } else {
+                &source
+            };
+            let pending = authority
+                .pending_finalization()
+                .unwrap()
+                .expect("Prepared present before action");
+            assert_eq!(pending, plan);
+            assert_eq!(
+                pending.progress,
+                remanence_state::TerminalFinalizationProgress::BeforeReplicaA
+            );
+            assert!(
+                authority
+                    .freeze()
+                    .unwrap()
+                    .tape_summary()
+                    .finalization
+                    .as_ref()
+                    .unwrap()
+                    .prepared
+            );
+            assert_eq!(count_decided(tape), 0);
+            let current_at = state
+                .library_runtime()
+                .manual_prepared_reference(&authority.freeze().unwrap(), operation)
+                .expect("current Prepared reference");
+            assert_eq!(current_at.tape.uuid, tape);
+            let acceptance = state
+                .library_runtime()
+                .manual_acceptance(operation)
+                .unwrap();
+            if absent {
+                assert!(acceptance.is_none());
+            } else {
+                let accepted = acceptance.as_ref().unwrap();
+                assert_eq!(
+                    accepted.status,
+                    if archived {
+                        ManualAcceptanceStatus::Archived
+                    } else {
+                        ManualAcceptanceStatus::Applied
+                    }
+                );
+                assert_eq!(accepted.value.at.tape.uuid, SOURCE);
+                let manual = pending.manual.as_ref().unwrap();
+                let differs = [
+                    accepted.value.at != current_at,
+                    accepted.value.actor_fingerprint.as_str() != manual.actor_fingerprint,
+                    accepted.value.idempotency_key != manual.idempotency_key,
+                    accepted.value.request_fingerprint != manual.request_fingerprint,
+                    accepted.value.assignment_generation != manual.assignment_generation,
+                ];
+                let mut expected = [false; 5];
+                if archived {
+                    expected[0] = true;
+                } else if let Some(i) = mismatch {
+                    expected[i] = true;
+                }
+                assert_eq!(
+                    differs, expected,
+                    "exactly the named comparison differs: {case}"
+                );
+                if case == "at" {
+                    assert_eq!(accepted.value.at, first_at);
+                    assert!(current_at.sequence > first_at.sequence);
+                }
+            }
+            assert!(!state
+                .catalog()
+                .tape_io_is_fenced(Some(&tape), None, None)
+                .unwrap());
+            if archived {
+                assert_eq!(
+                    state.catalog().get_tape(&SOURCE).unwrap().unwrap().state,
+                    "retired"
+                );
+                assert!(source.freeze().unwrap().tape_summary().sealed);
+                assert_one_native_seal(&paths.journal_dir.join("tapes"), SOURCE);
+                assert_eq!(
+                    history_before
+                        .iter()
+                        .filter(|(r, _)| r.tag() == lib::Tag::Retire)
+                        .count(),
+                    1
+                );
+            }
+            let source_sql = archived.then(|| t2_raw_terminal(&paths.sqlite_path, SOURCE));
+            let retired_before = t2_native_frames(&paths, tape)
+                .iter()
+                .filter(|(_, r)| matches!(r, NativeRecord::FinalizationPreparationRetired { .. }))
+                .count();
+            if absent {
+                assert_eq!(retired_before, 0);
+            }
+            if case.ends_with("direct") {
+                let mut lease = authority.acquire_exclusive_for_terminal_recovery().unwrap();
+                t2_manual_sql_image(&paths.sqlite_path, &plan, operation, image);
+                let result = crate::write_owner::reconcile_manual_terminal_acceptance(
+                    state.catalog(),
+                    &mut lease,
+                    &plan,
+                )
+                .expect("direct source reconciliation");
+                assert_eq!(result, !absent);
+                drop(lease);
+            } else {
+                t2_manual_sql_image(&paths.sqlite_path, &plan, operation, image);
+                let result = replay_checkpoint_journal_projections(
+                    &mut state.write_handle(),
+                    &paths.journal_dir.join("tapes"),
+                );
+                if archived || mismatch.is_some() {
+                    let error = result.expect_err("startup refuses inconsistent source acceptance");
+                    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+                    assert_eq!(
+                        error.message(),
+                        if archived {
+                            "manual acceptance is Archived; physical finalization remains fenced"
+                        } else {
+                            "manual acceptance differs from its native Prepared source"
+                        }
+                    );
+                } else {
+                    result.expect("startup resolves source acceptance");
+                }
+            }
+            if let Some(source_sql) = source_sql {
+                assert_eq!(t2_raw_terminal(&paths.sqlite_path, SOURCE), source_sql);
+                assert_eq!(
+                    state.catalog().get_tape(&SOURCE).unwrap().unwrap().state,
+                    "retired"
+                );
+            }
+            if absent {
+                assert!(authority.pending_finalization().unwrap().is_none());
+                assert_eq!(
+                    t2_native_frames(&paths, tape)
+                        .iter()
+                        .filter(|(_, r)| matches!(
+                            r,
+                            NativeRecord::FinalizationPreparationRetired { .. }
+                        ))
+                        .count(),
+                    1
+                );
+                assert_eq!(count_decided(tape), 0);
+                if image == 0 {
+                    assert!(state
+                        .catalog()
+                        .terminal_finalization(&tape)
+                        .unwrap()
+                        .is_none());
+                }
+            } else if archived || mismatch.is_some() {
+                assert_eq!(authority.pending_finalization().unwrap(), Some(pending));
+                assert_eq!(count_decided(tape), 0);
+                assert_eq!(std::fs::read(native_path(SOURCE)).unwrap(), before_source);
+                if let Some(bytes) = before_target {
+                    assert_eq!(std::fs::read(native_path(TARGET)).unwrap(), bytes);
+                }
+                assert_eq!(
+                    state
+                        .library_runtime()
+                        .manual_acceptance(operation)
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                    if archived {
+                        ManualAcceptanceStatus::Archived
+                    } else {
+                        ManualAcceptanceStatus::Applied
+                    }
+                );
+            } else {
+                assert_eq!(count_decided(tape), 1);
+                assert!(authority.pending_finalization().unwrap().is_some());
+            }
+            drop(state);
+            let history_after = t1_checked_received(&paths, library_uuid);
+            if archived {
+                assert_eq!(history_after, history_before);
+            }
+            if absent {
+                assert_eq!(
+                    history_after
+                        .iter()
+                        .filter(|(r, _)| r.tag() == lib::Tag::ManualFinalizationAccepted)
+                        .count(),
+                    0
+                );
+            }
+            let scopes: Vec<_> = history_after
+                .iter()
+                .filter_map(|(r, _)| r.operation_recorded())
+                .filter(|r| r.operation == operation)
+                .filter_map(|r| {
+                    if let lib::OperationEvent::Accepted(a) = &r.event {
+                        Some(a)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(scopes, vec![&request]);
+        }
+    }
 }
 
 #[test]
 fn startup_replay_restores_pending_automatic_finalization_through_replica_c() {
-    const TERMINAL_BLOCK_SIZE: u32 = 256 * 1024;
-    let temp = tempfile::Builder::new()
-        .prefix("remanence-checkpoint-terminal-restart")
-        .tempdir()
-        .expect("tempdir");
-    let index_path = temp.path().join("rem-state.sqlite");
-    let checkpoint_dir = temp.path().join("tapes");
-    let tape_uuid = [0x92; 16];
-    let mut index = remanence_state::projector::open(&index_path)
-        .map(|catalog| catalog.write_handle())
-        .expect("open index");
-    index
-        .provision_tape(ProvisionTapeInput {
-            tape_uuid,
-            voltag: "RST002L9".to_string(),
-            block_size: TERMINAL_BLOCK_SIZE,
-            parity: ParityConfig::None,
-            force: false,
-        })
-        .expect("provision restart-cycle tape");
-    let journal =
-        remanence_state::authority::fixtures::AuthorityBuilder::new(&checkpoint_dir, tape_uuid)
-            .build()
-            .expect("open checkpoint journal");
-    let mut checkpoint = restart_cycle_checkpoint_record(tape_uuid, 1, 0x73, 1, 3, 3);
-    checkpoint.block_size = TERMINAL_BLOCK_SIZE;
-    checkpoint.objects[0].block_size = TERMINAL_BLOCK_SIZE;
-    checkpoint.objects[0].object.logical_size_bytes = Some(3 * u64::from(TERMINAL_BLOCK_SIZE));
-    journal.append(&checkpoint).expect("fsync checkpoint");
-    replay_checkpoint_journal_projections(&mut index, &checkpoint_dir)
-        .expect("project ordinary checkpoint");
-
-    let parity_layout = remanence_parity::TerminalTailLayout::new(
-        0,
-        TERMINAL_BLOCK_SIZE,
-        checkpoint.next_tape_file_number,
-        checkpoint.eod_lba,
-        3,
-        remanence_parity::index_separation_records(
-            TERMINAL_BLOCK_SIZE,
-            remanence_parity::DEFAULT_INDEX_SEPARATION_BYTES,
-        )
-        .expect("gap records"),
-    )
-    .expect("terminal layout");
-    let intent = remanence_state::TerminalFinalizationIntent {
-        tape_uuid,
-        trigger: remanence_state::TerminalFinalizationTrigger::ReachedLowWatermark,
-        manual: None,
-        progress: remanence_state::TerminalFinalizationProgress::BeforeReplicaA,
-        recovery_required: false,
-        edition_id: [0x24; 16],
-        edition_sequence: 2,
-        edition_digest: [0x25; 32],
-        writer_version: "restart-test".to_string(),
-        write_timestamp: "2026-08-09T00:00:00Z".to_string(),
-        terminal_prefix: None,
-        layout: remanence_state::TerminalFinalizationLayout::try_from(parity_layout)
-            .expect("persisted layout"),
+    // Each branch owns its source history; only released SQL images are restored.
+    use remanence_state::authority::{TapeAuthorityView, TapeAuthorityWriter};
+    use remanence_state::library_log as lib;
+    use remanence_state::tape_log::Record as NativeRecord;
+    use remanence_state::{
+        TerminalFinalizationOutcome as Outcome, TerminalFinalizationProgress as Progress,
     };
-    let mut lease = journal
-        .acquire_exclusive()
-        .expect("exclusive checkpoint owner");
-    lease
-        .begin_terminal_finalization(&intent)
-        .expect("persist terminal intent");
-    for (expected, next) in [
-        (
-            remanence_state::TerminalFinalizationProgress::BeforeReplicaA,
-            remanence_state::TerminalFinalizationProgress::AfterReplicaA,
-        ),
-        (
-            remanence_state::TerminalFinalizationProgress::AfterReplicaA,
-            remanence_state::TerminalFinalizationProgress::AfterSeparationAb,
-        ),
-        (
-            remanence_state::TerminalFinalizationProgress::AfterSeparationAb,
-            remanence_state::TerminalFinalizationProgress::AfterReplicaB,
-        ),
-        (
-            remanence_state::TerminalFinalizationProgress::AfterReplicaB,
-            remanence_state::TerminalFinalizationProgress::AfterSeparationBc,
-        ),
-        (
-            remanence_state::TerminalFinalizationProgress::AfterSeparationBc,
-            remanence_state::TerminalFinalizationProgress::AfterReplicaC,
-        ),
-    ] {
-        lease
-            .advance_terminal_finalization(expected, next)
-            .expect("advance durable terminal progress");
-    }
-    let intent = lease
-        .mark_terminal_recovery_required()
-        .expect("persist recovery-required state before restart");
-    drop(lease);
-    drop(index);
-
-    let mut index = remanence_state::projector::open(&index_path)
-        .map(|catalog| catalog.write_handle())
-        .expect("restart index");
-    replay_checkpoint_journal_projections(&mut index, &checkpoint_dir)
-        .expect("restore pending finalization");
-    let tape = index
-        .get_tape(&tape_uuid)
-        .expect("read tape")
-        .expect("known tape");
-    assert_eq!(tape.state, "recovery_required");
-    let projection = tape.terminal_finalization.expect("terminal projection");
-    assert_eq!(projection.progress, intent.progress);
-    assert_eq!(projection.completed_replicas, 3);
-    assert_eq!(projection.edition_digest, intent.edition_digest);
-    assert_eq!(projection.layout_digest, intent.layout.layout_digest);
-    assert_eq!(
-        projection.outcome,
-        remanence_state::TerminalFinalizationOutcome::RecoveryRequired
-    );
-
-    replay_checkpoint_journal_projections(&mut index, &checkpoint_dir)
-        .expect("pending finalization replay is idempotent");
-
-    let replica_c = intent.layout.components[4];
-    let mut completed_intent = intent.clone();
-    completed_intent.recovery_required = false;
-    let terminal = remanence_state::CommitFixture {
-        ordinal: checkpoint.ordinal + 1,
-        committed_object_count: checkpoint.committed_object_count,
-        eod_partition: intent.layout.partition,
-        eod_lba: intent.layout.expected_eod_lba,
-        tape_uuid,
-        batch_id: intent.edition_id,
-        next_tape_file_number: replica_c
-            .tape_file_number
-            .checked_add(1)
-            .expect("replica C next file"),
-        block_size: intent.layout.block_size,
-        objects: Vec::new(),
-        scheme: checkpoint.scheme.clone(),
-        object_tape_file_bundles: Vec::new(),
-        barrier_bundle: Some(remanence_parity::FileRowsReport {
-            kind: remanence_parity::FileRowsKind::TerminalComponent,
-            entries: vec![remanence_parity::TapeFileEntry {
-                tape_file_number: replica_c.tape_file_number,
-                kind: remanence_parity::TapeFileKind::TapeIndexReplica,
-                block_count: replica_c.record_count,
-                physical_start_hint: Some(replica_c.start_lba),
-                object_id: None,
-                first_parity_data_ordinal: None,
-                epoch_id: None,
-                protected_ordinal_start: None,
-                protected_ordinal_end_exclusive: None,
-                canonical_metadata_hash: Some(intent.edition_digest),
-                object_recovery_row: None,
-            }],
-            highest_protected_ordinal: 0,
-            total_committed_ordinals: 3,
-        }),
-        terminal_finalization: Some(completed_intent),
-        sealed_after_write: true,
-        seal_due: None,
-    };
-    let mut lease = journal
-        .acquire_exclusive_for_terminal_recovery()
-        .expect("acquire final host recovery");
-    let interrupted = lease
-        .append_terminal_finalization_with_after_fsync(std::slice::from_ref(&terminal), || {
-            Err(remanence_state::StateError::JournalReplayFailed(
-                "simulated sealed-checkpoint cleanup interruption".to_string(),
-            ))
-        })
-        .expect_err("leave exact intent beside sealed checkpoint");
-    assert!(interrupted.to_string().contains("cleanup interruption"));
-    drop(lease);
-    drop(index);
-
-    let failed_index_path = temp.path().join("terminal-projection-failure.sqlite");
-    let mut failed_index = remanence_state::projector::open(&failed_index_path)
-        .map(|catalog| catalog.write_handle())
-        .expect("open terminal projection-failure catalog");
-    failed_index
-        .provision_tape(ProvisionTapeInput {
-            tape_uuid,
-            voltag: "RST902L9".to_string(),
-            block_size: TERMINAL_BLOCK_SIZE,
-            parity: ParityConfig::None,
-            force: false,
-        })
-        .expect("provision projection-failure tape");
-    failed_index
-        .project_checkpoint_record(&checkpoint)
-        .expect("project every ordinary record before terminal failure");
-    let completed = terminal
-        .terminal_finalization
-        .as_ref()
-        .expect("terminal completion authority");
-    let mut conflicting_edition_digest = completed.edition_digest;
-    conflicting_edition_digest[0] ^= 0xff;
-    failed_index
-        .project_terminal_finalization(remanence_state::TerminalFinalizationProjectionInput {
-            tape_uuid,
-            trigger: completed.trigger,
-            operation_id: None,
-            progress: remanence_state::TerminalFinalizationProgress::BeforeReplicaA,
-            edition_digest: conflicting_edition_digest,
-            layout_digest: completed.layout.layout_digest,
-            outcome: remanence_state::TerminalFinalizationOutcome::InProgress,
-            updated_at_utc: None,
-        })
-        .expect("seed a contradiction reached only by the sealed projection");
-    let projection_error =
-        replay_checkpoint_journal_projections(&mut failed_index, &checkpoint_dir)
-            .expect_err("terminal projection failure retains terminal retry authority");
-    assert!(
-        projection_error
-            .message()
-            .contains("terminal finalization identity changed"),
-        "{projection_error}"
-    );
-    assert!(
-        journal
-            .last()
-            .expect("read seal after startup projection failure")
+    use rusqlite::types::Value;
+    const TAPE: [u8; 16] = [0x92; 16];
+    for branch in ["cold", "warm"] {
+        let mut root = TypedRoot::open_with_tapes(&[(TAPE, "RST002L9")]);
+        let paths = root.paths().clone();
+        let config = root.config();
+        let library_uuid = root.library_uuid;
+        root.release();
+        let state = remanence_state::StateHandle::open_with_config(paths.clone(), config.clone())
+            .expect("open typed automatic state");
+        let authority = t2_ordinary_native(&state, TAPE, 0x73);
+        let native_dir = paths.journal_dir.join("tapes");
+        let native_path = native_dir.join(format!("{}.remtape", Uuid::from_bytes(TAPE).simple()));
+        let ordinary_end = t2_native_frames(&paths, TAPE).last().unwrap().0;
+        let c0 = root._root.path().join("ordinary.sqlite");
+        assert!(state
+            .catalog()
+            .terminal_finalization(&TAPE)
             .unwrap()
-            .sealed_after_write,
-        "Sealed remains durable after a projection failure"
-    );
-
-    let mut index = remanence_state::projector::open(&index_path)
-        .map(|catalog| catalog.write_handle())
-        .expect("restart after sealed checkpoint");
-    replay_checkpoint_journal_projections(&mut index, &checkpoint_dir)
-        .expect("sealed checkpoint wins over its stale matching intent");
-    let tape = index
-        .get_tape(&tape_uuid)
-        .expect("read sealed tape")
-        .expect("known sealed tape");
-    assert_eq!(tape.state, "sealed");
-    assert_eq!(
-        tape.terminal_finalization
-            .expect("sealed finalization projection")
-            .outcome,
-        remanence_state::TerminalFinalizationOutcome::Finalized
-    );
-    assert_eq!(
-        journal
-            .terminal_finalization_intent()
-            .expect("read cleaned companion intent"),
-        None
-    );
-    replay_checkpoint_journal_projections(&mut index, &checkpoint_dir)
-        .expect("sealed startup audit replay is idempotent");
-    let audit =
-        FileAuditLog::replay(temp.path().join("audit")).expect("replay startup sealing evidence");
-    assert_eq!(
-        audit
-            .iter()
-            .filter(|record| {
-                record.event == AuditEvent::TapeSealed
-                    && audit_subject_matches_tape(record, tape_uuid)
+            .is_none());
+        assert_eq!(
+            t2_raw_terminal(&paths.sqlite_path, TAPE),
+            vec![Value::Null; 7]
+        );
+        assert_eq!(
+            state.catalog().projected_through_sequence(TAPE).unwrap(),
+            ordinary_end
+        );
+        drop(state);
+        let ordinary_history = t1_checked_received(&paths, library_uuid);
+        assert!(!ordinary_history.is_empty());
+        rusqlite::Connection::open(&paths.sqlite_path)
+            .unwrap()
+            .execute("vacuum into ?1", [c0.to_str().unwrap()])
+            .expect("capture C0");
+        let plan = t2_terminal_plan(&authority, None);
+        let mut owner = authority
+            .acquire_exclusive()
+            .expect("exclusive checkpoint owner");
+        owner
+            .begin_finalization(&plan)
+            .expect("persist terminal intent");
+        t2_advance_terminal(&mut owner, &paths, TAPE);
+        owner
+            .require_finalization_recovery()
+            .expect("persist recovery-required state before restart");
+        drop(owner);
+        let recovery = authority
+            .pending_finalization()
+            .unwrap()
+            .expect("independent recovery plan");
+        assert_eq!(recovery.progress, Progress::AfterReplicaC);
+        assert!(recovery.recovery_required);
+        assert_eq!(recovery.edition_digest, plan.edition_digest);
+        assert_eq!(recovery.layout.layout_digest, plan.layout.layout_digest);
+        t2_restore_catalog(&paths, &c0, root._root.path());
+        assert_eq!(
+            t2_raw_terminal(&paths.sqlite_path, TAPE),
+            vec![Value::Null; 7]
+        );
+        assert_eq!(
+            remanence_state::projector::open(&paths.sqlite_path)
+                .unwrap()
+                .write_handle()
+                .projected_through_sequence(TAPE)
+                .unwrap(),
+            ordinary_end
+        );
+        let state = remanence_state::StateHandle::open_with_config(paths.clone(), config.clone())
+            .expect("cold recovery replay");
+        let check_recovery = |state: &remanence_state::StateHandle| {
+            let tape = state
+                .catalog()
+                .get_tape(&TAPE)
+                .expect("read tape")
+                .expect("known tape");
+            assert_eq!(tape.state, "recovery_required");
+            let projection = tape.terminal_finalization.expect("terminal projection");
+            assert_eq!(projection.progress, Progress::AfterReplicaC);
+            assert_eq!(projection.completed_replicas, 3);
+            assert_eq!(projection.edition_digest, recovery.edition_digest);
+            assert_eq!(projection.layout_digest, recovery.layout.layout_digest);
+            assert_eq!(projection.outcome, Outcome::RecoveryRequired);
+        };
+        check_recovery(&state);
+        for _ in 0..2 {
+            assert!(state
+                .catalog()
+                .list_active_tape_io_fences()
+                .unwrap()
+                .is_empty());
+            replay_checkpoint_journal_projections(&mut state.write_handle(), &native_dir)
+                .expect("pending finalization replay is idempotent");
+            check_recovery(&state);
+        }
+        let recovery_row = t2_raw_terminal(&paths.sqlite_path, TAPE);
+        let recovery_mark = state.catalog().projected_through_sequence(TAPE).unwrap();
+        let cr = root._root.path().join("recovery.sqlite");
+        drop(state);
+        rusqlite::Connection::open(&paths.sqlite_path)
+            .unwrap()
+            .execute("vacuum into ?1", [cr.to_str().unwrap()])
+            .expect("capture CR");
+        let seal_count = || {
+            t2_native_frames(&paths, TAPE)
+                .iter()
+                .filter(|(_, r)| matches!(r, NativeRecord::Sealed { .. }))
+                .count()
+        };
+        assert_eq!(seal_count(), 0);
+        if branch == "warm" {
+            t2_restore_catalog(&paths, &cr, root._root.path());
+            let state =
+                remanence_state::StateHandle::open_with_config(paths.clone(), config.clone())
+                    .expect("warm CR open");
+            assert_eq!(t2_raw_terminal(&paths.sqlite_path, TAPE), recovery_row);
+            let fault = t2_warm_automatic_sql_fault(&paths.sqlite_path, &plan, &recovery_row);
+            let cached = state
+                .library_runtime()
+                .current_native_reference(TAPE)
+                .unwrap()
+                .unwrap();
+            let mut owner = authority
+                .acquire_exclusive_for_terminal_recovery()
+                .expect("warm seal owner");
+            owner
+                .seal(|| Ok(()))
+                .expect("publish warm Sealed without runtime refresh");
+            drop(owner);
+            let bytes = std::fs::read(&native_path).unwrap();
+            let native_end = t2_native_frames(&paths, TAPE).last().unwrap().0;
+            assert!(cached.sequence < native_end);
+            assert_eq!(t2_raw_terminal(&paths.sqlite_path, TAPE), fault);
+            assert!(state
+                .catalog()
+                .list_active_tape_io_fences()
+                .unwrap()
+                .is_empty());
+            state
+                .library_runtime()
+                .catch_up()
+                .expect("cached catch-up does not see warm seal");
+            assert_eq!(
+                state
+                    .library_runtime()
+                    .current_native_reference(TAPE)
+                    .unwrap()
+                    .unwrap(),
+                cached
+            );
+            assert_eq!(t2_raw_terminal(&paths.sqlite_path, TAPE), fault);
+            let error =
+                replay_checkpoint_journal_projections(&mut state.write_handle(), &native_dir)
+                    .expect_err("fresh helper snapshot refuses identity fault");
+            assert!(
+                error
+                    .message()
+                    .contains("terminal finalization identity changed in tape-log projection"),
+                "{error}"
+            );
+            assert!(state.library_runtime().projection_lag(TAPE).is_none());
+            assert_eq!(std::fs::read(&native_path).unwrap(), bytes);
+            assert!(state
+                .catalog()
+                .list_active_tape_io_fences()
+                .unwrap()
+                .is_empty());
+            assert_eq!(seal_count(), 1);
+            drop(state);
+            assert_eq!(
+                t1_checked_received(&paths, library_uuid)
+                    .iter()
+                    .filter(|(r, _)| r.tag() == lib::Tag::FenceRaised)
+                    .count(),
+                0
+            );
+            continue;
+        }
+        let mut owner = authority
+            .acquire_exclusive_for_terminal_recovery()
+            .expect("acquire final host recovery");
+        let interrupted = owner
+            .seal(|| {
+                Err(remanence_state::StateError::JournalReplayFailed(
+                    "simulated sealed-checkpoint cleanup interruption".into(),
+                ))
             })
-            .count(),
-        0,
-        "startup recovery must not duplicate the native seal in the audit"
-    );
-    assert_one_native_seal(&checkpoint_dir, tape_uuid);
+            .expect_err("error after durable native seal");
+        assert!(interrupted.to_string().contains("cleanup interruption"));
+        assert!(owner.freeze().unwrap().tape_summary().sealed);
+        assert!(owner.pending_finalization().unwrap().is_none());
+        drop(owner);
+        assert_eq!(seal_count(), 1);
+        t2_restore_catalog(&paths, &c0, root._root.path());
+        let fault = t2_automatic_sql_fault(&paths.sqlite_path, &plan);
+        assert_eq!(
+            remanence_state::projector::open(&paths.sqlite_path)
+                .unwrap()
+                .write_handle()
+                .projected_through_sequence(TAPE)
+                .unwrap(),
+            ordinary_end
+        );
+        let h0 = t1_checked_received(&paths, library_uuid);
+        let sealed_bytes = std::fs::read(&native_path).unwrap();
+        assert_eq!(seal_count(), 1);
+        let error =
+            match remanence_state::StateHandle::open_with_config(paths.clone(), config.clone()) {
+                Err(error) => error,
+                Ok(_) => panic!("CF must refuse conflicting terminal identity"),
+            };
+        assert!(
+            error
+                .to_string()
+                .contains("terminal finalization identity changed in tape-log projection"),
+            "{error}"
+        );
+        assert_eq!(t2_raw_terminal(&paths.sqlite_path, TAPE), fault);
+        assert_eq!(
+            remanence_state::projector::open(&paths.sqlite_path)
+                .unwrap()
+                .write_handle()
+                .projected_through_sequence(TAPE)
+                .unwrap(),
+            ordinary_end
+        );
+        assert_eq!(std::fs::read(&native_path).unwrap(), sealed_bytes);
+        assert!(authority.freeze().unwrap().tape_summary().sealed);
+        let h1 = t1_checked_received(&paths, library_uuid);
+        assert_eq!(h1, h0);
+        assert_eq!(
+            h1.iter()
+                .filter(|(r, _)| r.tag() == lib::Tag::FenceRaised)
+                .count(),
+            0
+        );
+        t2_restore_catalog(&paths, &cr, root._root.path());
+        assert_eq!(t2_raw_terminal(&paths.sqlite_path, TAPE), recovery_row);
+        assert_eq!(
+            remanence_state::projector::open(&paths.sqlite_path)
+                .unwrap()
+                .write_handle()
+                .projected_through_sequence(TAPE)
+                .unwrap(),
+            recovery_mark
+        );
+        assert!(authority.pending_finalization().unwrap().is_none());
+        assert!(authority.freeze().unwrap().tape_summary().sealed);
+        let hs0 = t1_checked_received(&paths, library_uuid);
+        let state = remanence_state::StateHandle::open_with_config(paths.clone(), config)
+            .expect("restart after sealed checkpoint");
+        let mut open_history = Vec::new();
+        let history_end = state
+            .library_runtime()
+            .history(&mut |entry| {
+                open_history.push((entry.head().sequence, entry.head().event_kind.clone()));
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(history_end, lib::HistoryEnd::Clean);
+        assert_eq!(open_history.len(), hs0.len());
+        assert_eq!(
+            open_history.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            hs0.iter()
+                .map(|(_, receipt)| receipt.sequence)
+                .collect::<Vec<_>>()
+        );
+        let open_additions = &open_history[hs0.len()..];
+        assert!(open_additions.is_empty());
+        let sealed_row = t2_raw_terminal(&paths.sqlite_path, TAPE);
+        let sealed_mark = state.catalog().projected_through_sequence(TAPE).unwrap();
+        assert_eq!(
+            sealed_mark,
+            t2_native_frames(&paths, TAPE).last().unwrap().0
+        );
+        let check_sealed = |state: &remanence_state::StateHandle| {
+            assert_eq!(t2_raw_terminal(&paths.sqlite_path, TAPE), sealed_row);
+            assert_eq!(
+                state.catalog().projected_through_sequence(TAPE).unwrap(),
+                sealed_mark
+            );
+            let tape = state
+                .catalog()
+                .get_tape(&TAPE)
+                .expect("read sealed tape")
+                .expect("known sealed tape");
+            assert_eq!(tape.state, "sealed");
+            let outcome = tape
+                .terminal_finalization
+                .expect("sealed finalization projection")
+                .outcome;
+            assert_eq!(outcome, Outcome::Finalized);
+            assert_eq!(
+                authority
+                    .pending_finalization()
+                    .expect("read absent pending plan"),
+                None
+            );
+            assert!(state
+                .catalog()
+                .list_active_tape_io_fences()
+                .unwrap()
+                .is_empty());
+            assert_eq!(seal_count(), 1);
+            assert_one_native_seal(&native_dir, TAPE);
+        };
+        check_sealed(&state);
+        for _ in 0..2 {
+            assert!(state
+                .catalog()
+                .list_active_tape_io_fences()
+                .unwrap()
+                .is_empty());
+            replay_checkpoint_journal_projections(&mut state.write_handle(), &native_dir)
+                .expect("sealed startup replay is idempotent");
+            check_sealed(&state);
+        }
+        drop(state);
+        let hs2 = t1_checked_received(&paths, library_uuid);
+        assert_eq!(hs2, hs0);
+    }
 }
 
 fn project_no_parity_tape_with_block_size(
@@ -11643,4 +11933,448 @@ fn cu2ft_checked_received(
             .map_or([0; 32], |(_, receipt)| receipt.record_hash)
     );
     received
+}
+
+/// Decode every native frame independently of publisher return values.
+fn t2_native_frames(
+    paths: &remanence_state::StatePaths,
+    tape: [u8; 16],
+) -> Vec<(u64, remanence_state::tape_log::Record)> {
+    use remanence_state::tape_log::{
+        codec::{Decoder, Tail},
+        store::Header,
+    };
+    let path = paths
+        .journal_dir
+        .join("tapes")
+        .join(format!("{}.remtape", Uuid::from_bytes(tape).simple()));
+    let mut file = std::fs::File::open(&path).unwrap();
+    Header::decode(&mut file, tape).unwrap();
+    let offset = std::io::Seek::stream_position(&mut file).unwrap();
+    let mut decoder = Decoder::at(file, 1, offset);
+    let mut frames = Vec::new();
+    let mut end = offset;
+    while let Some(frame) = decoder.next_frame().unwrap() {
+        assert_eq!(frame.sequence, frames.len() as u64 + 1);
+        end = frame.end;
+        frames.push((frame.sequence, frame.record.clone()));
+    }
+    assert_eq!(decoder.tail(), Tail::Complete);
+    assert_eq!(end, std::fs::metadata(path).unwrap().len());
+    frames
+}
+
+/// Publish an ordinary three-block object through explicit production prerequisites.
+fn t2_ordinary_native(
+    state: &remanence_state::StateHandle,
+    tape: [u8; 16],
+    seed: u8,
+) -> remanence_state::TapeAuthority {
+    use remanence_state::authority::{
+        AuthorityCommit, ObjectPayload, TapeAuthorityView, TapeAuthorityWriter,
+    };
+    use remanence_state::tape_log::{Record, SessionDrive, SessionEndReason};
+    let paths = state.paths();
+    let authority = remanence_state::TapeAuthority::open(
+        paths.journal_dir.join("tapes"),
+        tape,
+        &paths.sqlite_path,
+    )
+    .unwrap();
+    let object = Uuid::from_bytes([seed; 16]).to_string();
+    assert!(state
+        .catalog()
+        .get_native_object(&object)
+        .unwrap()
+        .is_none());
+    assert_eq!(state.catalog().projected_through_sequence(tape).unwrap(), 0);
+    let mut owner = authority.acquire_exclusive().unwrap();
+    owner
+        .publish_initialized(
+            262144,
+            None,
+            remanence_parity::CommitCursor {
+                partition: 0,
+                lba: 2,
+            },
+        )
+        .unwrap();
+    let session = [seed.wrapping_add(8); 16];
+    let opened = "2026-07-21T00:00:00Z";
+    let serial = "T2-ORDINARY-DRIVE";
+    let drive_uuid = [0xd2; 16];
+    owner
+        .open_session(
+            session,
+            opened.into(),
+            SessionDrive {
+                serial: serial.into(),
+                vendor: None,
+                product: None,
+                endpoint: remanence_state::library_log::DriveKey::Standalone(
+                    remanence_state::library_log::Standalone {
+                        drive_serial: serial.into(),
+                    },
+                ),
+                drive_uuid: Some(drive_uuid),
+            },
+        )
+        .unwrap();
+    let before = t2_native_frames(paths, tape);
+    assert_eq!(before.len(), 2);
+    assert!(matches!(before[0].1, Record::Initialized(_)));
+    assert!(matches!(before[1].1, Record::SessionOpened(_)));
+    assert!(!owner.freeze().unwrap().tape_summary().is_fresh());
+    assert!(state
+        .catalog()
+        .get_native_object(&object)
+        .unwrap()
+        .is_none());
+    assert_eq!(state.catalog().projected_through_sequence(tape).unwrap(), 0);
+    let report = AuthorityCommit {
+        session_id: Some(session),
+        committed_at_utc: "2026-07-21T00:00:01Z".into(),
+        ordinal: 1,
+        object_count: 1,
+        protected: 0,
+        total: 3,
+        cursor: remanence_parity::CommitCursor {
+            partition: 0,
+            lba: 6,
+        },
+        tape_uuid: tape,
+        operation_id: [0x61; 16],
+        next_file: 2,
+        block_size: 262144,
+        payloads: vec![ObjectPayload {
+            projection: remanence_state::tape_log::payload::CommittedObjectProjection {
+                object: NativeObjectProjectionInput {
+                    object_id: object.clone(),
+                    caller_object_id: Some("restart-object-1".into()),
+                    body_format: "rem-object-v1".into(),
+                    logical_size_bytes: Some(786432),
+                    content_hash: Some(vec![seed; 32]),
+                    metadata_hash: Some(vec![seed.wrapping_add(1); 32]),
+                    created_at_utc: Some("2026-07-21T00:00:01Z".into()),
+                },
+                instance: NativeObjectInstanceProjectionInput {
+                    object_id: object.clone(),
+                    tape_uuid: tape,
+                    tape_file_number: 1,
+                    first_body_lba: 1,
+                    first_parity_data_ordinal: None,
+                    protected_until_ordinal: None,
+                    status: "committed".into(),
+                    representation: OBJECT_INSTANCE_REPRESENTATION_PLAINTEXT.into(),
+                    recipient_epoch_ids: None,
+                    metadata_frame_len: None,
+                    plaintext_digest: Some(vec![seed.wrapping_add(2); 32]),
+                    stored_digest: Some(vec![seed.wrapping_add(2); 32]),
+                },
+                block_size: 262144,
+                block_count: 3,
+                fresh_tape: true,
+                total_committed_ordinals: 3,
+                object_recovery_row: remanence_parity::ObjectRecoveryRow::plaintext(
+                    1,
+                    3,
+                    1,
+                    1,
+                    1,
+                    [seed.wrapping_add(1); 32],
+                )
+                .with_object_id(object.as_bytes().to_vec()),
+            },
+            files: Vec::new(),
+        }],
+        scheme: None,
+        object_files: Vec::new(),
+        barrier: None,
+        finalization: None,
+        sealed: false,
+        seal_due: None,
+        check: None,
+    };
+    owner
+        .publish_report(&report)
+        .expect("publish ordinary native object");
+    owner
+        .end_session(
+            session,
+            "2026-07-21T00:00:02Z".into(),
+            SessionEndReason::CleanClose,
+            None,
+            std::iter::empty(),
+        )
+        .unwrap();
+    let snapshot = owner.freeze().unwrap();
+    let summary = snapshot.tape_summary();
+    assert_eq!(summary.object_count, 1);
+    assert_eq!(summary.block_size, 262144);
+    assert_eq!(summary.scheme, None);
+    assert_eq!((summary.cursor.partition, summary.cursor.lba), (0, 6));
+    assert_eq!(summary.next_file, 2);
+    assert_eq!((summary.total, summary.protected), (3, 0));
+    assert!(summary.open_session.is_none());
+    assert!(summary.finalization.is_none());
+    assert!(!summary.sealed);
+    let frames = t2_native_frames(paths, tape);
+    let initialized: Vec<_> = frames
+        .iter()
+        .filter(|(_, r)| matches!(r, Record::Initialized(_)))
+        .collect();
+    let sessions: Vec<_> = frames
+        .iter()
+        .filter_map(|(n, r)| {
+            if let Record::SessionOpened(s) = r {
+                Some((*n, s))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let commits: Vec<_> = frames
+        .iter()
+        .filter_map(|(n, r)| {
+            if let Record::Committed(c) = r {
+                Some((*n, c))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        (initialized.len(), sessions.len(), commits.len()),
+        (1, 1, 1)
+    );
+    assert!(initialized[0].0 < commits[0].0 && sessions[0].0 < commits[0].0);
+    assert_eq!(sessions[0].1.drive.serial, serial);
+    assert_ne!(sessions[0].1.drive.serial, "DRV-FIXTURE");
+    assert_eq!(sessions[0].1.drive.drive_uuid, Some(drive_uuid));
+    assert_ne!(sessions[0].1.drive.drive_uuid, Some([0xd1; 16]));
+    assert_eq!(sessions[0].1.opened_at_utc, opened);
+    assert_ne!(sessions[0].1.opened_at_utc, commits[0].1.committed_at_utc);
+    assert_eq!(sessions[0].1.session_id, session);
+    assert_eq!(commits[0].1.session_id, Some(sessions[0].1.session_id));
+    let closed_end = frames.last().unwrap().0;
+    assert!(matches!(frames.last().unwrap().1, Record::SessionEnded(_)));
+    state.library_runtime().refresh_native(&snapshot).unwrap();
+    state.library_runtime().catch_up().unwrap();
+    let projected = state.catalog().get_native_object(&object).unwrap().unwrap();
+    assert_eq!(projected.instances.len(), 1);
+    assert_eq!(projected.instances[0].status, "committed");
+    assert_eq!(projected.instances[0].tape_uuid, tape);
+    assert_eq!(
+        state.catalog().projected_through_sequence(tape).unwrap(),
+        closed_end
+    );
+    drop(owner);
+    authority
+}
+
+/// Construct the ruled layout from the actual closed native append boundary.
+fn t2_terminal_plan(
+    authority: &remanence_state::TapeAuthority,
+    manual: Option<remanence_state::ManualTerminalFinalizationIdentity>,
+) -> remanence_state::authority::AuthorityFinalization {
+    use remanence_state::authority::TapeAuthorityView;
+    let snapshot = authority.freeze().unwrap();
+    let s = snapshot.tape_summary();
+    let layout = remanence_parity::TerminalTailLayout::new(
+        s.cursor.partition,
+        s.block_size,
+        s.next_file,
+        s.cursor.lba,
+        3,
+        remanence_parity::index_separation_records(
+            s.block_size,
+            remanence_parity::DEFAULT_INDEX_SEPARATION_BYTES,
+        )
+        .expect("gap records"),
+    )
+    .expect("terminal layout");
+    let is_manual = manual.is_some();
+    remanence_state::authority::AuthorityFinalization {
+        tape_uuid: authority.authority_summary().unwrap().tape_uuid,
+        trigger: if is_manual {
+            remanence_state::TerminalFinalizationTrigger::OperatorCloseOut
+        } else {
+            remanence_state::TerminalFinalizationTrigger::ReachedLowWatermark
+        },
+        manual,
+        progress: remanence_state::TerminalFinalizationProgress::BeforeReplicaA,
+        recovery_required: false,
+        edition_id: [if is_manual { 0x94 } else { 0x24 }; 16],
+        edition_sequence: 2,
+        edition_digest: [if is_manual { 0x95 } else { 0x25 }; 32],
+        writer_version: if is_manual {
+            "restart-manual-test"
+        } else {
+            "restart-test"
+        }
+        .into(),
+        write_timestamp: if is_manual {
+            "2026-08-10T00:00:00Z"
+        } else {
+            "2026-08-09T00:00:00Z"
+        }
+        .into(),
+        terminal_prefix: None,
+        layout: remanence_state::TerminalFinalizationLayout::try_from(layout)
+            .expect("persist layout"),
+    }
+}
+
+/// Decode the whole tape-log file before and after each production terminal successor.
+/// Check the retained frame prefix, component index/count, and common decision from those frames.
+fn t2_advance_terminal(
+    owner: &mut remanence_state::TapeAuthorityLease,
+    paths: &remanence_state::StatePaths,
+    tape: [u8; 16],
+) {
+    use remanence_state::authority::TapeAuthorityWriter;
+    use remanence_state::tape_log::Record;
+    use remanence_state::TerminalFinalizationProgress::*;
+    let mut decision = None;
+    for (index, (before, after)) in [
+        (BeforeReplicaA, AfterReplicaA),
+        (AfterReplicaA, AfterSeparationAb),
+        (AfterSeparationAb, AfterReplicaB),
+        (AfterReplicaB, AfterSeparationBc),
+        (AfterSeparationBc, AfterReplicaC),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let frames_before = t2_native_frames(paths, tape);
+        owner
+            .advance_finalization(before, after)
+            .expect("validated native successor");
+        let frames_after = t2_native_frames(paths, tape);
+        let prefix_kept = frames_after.starts_with(&frames_before);
+        assert!(prefix_kept);
+        let Some((
+            _,
+            Record::ComponentWritten {
+                component,
+                decision: step_decision,
+                ..
+            },
+        )) = frames_after.last()
+        else {
+            panic!("native successor must end with ComponentWritten");
+        };
+        assert_eq!(*component, index as u8);
+        let component_written_total = frames_after
+            .iter()
+            .filter(|(_, record)| matches!(record, Record::ComponentWritten { .. }))
+            .count();
+        assert_eq!(component_written_total, index + 1);
+        let expected_decision = *decision.get_or_insert(*step_decision);
+        assert_eq!(*step_decision, expected_decision);
+    }
+}
+
+/// Read the entire disposable terminal tuple without opening a repairing runtime.
+fn t2_raw_terminal(path: &Path, tape: [u8; 16]) -> Vec<rusqlite::types::Value> {
+    rusqlite::Connection::open(path).unwrap().query_row("select finalization_trigger, finalization_operation_id, finalization_progress, finalization_edition_digest, finalization_layout_digest, completed_replicas, finalization_outcome from tapes where tape_uuid=?1",[tape.as_slice()],|r| (0..7).map(|i|r.get(i)).collect()).unwrap()
+}
+
+/// Seed and immediately witness the four SQL images without changing source authority.
+fn t2_manual_sql_image(
+    path: &Path,
+    plan: &remanence_state::authority::AuthorityFinalization,
+    operation: [u8; 16],
+    image: u8,
+) {
+    use rusqlite::types::Value;
+    let raw = rusqlite::Connection::open(path).expect("open raw index connection");
+    let key = Uuid::from_u128(0x9302).to_string();
+    raw.execute("delete from idempotency_keys where actor_fingerprint=?1 and operation_kind=?2 and idempotency_key=?3",rusqlite::params!["user:restart-operator",FINALIZE_TAPE_OPERATION_KIND,key]).expect("remove idempotency half");
+    if image & 1 != 0 {
+        raw.execute("insert into idempotency_keys(actor_fingerprint,operation_kind,idempotency_key,request_fingerprint,operation_id,updated_at_utc) values(?1,?2,?3,?4,?5,?6)",rusqlite::params!["user:restart-operator",FINALIZE_TAPE_OPERATION_KIND,key,[0x93u8;32].as_slice(),Uuid::from_bytes(operation).to_string(),"2026-08-10T00:00:00Z"]).expect("seed exact SQL binding");
+    }
+    let expected = if image & 2 != 0 {
+        raw.execute("update tapes set finalization_trigger='operator_close_out',finalization_operation_id=?2,finalization_progress='before_replica_a',finalization_edition_digest=?3,finalization_layout_digest=?4,completed_replicas=0,finalization_outcome='in_progress' where tape_uuid=?1",rusqlite::params![plan.tape_uuid.as_slice(),Uuid::from_bytes(operation).to_string(),plan.edition_digest.as_slice(),plan.layout.layout_digest.as_slice()]).expect("seed finalization projection");
+        vec![
+            Value::Text("operator_close_out".into()),
+            Value::Text(Uuid::from_bytes(operation).to_string()),
+            Value::Text("before_replica_a".into()),
+            Value::Blob(plan.edition_digest.to_vec()),
+            Value::Blob(plan.layout.layout_digest.to_vec()),
+            Value::Integer(0),
+            Value::Text("in_progress".into()),
+        ]
+    } else {
+        raw.execute("update tapes set finalization_trigger=NULL,finalization_operation_id=NULL,finalization_progress=NULL,finalization_edition_digest=NULL,finalization_layout_digest=NULL,completed_replicas=NULL,finalization_outcome=NULL where tape_uuid=?1",[plan.tape_uuid.as_slice()]).unwrap();
+        vec![Value::Null; 7]
+    };
+    assert_eq!(t2_raw_terminal(path, plan.tape_uuid), expected);
+    let bindings: Vec<(Vec<u8>,String)> = raw.prepare("select request_fingerprint,operation_id from idempotency_keys where actor_fingerprint=?1 and operation_kind=?2 and idempotency_key=?3").unwrap().query_map(rusqlite::params!["user:restart-operator",FINALIZE_TAPE_OPERATION_KIND,key],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<Result<_,_>>().unwrap();
+    assert_eq!(
+        bindings,
+        if image & 1 != 0 {
+            vec![(vec![0x93; 32], Uuid::from_bytes(operation).to_string())]
+        } else {
+            vec![]
+        }
+    );
+}
+
+/// Restore only the owning fixture's released catalog, leaving both source logs intact.
+fn t2_restore_catalog(paths: &remanence_state::StatePaths, image: &Path, owner: &Path) {
+    assert!(paths.sqlite_path.starts_with(owner));
+    assert!(image.starts_with(owner));
+    for suffix in ["", "-wal", "-shm"] {
+        let path = std::path::PathBuf::from(format!("{}{suffix}", paths.sqlite_path.display()));
+        if path.exists() {
+            std::fs::remove_file(path).expect("remove released SQL image");
+        }
+    }
+    std::fs::copy(image, &paths.sqlite_path).expect("restore captured SQL image");
+}
+
+/// Corrupt only the automatic terminal projection and witness all seven raw fields.
+fn t2_automatic_sql_fault(
+    path: &Path,
+    plan: &remanence_state::authority::AuthorityFinalization,
+) -> Vec<rusqlite::types::Value> {
+    use rusqlite::types::Value;
+    let mut digest = plan.edition_digest;
+    digest[0] ^= 0xff;
+    rusqlite::Connection::open(path).unwrap().execute("update tapes set finalization_trigger='reached_low_watermark',finalization_operation_id=NULL,finalization_progress='before_replica_a',finalization_edition_digest=?2,finalization_layout_digest=?3,completed_replicas=0,finalization_outcome='in_progress' where tape_uuid=?1",rusqlite::params![plan.tape_uuid.as_slice(),digest.as_slice(),plan.layout.layout_digest.as_slice()]).expect("seed a contradiction reached only by sealed projection");
+    let row = t2_raw_terminal(path, plan.tape_uuid);
+    assert_eq!(
+        row,
+        vec![
+            Value::Text("reached_low_watermark".into()),
+            Value::Null,
+            Value::Text("before_replica_a".into()),
+            Value::Blob(digest.to_vec()),
+            Value::Blob(plan.layout.layout_digest.to_vec()),
+            Value::Integer(0),
+            Value::Text("in_progress".into())
+        ]
+    );
+    row
+}
+
+/// Seed only the four warm fault fields and witness the other three against saved CR.
+fn t2_warm_automatic_sql_fault(
+    path: &Path,
+    plan: &remanence_state::authority::AuthorityFinalization,
+    cr_row: &[rusqlite::types::Value],
+) -> Vec<rusqlite::types::Value> {
+    use rusqlite::types::Value;
+    let mut digest = plan.edition_digest;
+    digest[0] ^= 0xff;
+    rusqlite::Connection::open(path).unwrap().execute("update tapes set finalization_progress='before_replica_a',completed_replicas=0,finalization_edition_digest=?2,finalization_outcome='in_progress' where tape_uuid=?1",rusqlite::params![plan.tape_uuid.as_slice(),digest.as_slice()]).expect("seed only the warm terminal identity fault fields");
+    let mut expected = cr_row.to_vec();
+    expected[2] = Value::Text("before_replica_a".into());
+    expected[3] = Value::Blob(digest.to_vec());
+    expected[5] = Value::Integer(0);
+    expected[6] = Value::Text("in_progress".into());
+    let row = t2_raw_terminal(path, plan.tape_uuid);
+    assert_eq!(row, expected);
+    row
 }
