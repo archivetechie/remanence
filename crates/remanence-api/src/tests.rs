@@ -3403,7 +3403,8 @@ fn startup_replay_restores_pending_automatic_finalization_through_replica_c() {
             let state =
                 remanence_state::StateHandle::open_with_config(paths.clone(), config.clone())
                     .expect("warm CR open");
-            let fault = t2_automatic_sql_fault(&paths.sqlite_path, &plan);
+            assert_eq!(t2_raw_terminal(&paths.sqlite_path, TAPE), recovery_row);
+            let fault = t2_warm_automatic_sql_fault(&paths.sqlite_path, &plan, &recovery_row);
             let cached = state
                 .library_runtime()
                 .current_native_reference(TAPE)
@@ -12224,9 +12225,9 @@ fn t2_terminal_plan(
     }
 }
 
-/// Advance the five production-validated terminal successors in order.
+/// Advance each production terminal successor and independently read its persisted progress.
 fn t2_advance_terminal(owner: &mut remanence_state::TapeAuthorityLease) {
-    use remanence_state::authority::TapeAuthorityWriter;
+    use remanence_state::authority::{TapeAuthorityView, TapeAuthorityWriter};
     use remanence_state::TerminalFinalizationProgress::*;
     for (before, after) in [
         (BeforeReplicaA, AfterReplicaA),
@@ -12235,9 +12236,13 @@ fn t2_advance_terminal(owner: &mut remanence_state::TapeAuthorityLease) {
         (AfterReplicaB, AfterSeparationBc),
         (AfterSeparationBc, AfterReplicaC),
     ] {
-        let next = owner
+        owner
             .advance_finalization(before, after)
             .expect("validated native successor");
+        let next = owner
+            .pending_finalization()
+            .expect("read persisted native successor")
+            .expect("native successor remains pending");
         assert_eq!(next.progress, after);
     }
 }
@@ -12323,5 +12328,25 @@ fn t2_automatic_sql_fault(
             Value::Text("in_progress".into())
         ]
     );
+    row
+}
+
+/// Seed only the four warm fault fields and witness the other three against saved CR.
+fn t2_warm_automatic_sql_fault(
+    path: &Path,
+    plan: &remanence_state::authority::AuthorityFinalization,
+    cr_row: &[rusqlite::types::Value],
+) -> Vec<rusqlite::types::Value> {
+    use rusqlite::types::Value;
+    let mut digest = plan.edition_digest;
+    digest[0] ^= 0xff;
+    rusqlite::Connection::open(path).unwrap().execute("update tapes set finalization_progress='before_replica_a',completed_replicas=0,finalization_edition_digest=?2,finalization_outcome='in_progress' where tape_uuid=?1",rusqlite::params![plan.tape_uuid.as_slice(),digest.as_slice()]).expect("seed only the warm terminal identity fault fields");
+    let mut expected = cr_row.to_vec();
+    expected[2] = Value::Text("before_replica_a".into());
+    expected[3] = Value::Blob(digest.to_vec());
+    expected[5] = Value::Integer(0);
+    expected[6] = Value::Text("in_progress".into());
+    let row = t2_raw_terminal(path, plan.tape_uuid);
+    assert_eq!(row, expected);
     row
 }
