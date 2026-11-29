@@ -3022,7 +3022,7 @@ fn startup_replay_retires_only_companion_only_manual_acceptance() {
                     .accept_preparation()
                     .expect("accept SOURCE preparation");
                 assert_eq!(count_decided(SOURCE), 1);
-                t2_advance_terminal(&mut owner);
+                t2_advance_terminal(&mut owner, &paths, SOURCE);
                 owner.seal(|| Ok(())).expect("seal SOURCE");
             }
             drop(owner);
@@ -3330,7 +3330,7 @@ fn startup_replay_restores_pending_automatic_finalization_through_replica_c() {
         owner
             .begin_finalization(&plan)
             .expect("persist terminal intent");
-        t2_advance_terminal(&mut owner);
+        t2_advance_terminal(&mut owner, &paths, TAPE);
         owner
             .require_finalization_recovery()
             .expect("persist recovery-required state before restart");
@@ -12225,25 +12225,53 @@ fn t2_terminal_plan(
     }
 }
 
-/// Advance each production terminal successor and independently read its persisted progress.
-fn t2_advance_terminal(owner: &mut remanence_state::TapeAuthorityLease) {
-    use remanence_state::authority::{TapeAuthorityView, TapeAuthorityWriter};
+/// Decode the whole tape-log file before and after each production terminal successor.
+/// Check the retained frame prefix, component index/count, and common decision from those frames.
+fn t2_advance_terminal(
+    owner: &mut remanence_state::TapeAuthorityLease,
+    paths: &remanence_state::StatePaths,
+    tape: [u8; 16],
+) {
+    use remanence_state::authority::TapeAuthorityWriter;
+    use remanence_state::tape_log::Record;
     use remanence_state::TerminalFinalizationProgress::*;
-    for (before, after) in [
+    let mut decision = None;
+    for (index, (before, after)) in [
         (BeforeReplicaA, AfterReplicaA),
         (AfterReplicaA, AfterSeparationAb),
         (AfterSeparationAb, AfterReplicaB),
         (AfterReplicaB, AfterSeparationBc),
         (AfterSeparationBc, AfterReplicaC),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let frames_before = t2_native_frames(paths, tape);
         owner
             .advance_finalization(before, after)
             .expect("validated native successor");
-        let next = owner
-            .pending_finalization()
-            .expect("read persisted native successor")
-            .expect("native successor remains pending");
-        assert_eq!(next.progress, after);
+        let frames_after = t2_native_frames(paths, tape);
+        let prefix_kept = frames_after.starts_with(&frames_before);
+        assert!(prefix_kept);
+        let Some((
+            _,
+            Record::ComponentWritten {
+                component,
+                decision: step_decision,
+                ..
+            },
+        )) = frames_after.last()
+        else {
+            panic!("native successor must end with ComponentWritten");
+        };
+        assert_eq!(*component, index as u8);
+        let component_written_total = frames_after
+            .iter()
+            .filter(|(_, record)| matches!(record, Record::ComponentWritten { .. }))
+            .count();
+        assert_eq!(component_written_total, index + 1);
+        let expected_decision = *decision.get_or_insert(*step_decision);
+        assert_eq!(*step_decision, expected_decision);
     }
 }
 
