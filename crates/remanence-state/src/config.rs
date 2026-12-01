@@ -13,6 +13,8 @@ pub const DEFAULT_TAPE_BLOCK_SIZE_BYTES: u64 = 256 * 1024;
 
 /// Default fixed ceiling shared by append spools and read reservoirs.
 pub const DEFAULT_IO_MEMORY_CEILING_BYTES: u64 = 24 * 1024 * 1024 * 1024;
+/// Default room a disk spool requires beyond an object's declared size.
+pub const DEFAULT_SPOOL_DISK_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 /// Default target size of one overlap append's receive ring.
 pub const DEFAULT_APPEND_RING_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Default limit on client inactivity while receiving an append stream.
@@ -113,6 +115,12 @@ pub struct DaemonConfig {
     /// Required operator acknowledgment when `spool_dir` is RAM-backed tmpfs.
     #[serde(default, deserialize_with = "deserialize_optional_byte_size")]
     pub spool_tmpfs_ram_budget: Option<u64>,
+    /// Room required beyond an object's declared size before a disk spool admits it.
+    #[serde(
+        default = "default_spool_disk_reserve",
+        deserialize_with = "deserialize_byte_size"
+    )]
+    pub spool_disk_reserve: u64,
     /// Fixed aggregate budget for spool, overlap-ring, and read-reservoir memory.
     #[serde(
         default = "default_io_memory_ceiling",
@@ -479,6 +487,10 @@ impl Default for TapeIoConfig {
 
 const fn default_io_memory_ceiling() -> u64 {
     DEFAULT_IO_MEMORY_CEILING_BYTES
+}
+
+const fn default_spool_disk_reserve() -> u64 {
+    DEFAULT_SPOOL_DISK_RESERVE_BYTES
 }
 
 const fn default_append_ring_bytes() -> u64 {
@@ -1468,6 +1480,24 @@ id = "camera copy a"
             config.daemon.spool_tmpfs_ram_budget,
             Some(16 * 1024 * 1024 * 1024)
         );
+    }
+
+    #[test]
+    fn daemon_spool_disk_reserve_defaults_parses_and_unknown_keys_stay_refused() {
+        let config = parse_config_toml(&valid_config()).expect("valid config");
+        assert_eq!(config.daemon.spool_disk_reserve, 1024 * 1024 * 1024);
+        assert_eq!(
+            config.daemon.spool_disk_reserve,
+            DEFAULT_SPOOL_DISK_RESERVE_BYTES
+        );
+
+        let configured = with_daemon_lines("spool_disk_reserve = \"64 GiB\"\n");
+        let config = parse_config_toml(&configured).expect("spool_disk_reserve parses");
+        assert_eq!(config.daemon.spool_disk_reserve, 64 * 1024 * 1024 * 1024);
+
+        let misspelt = with_daemon_lines("spool_disk_reserved = \"64 GiB\"\n");
+        let err = parse_config_toml(&misspelt).expect_err("unknown daemon key must fail");
+        assert!(err.to_string().contains("unknown field"), "{err}");
     }
 
     #[test]

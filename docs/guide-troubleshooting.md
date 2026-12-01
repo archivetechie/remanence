@@ -832,7 +832,7 @@ layers — seeing one does not imply the others tripped too.
 | Message | Cause and fix |
 |---|---|
 | `error: load config ...` | TOML parse or validation failure. Unknown keys are hard errors; all paths must be absolute; `listen` requires `[daemon.tls]`; `tape_io.legacy_single_block`/`tape_io.pipelined_submission` are not accepted keys and fail to load with a specific message; the pipelined path is the only path for streaming reads and writes, so delete the key. (Full verification reads one block per command and does not use it.) |
-| `daemon.io_memory_ceiling must be non-zero` / `... exceeds daemon.io_memory_ceiling` (on `spool_tmpfs_ram_budget` or `tape_io.read_reservoir_bytes`) | The shared I/O memory budget is zero, or a per-purpose reservation exceeds it. `io_memory_ceiling` (default 24 GiB) is the hard cap shared by the append spool and every drive's read reservoir. |
+| `daemon.io_memory_ceiling must be non-zero` / `... exceeds daemon.io_memory_ceiling` (on `spool_tmpfs_ram_budget` or `tape_io.read_reservoir_bytes`) | The shared I/O memory budget is zero, or a per-purpose reservation exceeds it. `io_memory_ceiling` (default 24 GiB) is the hard cap shared by a tmpfs append spool and every drive's read reservoir. |
 | `tape_io reservoir watermarks require 0 < read_reservoir_low_pct < read_reservoir_high_pct <= 100` | Watermark percentages misordered or out of range. |
 | `tape_io.staging_ring_buffers` validation failure | Must be in `2..=16`. |
 | `untrusted state volume ...` | State, journal, audit, index, cache, or socket path sits on tmpfs/NFS/SMB/overlayfs and `journal.require_trusted_volume` is `true` (the default). Move the state or consciously disable the filesystem-type check. The journal directory's own check (the local-filesystem allow-list, write-barrier options and ZFS flush switches described under `journal volume rejected` above) always applies, regardless of this setting or `--allow-untrusted-state-volume`. |
@@ -1088,6 +1088,24 @@ Pool writes fail closed on a set of preconditions. The common refusals:
 - `medium is write-protected` — the physical tab.
 - `daemon has no write spool (read-only mode)` — the daemon is running
   with `read_only = true`.
+- `append spool has no room: object of <N> bytes plus
+  daemon.spool_disk_reserve of <N> bytes exceeds <N> bytes free in
+  <spool_dir> (<N> bytes of other appends still arriving)` is gRPC
+  `RESOURCE_EXHAUSTED`, from a spool on a disk. The object's declared size
+  plus the reserve does not fit in the free space of the spool's filesystem,
+  less what appends admitted earlier have still to deliver. No byte of the
+  object was received, no drive command was issued for it, and the daemon
+  leaves the write session open. Wait for the other appends to finish, free
+  space on that filesystem, or lower `spool_disk_reserve`; then send the
+  append again.
+- `append spool is full: <spool_dir> ran out of space after <N> bytes of
+  this object; no tape was written` is gRPC `RESOURCE_EXHAUSTED`, from a
+  spool on a disk. The filesystem or a quota on it filled while a chunk was
+  written: the admission check cannot see other writers on the same
+  filesystem. The daemon removed its partial spool file, issued no drive
+  command for the object and leaves the write session open. Free space or
+  raise the quota, or wait for the other writers; then send the append
+  again. Lowering `spool_disk_reserve` frees nothing.
 - `write session poisoned by a failed append; abort the session and open
   a new one` — the session-level poison: the first failed `AppendObject`
   in a write session poisons it permanently, so a retry cannot silently

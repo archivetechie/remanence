@@ -380,9 +380,13 @@ finalization.
    arrive. The daemon checks the caller's digest before writing to tape and
    verifies that the completed spool size matches the received byte count
    before motion. Preparation reuses the receipt digest; the writer also checks
-   the streamed bytes. Spool memory shares `daemon.io_memory_ceiling` (default
-   24 GiB) with rings and read reservoirs. A tmpfs spool also requires an
-   acknowledged `spool_tmpfs_ram_budget`. Startup deletes spool files left by
+   the streamed bytes. A spool on tmpfs or ramfs counts every chunk against
+   `daemon.io_memory_ceiling` (default 24 GiB), which it shares with rings and
+   read reservoirs, and requires an acknowledged `spool_tmpfs_ram_budget`. A
+   spool on any other filesystem reserves no I/O memory: an object is admitted
+   when its declared size plus `daemon.spool_disk_reserve` fits in the
+   filesystem's free space, less the bytes of other appends admitted and still
+   arriving. Startup deletes spool files left by
    the daemon's earlier unclean exit before resolving the budget. The
    [configuration reference](reference-configuration.md) lists the admission
    settings.
@@ -587,7 +591,7 @@ proves its device position with a real READ POSITION. Byte-range reads also
 hold back data from the decoder until a proof has covered it (the
 proof-frontier check), so a caller streaming a range never receives bytes the
 drive has not confirmed reaching. The reservoir draws on the same
-`daemon.io_memory_ceiling` budget as the write-side spool. Every pipeline run
+`daemon.io_memory_ceiling` budget as a write-side spool on tmpfs. Every pipeline run
 writes two structured JSON diagnostic log lines (`open` and `close`, target
 `remanence_read_diag`) with occupancy, park-cycle, and feed-gap timings;
 [Troubleshooting](guide-troubleshooting.md) explains how to read them.

@@ -51,12 +51,20 @@ impl Spool {
                 format!("spool size cap exceeded at {}", self.path.display()),
             ));
         }
-        self.file.write_all(bytes).map_err(|err| {
+        self.write_file(bytes).map_err(|err| {
             std::io::Error::new(err.kind(), format!("write {}: {err}", self.path.display()))
         })?;
         self.hasher.update(bytes);
         self.written = next;
         Ok(())
+    }
+
+    fn write_file(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(kind) = write_fault::take(&self.path, self.written, bytes.len() as u64) {
+            return Err(kind.into());
+        }
+        self.file.write_all(bytes)
     }
 
     /// Return the digest of accepted chunks without rereading the spool.
@@ -82,5 +90,35 @@ impl Drop for Spool {
         if !self.keep {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+/// Test-only seam: fail one file write of a spool, as a full disk or any other error
+/// would, so that the failure takes the same wrapping as a real one.
+#[cfg(test)]
+pub(crate) mod write_fault {
+    use std::io::ErrorKind;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static ARMED: Mutex<Vec<(PathBuf, u64, ErrorKind)>> = Mutex::new(Vec::new());
+
+    /// Fail, once, the write that covers byte `at_byte` of a spool file in `spool_dir`.
+    /// Tests give each fixture its own spool directory, so faults do not cross tests.
+    pub(crate) fn arm(spool_dir: &Path, at_byte: u64, kind: ErrorKind) {
+        ARMED.lock().unwrap_or_else(|err| err.into_inner()).push((
+            spool_dir.to_path_buf(),
+            at_byte,
+            kind,
+        ));
+    }
+
+    pub(super) fn take(spool_path: &Path, written: u64, len: u64) -> Option<ErrorKind> {
+        let dir = spool_path.parent()?;
+        let mut armed = ARMED.lock().unwrap_or_else(|err| err.into_inner());
+        let index = armed.iter().position(|(armed_dir, at_byte, _)| {
+            armed_dir == dir && *at_byte >= written && *at_byte - written < len
+        })?;
+        Some(armed.remove(index).2)
     }
 }
