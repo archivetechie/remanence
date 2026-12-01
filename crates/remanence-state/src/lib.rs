@@ -12,7 +12,6 @@ pub mod authority_manifest;
 pub mod library_runtime;
 mod rebuild_sources;
 pub use authority::{TapeAuthority, TapeAuthorityLease, TerminalIndexSource};
-pub mod adapters;
 pub mod audit;
 pub mod calibration;
 pub mod checkpoint;
@@ -34,13 +33,6 @@ pub mod paths;
 pub mod state;
 pub mod tape_log;
 
-pub use adapters::{
-    append_library_audit_event, append_parity_recovery_event, append_sidecar_metadata_health_event,
-    library_audit_event_record, parity_recovery_audit_record, sidecar_metadata_health_audit_record,
-    Layer2AuditEventTag, Layer2AuditOpTag, Layer2AuditOutcomeTag, Layer2RescanWarningTag,
-    Layer2SpaceKindTag, Layer3cAuditEventTag, Layer3cRecoveryOutcomeTag,
-    Layer3cSidecarMetadataHealthTag, SharedAuditAdapter, StripePositionTag,
-};
 pub use audit::{
     AuditActor, AuditEvent, AuditEventRecord, AuditReceipt, AuditRecord, AuditSink, AuditSubject,
     FileAuditLog, SourceLayer,
