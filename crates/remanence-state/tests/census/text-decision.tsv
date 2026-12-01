@@ -317,7 +317,6 @@ crates/remanence-parity/src/terminal_inventory.rs::verify_terminal_index_after_d
 crates/remanence-parity/src/terminal_inventory/one_pass.rs::verify_terminal_index_full_with_route::text-equality	1
 crates/remanence-parity/src/verify_protected.rs::verify_sidecar_observed::text-equality	1
 crates/remanence-parity/src/verify_protected/forward.rs::with_crc::text-match	1
-crates/remanence-state/src/adapters.rs::library_detail::text-equality	1
 crates/remanence-state/src/audit.rs::actor_from_cbor::text-match	3
 crates/remanence-state/src/audit.rs::parse::text-match	51
 crates/remanence-state/src/audit.rs::writer_software::text-equality	1
