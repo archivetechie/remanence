@@ -7,6 +7,11 @@ use crate::model::TAR_RECORD_SIZE;
 
 const PAD_KEY: &str = "REMANENCE.pad";
 
+/// Identify the alignment filler that readers validate without retaining per entry.
+pub(crate) fn is_alignment_pad_key(key: &str) -> bool {
+    key == PAD_KEY
+}
+
 /// Encode pax records in deterministic key order.
 pub fn encode_pax_records(records: &BTreeMap<String, String>) -> Result<Vec<u8>, FormatError> {
     let mut out = Vec::new();

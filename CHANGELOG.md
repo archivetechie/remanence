@@ -6,6 +6,12 @@ per-release summaries.
 
 ## Unreleased
 
+- The entries a reader returns for a REM object no longer hold the `REMANENCE.pad`
+  alignment filler; each entry keeps its other header records as before, and the
+  reader still validates the filler record. Admitting a canonical object with many
+  small members had held about one block of memory per member until the admission
+  ended: about 5 GiB for 20,000 members at 256 KiB blocks.
+
 ## 0.2.0 — 2026-11-23
 
 - Release builds remap source paths and run on Ubuntu 24.04. The workflow
