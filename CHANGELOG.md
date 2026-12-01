@@ -6,6 +6,21 @@ per-release summaries.
 
 ## Unreleased
 
+- An empty `file_id` on `ReadObjectRange` and `ReadFile` returns exactly the
+  bytes whose SHA-256 is the catalogue's recorded content hash of the object,
+  and is refused with `FAILED_PRECONDITION` before any tape motion when the
+  copy on the session's tape holds no such bytes. Three behaviours change for
+  existing objects that have a content hash. An object appended as built
+  (`AppendCanonicalPlaintextObjectStart`) with one member returns its stored
+  bytes, where it returned the member. Such an object with several members is
+  served, where a ranged read was refused and a whole read failed after sending
+  member bytes. A copy whose representation is `encrypted` or `unknown` is
+  refused, where a read was attempted. A whole read (`ReadFile`, or
+  `ReadObjectRange` with both offsets zero) now hashes what it streams and ends
+  with `DATA_LOSS` when the digest is not the content hash. Reads by `file_id`,
+  and reads of objects without a content hash, are unchanged. The API reference
+  describes the rule under "Reading an object with an empty file_id".
+
 ## 0.2.0 — 2026-11-23
 
 - Release builds remap source paths and run on Ubuntu 24.04. The workflow

@@ -12,8 +12,12 @@ use remanence_library::{
     TapeIoError, TapePosition,
 };
 use remanence_parity::ParityError;
-use remanence_state::{CatalogIndex, NativeObjectFileRecord, TapeIoConfig};
+use remanence_state::{
+    CatalogIndex, NativeObjectFileRecord, NativeObjectRecord, TapeIoConfig,
+    DIGEST_ALGORITHM_SHA256, OBJECT_INSTANCE_REPRESENTATION_PLAINTEXT,
+};
 use remanence_stream::StreamingError;
+use sha2::{Digest, Sha256};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use tonic::Status;
@@ -266,6 +270,27 @@ pub(crate) fn stream_one_object(
         .get_native_object(object_id)
         .map_err(status_from_state_error)?;
     let object = object.ok_or_else(|| Status::not_found("object not found"))?;
+    // The rule for an empty `file_id` is decided from the catalogue, before any command that
+    // moves or reads the tape. Case 4 is refused here.
+    let sole_member_sha256 = match empty_file_id_read(index, &object, tape_uuid)? {
+        EmptyFileIdRead::NoContentHash => None,
+        EmptyFileIdRead::SoleMember { content_sha256 } => Some(content_sha256),
+        EmptyFileIdRead::StoredObject {
+            content_sha256,
+            whole,
+        } => {
+            return stream_stored_object(
+                drive,
+                cfg,
+                session_id,
+                tape_uuid,
+                whole,
+                content_sha256,
+                stream_chunk_bytes,
+                chunk_tx,
+            );
+        }
+    };
     let manifest_sha256 = object
         .metadata_hash
         .as_deref()
@@ -354,11 +379,74 @@ pub(crate) fn stream_one_object(
                 .map_err(|err| {
                     status_from_read_object_error(&err, format!("read object: {err}"))
                 })?;
-                let (_payload_bytes, _digest) = sink
+                let (_payload_bytes, digest) = sink
                     .finish()
                     .map_err(|err| Status::internal(format!("finish payload stream: {err}")))?;
-                Ok(())
+                // Case 2: the member streamed must be the bytes of the content hash. The
+                // comparison is made here, inside the producer, so that a difference fails the
+                // read before the stream is finished.
+                match sole_member_sha256 {
+                    Some(content_sha256) => check_content_hash(digest, content_sha256),
+                    None => Ok(()),
+                }
             },
+        );
+        (result, diagnostic_source.phases())
+    };
+    let wall = wall_started.elapsed();
+    log_restore_read_diagnostics(
+        drive,
+        RestoreDiagnosticContext {
+            session_id,
+            tape_uuid: *tape_uuid,
+            block_size_bytes: block_size_u32,
+            success: result.is_ok(),
+        },
+        phases,
+        result.as_ref().copied().unwrap_or_default(),
+        wall,
+    );
+    result.map(|_| ())
+}
+
+/// The whole read of case 3 of the empty-`file_id` rule: every block of the object's tape file,
+/// in order, through the range reader, which positions the tape itself. The bytes are hashed as
+/// they are streamed and compared with the content hash before the stream is finished.
+#[allow(clippy::too_many_arguments)]
+fn stream_stored_object(
+    drive: &mut DriveHandle,
+    cfg: &WriteOwnerConfig,
+    session_id: Uuid,
+    tape_uuid: &[u8; 16],
+    request: crate::read_core::PlaintextFileRangeReadRequest,
+    content_sha256: [u8; 32],
+    stream_chunk_bytes: u32,
+    chunk_tx: crate::read_core::ReadStreamSender,
+) -> Result<(), Status> {
+    let block_size_u32 = u32::try_from(request.block_size)
+        .map_err(|_| Status::internal("tape block size does not fit u32"))?;
+
+    // Positioning happens inside the range reader, under this same read context.
+    let _read = drive.scoped_outcome_context(remanence_library::outcome::OperationContext {
+        phase: remanence_library::outcome::Phase::Read,
+        region: remanence_library::outcome::Region::Committed(
+            request.physical_file_start_lba.unwrap_or(0)..u64::MAX,
+        ),
+        ..Default::default()
+    });
+    drive.reset_pipelined_diagnostics();
+    let wall_started = Instant::now();
+    let (result, phases) = {
+        let mut source = DriveHandleSource(drive);
+        let mut diagnostic_source = DiagnosticBlockSource::new(&mut source);
+        let result = stream_range_from_source(
+            &mut diagnostic_source,
+            request,
+            Some(content_sha256),
+            stream_chunk_bytes,
+            chunk_tx,
+            &cfg.tape_io,
+            Arc::clone(&cfg.io_memory),
         );
         (result, diagnostic_source.phases())
     };
@@ -449,6 +537,21 @@ pub(crate) fn file_range_read_request(
         .get_native_object(object_id)
         .map_err(status_from_state_error)?;
     let object = object.ok_or_else(|| Status::not_found("object not found"))?;
+    if file_id.is_empty() {
+        // Case 3: the range addresses the stored object from the start of its tape file. In
+        // cases 1 and 2 it addresses a member, resolved below as it was before the rule.
+        if let EmptyFileIdRead::StoredObject { whole, .. } =
+            empty_file_id_read(index, &object, tape_uuid)?
+        {
+            let (range_start, range_len) =
+                requested_file_range(whole.file_size_bytes, start_byte, end_byte)?;
+            return Ok(crate::read_core::PlaintextFileRangeReadRequest {
+                range_start,
+                range_len,
+                ..whole
+            });
+        }
+    }
     let file = resolve_object_file_for_range(index, object_id, file_id)?;
     let copy = object
         .instances
@@ -492,6 +595,168 @@ pub(crate) fn file_range_read_request(
     })
 }
 
+/// What an empty `file_id` addresses, for the copy of an object on the read session's tape.
+///
+/// The rule: an empty-`file_id` read returns exactly the bytes whose SHA-256 is the catalogue's
+/// recorded content hash of the object, and is refused before any tape motion otherwise. The
+/// fourth case, the refusal, is the error of [`empty_file_id_read`].
+enum EmptyFileIdRead {
+    /// Case 1: the object has no recorded content hash. The read keeps the behaviour and the
+    /// refusals it had before the rule.
+    NoContentHash,
+    /// Case 2: a plaintext copy of an object with exactly one file row, whose digest is the
+    /// content hash. The read returns that member.
+    SoleMember { content_sha256: [u8; 32] },
+    /// Case 3: a plaintext copy whose stored digest is the content hash. The read returns the
+    /// stored object, every block of its tape file in order.
+    StoredObject {
+        content_sha256: [u8; 32],
+        /// The whole stored object as a ranged read: from block 0 of the object's tape file,
+        /// the tape file's block count times the tape's block size.
+        whole: crate::read_core::PlaintextFileRangeReadRequest,
+    },
+}
+
+/// Case 4 of the empty-`file_id` rule.
+const EMPTY_FILE_ID_READ_REFUSED: &str =
+    "empty file_id read refused: this copy holds no bytes that hash to the object's content hash";
+
+/// A whole read in case 2 or 3 of the empty-`file_id` rule whose bytes hash to something else.
+const CONTENT_HASH_MISMATCH: &str =
+    "read object: the bytes read do not hash to the object's content hash";
+
+/// A whole read under the empty-`file_id` rule ends cleanly only when the bytes it streamed
+/// hash to the object's content hash. A difference is stored corruption: `DATA_LOSS`, with no
+/// retry metadata. The read routes call this before the stream is finished, so a client never
+/// sees a clean end of bytes that do not hash to the content hash.
+fn check_content_hash(read_sha256: [u8; 32], content_sha256: [u8; 32]) -> Result<(), Status> {
+    if read_sha256 == content_sha256 {
+        Ok(())
+    } else {
+        Err(Status::data_loss(CONTENT_HASH_MISMATCH))
+    }
+}
+
+/// Hashes the bytes of a whole stored-object read as they are written to the stream.
+struct Sha256Writer<'a> {
+    out: &'a mut (dyn Write + Send),
+    hasher: Sha256,
+}
+
+impl Write for Sha256Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.out.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// A recorded digest counts under the empty-`file_id` rule only when its recorded algorithm is
+/// `sha256` and it is 32 bytes long. Any other digest equals nothing.
+fn recorded_sha256(value: Option<&[u8]>, algorithm: Option<&str>) -> Option<[u8; 32]> {
+    if algorithm != Some(DIGEST_ALGORITHM_SHA256) {
+        return None;
+    }
+    <[u8; 32]>::try_from(value?).ok()
+}
+
+/// The one place that decides what an empty `file_id` means. It reads the catalogue only, for
+/// the copy on the session's tape, and both read routes ask it before any command that moves or
+/// reads the tape. A lookup that fails keeps the status that lookup has on the read routes.
+fn empty_file_id_read(
+    index: &CatalogIndex,
+    object: &NativeObjectRecord,
+    tape_uuid: &[u8; 16],
+) -> Result<EmptyFileIdRead, Status> {
+    // Case 1 is decided from the object record alone, before any other lookup, so that an
+    // object without a content hash meets each route's lookups in their order.
+    let Some(content_hash) = object.content_hash.as_deref() else {
+        return Ok(EmptyFileIdRead::NoContentHash);
+    };
+    let refused = || Status::failed_precondition(EMPTY_FILE_ID_READ_REFUSED);
+    let copy = object
+        .instances
+        .iter()
+        .find(|copy| copy.tape_uuid.as_slice() == tape_uuid)
+        .ok_or_else(|| {
+            Status::failed_precondition("object is not on the tape pinned by this read session")
+        })?;
+    let Some(content_sha256) =
+        recorded_sha256(Some(content_hash), object.content_hash_algorithm.as_deref())
+    else {
+        return Err(refused());
+    };
+    if copy.representation != OBJECT_INSTANCE_REPRESENTATION_PLAINTEXT {
+        return Err(refused());
+    }
+
+    // Case 2: exactly one file row, and its digest is the content hash.
+    let files = index
+        .list_native_object_files(object.object_id.as_str())
+        .map_err(status_from_state_error)?;
+    if let [file] = files.as_slice() {
+        let file_sha256 = recorded_sha256(
+            Some(file.file_sha256.as_slice()),
+            Some(file.file_digest_algorithm.as_str()),
+        );
+        if file_sha256 == Some(content_sha256) {
+            return Ok(EmptyFileIdRead::SoleMember { content_sha256 });
+        }
+    }
+
+    // Case 3: the copy's stored digest is the content hash.
+    let stored_sha256 = recorded_sha256(
+        copy.stored_digest.as_deref(),
+        copy.stored_digest_algorithm.as_deref(),
+    );
+    if stored_sha256 != Some(content_sha256) {
+        return Err(refused());
+    }
+    let tape_files = index
+        .list_tape_files(tape_uuid)
+        .map_err(status_from_state_error)?;
+    let tape_file = tape_files
+        .iter()
+        .find(|tape_file| {
+            tape_file.tape_file_number == copy.tape_file_number
+                && tape_file.kind == "object"
+                && tape_file.object_id.as_deref() == Some(object.object_id.as_str())
+        })
+        .ok_or_else(|| Status::not_found("object tape file not in catalog"))?;
+    let tape = index
+        .get_tape(tape_uuid)
+        .map_err(status_from_state_error)?
+        .ok_or_else(|| Status::not_found("tape not found"))?;
+    let block_size = tape
+        .block_size
+        .ok_or_else(|| Status::internal("tape block size unknown"))?;
+    let block_size_usize = usize::try_from(block_size)
+        .map_err(|_| Status::internal("tape block size does not fit usize"))?;
+    let stored_size_bytes = tape_file
+        .block_count
+        .checked_mul(block_size)
+        .ok_or_else(|| Status::internal("stored object size overflows u64"))?;
+    Ok(EmptyFileIdRead::StoredObject {
+        content_sha256,
+        whole: crate::read_core::PlaintextFileRangeReadRequest {
+            block_size: block_size_usize,
+            tape_file_number: tape_file.tape_file_number,
+            physical_file_start_lba: derive_physical_file_start_lba(
+                tape_files.as_slice(),
+                tape_file.tape_file_number,
+            ),
+            first_chunk_lba: Some(BodyLba(0)),
+            file_size_bytes: stored_size_bytes,
+            range_start: 0,
+            range_len: stored_size_bytes,
+        },
+    })
+}
+
 /// Derive an absolute tape-file start from the dense committed catalog prefix.
 /// Each trailing filemark consumes one physical LBA, matching the filemark-map
 /// physical-position calculation. An incomplete or non-dense prefix returns
@@ -517,6 +782,9 @@ pub(crate) fn derive_physical_file_start_lba(
     None
 }
 
+/// Resolve the member a ranged read addresses. An empty `file_id` reaches this in cases 1 and 2
+/// of the empty-`file_id` rule only ([`empty_file_id_read`]): it resolves the object's sole
+/// file row, and refuses an object with none or several.
 pub(crate) fn resolve_object_file_for_range(
     index: &CatalogIndex,
     object_id: &str,
@@ -552,26 +820,62 @@ pub(crate) fn stream_file_range_from_source(
     tape_io: &TapeIoConfig,
     io_memory: Arc<crate::io_memory::IoMemoryReservation>,
 ) -> Result<StagedReadRelayDiagnostics, Status> {
+    stream_range_from_source(
+        source,
+        request,
+        None,
+        stream_chunk_bytes,
+        chunk_tx,
+        tape_io,
+        io_memory,
+    )
+}
+
+/// Stream the bytes of `request` through the range reader. A range is not verified. With
+/// `whole_sha256` the request is a whole stored object (case 3 of the empty-`file_id` rule):
+/// its bytes are hashed as they are written and compared with that digest inside the producer,
+/// so that a difference fails the read before the stream is finished.
+fn stream_range_from_source(
+    source: &mut dyn BlockSource,
+    request: crate::read_core::PlaintextFileRangeReadRequest,
+    whole_sha256: Option<[u8; 32]>,
+    stream_chunk_bytes: u32,
+    chunk_tx: crate::read_core::ReadStreamSender,
+    tape_io: &TapeIoConfig,
+    io_memory: Arc<crate::io_memory::IoMemoryReservation>,
+) -> Result<StagedReadRelayDiagnostics, Status> {
     // Ranged reads are opaque stored-payload reads. The daemon does not decrypt
     // or hold key material; clients interpret or decrypt the returned bytes.
     stream_with_staged_read_sender_diagnostics(chunk_tx, stream_chunk_bytes, |writer, terminal| {
+        let config = crate::read_core::ReadPipelineConfig {
+            reservoir_bytes: tape_io.read_reservoir_bytes,
+            high_pct: tape_io.read_reservoir_high_pct,
+            low_pct: tape_io.read_reservoir_low_pct,
+            ranged_frontier: true,
+            proof_cadence_bytes: tape_io
+                .position_check_bytes_ranged
+                .min(tape_io.read_reservoir_bytes / 2),
+            terminal: Some(terminal),
+        };
+        let Some(content_sha256) = whole_sha256 else {
+            return crate::read_core::read_plaintext_file_range_with_pipeline(
+                source, request, writer, config, io_memory,
+            )
+            .map_err(status_from_file_range_error);
+        };
+        let mut hashed = Sha256Writer {
+            out: writer,
+            hasher: Sha256::new(),
+        };
         crate::read_core::read_plaintext_file_range_with_pipeline(
             source,
             request,
-            writer,
-            crate::read_core::ReadPipelineConfig {
-                reservoir_bytes: tape_io.read_reservoir_bytes,
-                high_pct: tape_io.read_reservoir_high_pct,
-                low_pct: tape_io.read_reservoir_low_pct,
-                ranged_frontier: true,
-                proof_cadence_bytes: tape_io
-                    .position_check_bytes_ranged
-                    .min(tape_io.read_reservoir_bytes / 2),
-                terminal: Some(terminal),
-            },
+            &mut hashed,
+            config,
             io_memory,
         )
-        .map_err(status_from_file_range_error)
+        .map_err(status_from_file_range_error)?;
+        check_content_hash(hashed.hasher.finalize().into(), content_sha256)
     })
 }
 

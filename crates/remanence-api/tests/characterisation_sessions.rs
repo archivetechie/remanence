@@ -2562,6 +2562,9 @@ mod cu1a_history;
 #[path = "characterisation/full_pass.rs"]
 mod full_pass;
 
+#[path = "characterisation/sw_read_rule.rs"]
+mod sw_read_rule;
+
 #[path = "characterisation/x22_restore.rs"]
 mod x22_restore;
 
