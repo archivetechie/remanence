@@ -1,7 +1,7 @@
 //! Write-session append validation, path resolution, and spool task adapters.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tonic::Status;
 use uuid::Uuid;
@@ -165,6 +165,74 @@ pub(crate) fn append_spool_cap(declared_size_bytes: Option<u64>) -> u64 {
     })
 }
 
+/// The cap of one spool file on a disk spool: the declared size, with no fixed limit.
+/// A stream that declares no size keeps the fixed cap, since its size cannot be
+/// checked at admission.
+pub(crate) fn disk_append_spool_cap(declared_size_bytes: Option<u64>) -> u64 {
+    declared_size_bytes.unwrap_or(crate::write_owner::SPOOL_MAX_BYTES)
+}
+
+/// The admission rule of a disk spool: the declared size plus the reserve must not
+/// exceed the free space less the bytes of appends admitted and still arriving.
+/// Arithmetic that overflows either way is a refusal.
+pub(crate) fn disk_spool_admits(
+    declared_bytes: u64,
+    reserve_bytes: u64,
+    free_bytes: u64,
+    arriving_bytes: u64,
+) -> bool {
+    match (
+        declared_bytes.checked_add(reserve_bytes),
+        free_bytes.checked_sub(arriving_bytes),
+    ) {
+        (Some(required), Some(room)) => required <= room,
+        _ => false,
+    }
+}
+
+/// Lock the daemon-wide count of bytes admitted to a disk spool and still arriving.
+/// The count is a plain number, so a poisoned lock still holds a usable value.
+pub(crate) fn lock_spool_arriving(
+    arriving: &std::sync::Mutex<u64>,
+) -> std::sync::MutexGuard<'_, u64> {
+    arriving
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What one admitted append still holds in the daemon-wide count of arriving bytes.
+///
+/// The append releases bytes as its chunks land in the spool file, and whatever it
+/// still holds when the handler ends in any way, a dropped stream included.
+pub(crate) struct DiskSpoolHold {
+    arriving: std::sync::Arc<std::sync::Mutex<u64>>,
+    held: u64,
+}
+
+impl DiskSpoolHold {
+    /// `held` must already have been added to `arriving`, under its lock.
+    pub(crate) fn new(arriving: std::sync::Arc<std::sync::Mutex<u64>>, held: u64) -> Self {
+        Self { arriving, held }
+    }
+
+    /// Release up to `bytes`, never more than this append still holds.
+    pub(crate) fn release(&mut self, bytes: u64) {
+        let released = bytes.min(self.held);
+        if released == 0 {
+            return;
+        }
+        let mut arriving = lock_spool_arriving(&self.arriving);
+        *arriving = arriving.saturating_sub(released);
+        self.held -= released;
+    }
+}
+
+impl Drop for DiskSpoolHold {
+    fn drop(&mut self) {
+        self.release(self.held);
+    }
+}
+
 pub(crate) async fn create_append_spool(
     dir: PathBuf,
     cap: u64,
@@ -194,6 +262,26 @@ pub(crate) async fn write_append_spool_chunk(
     .map_err(status_from_append_spool_write_error)
 }
 
+/// Write one chunk to the file of a disk spool.
+///
+/// A filesystem or a quota that is full is the disk spool's own refusal; every other
+/// failure keeps the mapping of `write_append_spool_chunk`. `received_bytes` is what
+/// this object had received before the chunk.
+pub(crate) async fn write_disk_append_spool_chunk(
+    spool: crate::write_owner::Spool,
+    data: Vec<u8>,
+    spool_dir: &Path,
+    received_bytes: u64,
+) -> Result<crate::write_owner::Spool, Status> {
+    tokio::task::spawn_blocking(move || {
+        let mut spool = spool;
+        spool.write_chunk(&data).map(|()| spool)
+    })
+    .await
+    .map_err(|err| Status::internal(format!("write append spool task failed: {err}")))?
+    .map_err(|err| status_from_disk_append_spool_write_error(err, spool_dir, received_bytes))
+}
+
 pub(crate) async fn finish_append_spool(
     spool: crate::write_owner::Spool,
 ) -> Result<PathBuf, Status> {
@@ -208,5 +296,25 @@ pub(crate) fn status_from_append_spool_write_error(err: io::Error) -> Status {
         Status::resource_exhausted(format!("object exceeds append spool size cap: {err}"))
     } else {
         Status::internal(format!("write append spool: {err}"))
+    }
+}
+
+/// A full filesystem (`ENOSPC`) or a full quota (`EDQUOT`) is told by the error's
+/// kind, which `Spool::write_chunk` keeps when it wraps the OS error.
+pub(crate) fn status_from_disk_append_spool_write_error(
+    err: io::Error,
+    spool_dir: &Path,
+    received_bytes: u64,
+) -> Status {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    ) {
+        Status::resource_exhausted(format!(
+            "append spool is full: {} ran out of space after {received_bytes} bytes of this object; no tape was written",
+            spool_dir.display()
+        ))
+    } else {
+        status_from_append_spool_write_error(err)
     }
 }

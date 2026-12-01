@@ -12,9 +12,9 @@ use uuid::Uuid;
 
 use crate::api_state::ApiState;
 use crate::append_request::{
-    append_spool_cap, archive_path_from_start, create_append_spool, ensure_same_session,
-    expected_content_digest, finish_append_spool, overlap_append_eligible,
-    validate_tape_target_shape, write_append_spool_chunk,
+    append_spool_cap, archive_path_from_start, create_append_spool, disk_append_spool_cap,
+    ensure_same_session, expected_content_digest, finish_append_spool, overlap_append_eligible,
+    validate_tape_target_shape, write_append_spool_chunk, write_disk_append_spool_chunk,
 };
 use crate::append_ring::{AppendRingControl, AppendRingProducer};
 use crate::auth::{authorize_request, AuthPermission};
@@ -410,9 +410,22 @@ impl WriteSessionApi {
                     .await;
             }
         }
-        let cap = append_spool_cap(declared_size_bytes);
-        self.state.validate_spool_budget(cap)?;
-        let mut spool = create_append_spool(self.state.spool_dir()?.to_path_buf(), cap).await?;
+        // A spool on a disk is limited by the free space of its filesystem and takes no
+        // I/O memory. Every other spool keeps the budget and the per-chunk permits.
+        let cap = match self.state.spool_limit {
+            crate::api_state::SpoolLimit::Disk { .. } => disk_append_spool_cap(declared_size_bytes),
+            crate::api_state::SpoolLimit::Memory => {
+                let cap = append_spool_cap(declared_size_bytes);
+                self.state.validate_spool_budget(cap)?;
+                cap
+            }
+        };
+        // `Some` on a disk spool: what this append holds in the daemon-wide count of
+        // arriving bytes, released as chunks land and, when the handler ends in any
+        // way, by the hold's drop.
+        let mut disk_hold = self.state.admit_disk_spool(declared_size_bytes)?;
+        let spool_dir = self.state.spool_dir()?.to_path_buf();
+        let mut spool = create_append_spool(spool_dir.clone(), cap).await?;
         let mut spool_permits = Vec::new();
         let mut finish = None;
         let spool_started = Instant::now();
@@ -436,9 +449,20 @@ impl WriteSessionApi {
                         return Err(err);
                     }
                     let chunk_len = chunk.data.len() as u64;
-                    let permit = self.state.reserve_io_memory(chunk_len)?;
-                    spool = write_append_spool_chunk(spool, chunk.data).await?;
-                    spool_permits.push(permit);
+                    if let Some(hold) = disk_hold.as_mut() {
+                        spool = write_disk_append_spool_chunk(
+                            spool,
+                            chunk.data,
+                            &spool_dir,
+                            spool_bytes,
+                        )
+                        .await?;
+                        hold.release(chunk_len);
+                    } else {
+                        let permit = self.state.reserve_io_memory(chunk_len)?;
+                        spool = write_append_spool_chunk(spool, chunk.data).await?;
+                        spool_permits.push(permit);
+                    }
                     spool_bytes = spool_bytes.saturating_add(chunk_len);
                     spool_chunks = spool_chunks.saturating_add(1);
                 }

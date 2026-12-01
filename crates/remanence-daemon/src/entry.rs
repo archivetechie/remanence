@@ -251,12 +251,13 @@ pub async fn main_entry_with_registry(
                 spool_budget.available_bytes,
             );
         }
-        match remanence_api::ApiState::with_drive_pool(
+        let spool_kind = spool_kind(&spool_budget, config.daemon.spool_disk_reserve);
+        let state = match remanence_api::ApiState::with_drive_pool(
             index,
             &config,
             report,
             policy,
-            spool_dir,
+            spool_dir.clone(),
             spool_budget.effective_bytes,
         ) {
             Ok(state) => state,
@@ -264,7 +265,8 @@ pub async fn main_entry_with_registry(
                 stderr_message!("error: start drive pool: {error}");
                 return ExitCode::from(1);
             }
-        }
+        };
+        apply_spool_kind(state, spool_kind, &spool_dir, spool_budget.available_bytes)
     };
 
     let state = state.with_foreign_formats(foreign_formats);
@@ -695,6 +697,60 @@ fn resolve_symlink_target(link: &Path, target: &Path) -> PathBuf {
     }
 }
 
+/// How the append spool is limited, decided once from the kind of its filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpoolKind {
+    /// tmpfs or ramfs: a budget and the I/O memory ceiling, as before.
+    Memory,
+    /// Any other filesystem: its free space less the configured reserve.
+    Disk { reserve_bytes: u64 },
+}
+
+fn spool_kind(budget: &SpoolBudget, spool_disk_reserve: u64) -> SpoolKind {
+    if budget.is_tmpfs {
+        SpoolKind::Memory
+    } else {
+        SpoolKind::Disk {
+            reserve_bytes: spool_disk_reserve,
+        }
+    }
+}
+
+/// Tell the state its spool is on a disk, where the kind of the filesystem is read.
+fn apply_spool_kind(
+    state: remanence_api::ApiState,
+    kind: SpoolKind,
+    spool_dir: &Path,
+    available_bytes: u64,
+) -> remanence_api::ApiState {
+    let SpoolKind::Disk { reserve_bytes } = kind else {
+        return state;
+    };
+    #[cfg(target_os = "linux")]
+    {
+        stderr_message!(
+            "rem-daemon: disk append spool {} free_bytes={} spool_disk_reserve_bytes={}",
+            spool_dir.display(),
+            available_bytes,
+            reserve_bytes,
+        );
+        state.with_disk_spool(reserve_bytes, spool_free_bytes)
+    }
+    // Off Linux `spool_filesystem_info` reads nothing and reports "not tmpfs" for every
+    // spool, so the kind is unknown there and the spool keeps the memory rules.
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (reserve_bytes, spool_dir, available_bytes);
+        state
+    }
+}
+
+/// Free space of the filesystem that holds the spool directory, for a disk spool's admission.
+#[cfg(target_os = "linux")]
+fn spool_free_bytes(spool_dir: &Path) -> std::io::Result<u64> {
+    spool_filesystem_info(spool_dir).map(|info| info.available_bytes)
+}
+
 fn resolve_spool_budget(
     config: &remanence_state::DaemonConfig,
     spool_dir: &Path,
@@ -951,6 +1007,28 @@ mod tests {
         .expect("non-tmpfs budget");
         assert_eq!(budget.effective_bytes, 32 * 1024 * 1024);
         assert!(!budget.is_tmpfs);
+    }
+
+    #[test]
+    fn spool_kind_is_memory_on_tmpfs_and_disk_with_the_configured_reserve_elsewhere() {
+        let tmpfs = SpoolBudget {
+            effective_bytes: 64 * 1024 * 1024,
+            available_bytes: 512,
+            is_tmpfs: true,
+        };
+        assert_eq!(spool_kind(&tmpfs, 7 * 1024 * 1024), SpoolKind::Memory);
+
+        let disk = SpoolBudget {
+            is_tmpfs: false,
+            ..tmpfs
+        };
+        assert_eq!(
+            spool_kind(&disk, 7 * 1024 * 1024),
+            SpoolKind::Disk {
+                reserve_bytes: 7 * 1024 * 1024
+            }
+        );
+        assert_eq!(spool_kind(&disk, 0), SpoolKind::Disk { reserve_bytes: 0 });
     }
 
     #[cfg(target_os = "linux")]

@@ -47,6 +47,23 @@ use crate::startup_media_readiness::reconcile_library_media_readiness_on_startup
 use crate::startup_media_readiness::status_from_state_error;
 use crate::write_session_ingress::WriteSessionApi;
 
+/// Reads the free space, in bytes, of the filesystem that holds the given spool directory.
+pub(crate) type SpoolFreeBytesReader = Arc<dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync>;
+
+/// How the append spool directory is limited.
+#[derive(Clone, Default)]
+pub(crate) enum SpoolLimit {
+    /// A per-file budget and an I/O memory permit for each chunk: a spool on tmpfs,
+    /// and every state that was not told its spool is on a disk.
+    #[default]
+    Memory,
+    /// Free space of the spool's filesystem less a reserve; no memory is reserved.
+    Disk {
+        reserve_bytes: u64,
+        free_bytes: SpoolFreeBytesReader,
+    },
+}
+
 /// Shared state for the initial Layer 5 service implementations.
 #[derive(Clone)]
 pub struct ApiState {
@@ -65,6 +82,10 @@ pub struct ApiState {
     pub(crate) drive_pool: Option<crate::write_owner::DrivePool>,
     pub(crate) spool_dir: Option<Arc<PathBuf>>,
     pub(crate) spool_budget_bytes: Option<u64>,
+    pub(crate) spool_limit: SpoolLimit,
+    /// Bytes that disk-spool appends were admitted for and have not yet written, daemon-wide.
+    /// Every clone of the state shares it; it is read and changed only under its lock.
+    pub(crate) spool_arriving_bytes: Arc<std::sync::Mutex<u64>>,
     pub(crate) io_memory: Arc<crate::io_memory::IoMemoryReservation>,
     pub(crate) append_staging_mode: remanence_state::AppendStagingMode,
     pub(crate) append_ingress_idle_secs: u64,
@@ -288,6 +309,8 @@ impl ApiState {
             drive_pool: None,
             spool_dir: None,
             spool_budget_bytes: None,
+            spool_limit: SpoolLimit::default(),
+            spool_arriving_bytes: Arc::default(),
             io_memory: crate::io_memory::IoMemoryReservation::new(
                 remanence_state::DEFAULT_IO_MEMORY_CEILING_BYTES,
             )
@@ -328,6 +351,23 @@ impl ApiState {
     /// Attach the read-only foreign formats linked by this distribution.
     pub fn with_foreign_formats(mut self, registry: ForeignFormatRegistry) -> Self {
         self.foreign_formats = registry;
+        self
+    }
+
+    /// Limit the append spool by the free space of its filesystem instead of by memory.
+    ///
+    /// For a spool directory on a disk. `free_bytes` reads the free space of the filesystem
+    /// that holds the spool directory it is given; `reserve_bytes` is the room required
+    /// beyond an object's declared size before the object is admitted.
+    pub fn with_disk_spool(
+        mut self,
+        reserve_bytes: u64,
+        free_bytes: impl Fn(&Path) -> std::io::Result<u64> + Send + Sync + 'static,
+    ) -> Self {
+        self.spool_limit = SpoolLimit::Disk {
+            reserve_bytes,
+            free_bytes: Arc::new(free_bytes),
+        };
         self
     }
 
@@ -1286,6 +1326,50 @@ impl ApiState {
             )));
         }
         Ok(())
+    }
+
+    /// Admit one append to a disk spool before its spool file is made.
+    ///
+    /// `Ok(None)` on a memory spool, which this rule does not govern. On a disk spool the
+    /// free-space read, the check and the addition to the shared count are one step under
+    /// the count's lock; the returned hold releases what it still holds when dropped.
+    pub(crate) fn admit_disk_spool(
+        &self,
+        declared_size_bytes: Option<u64>,
+    ) -> Result<Option<crate::append_request::DiskSpoolHold>, Status> {
+        let SpoolLimit::Disk {
+            reserve_bytes,
+            free_bytes,
+        } = &self.spool_limit
+        else {
+            return Ok(None);
+        };
+        let spool_dir = self.spool_dir()?;
+        let declared = declared_size_bytes.unwrap_or(0);
+        let mut arriving = crate::append_request::lock_spool_arriving(&self.spool_arriving_bytes);
+        let free = free_bytes(spool_dir).map_err(|err| {
+            Status::internal(format!(
+                "read free space of append spool {}: {err}",
+                spool_dir.display()
+            ))
+        })?;
+        let admitted =
+            crate::append_request::disk_spool_admits(declared, *reserve_bytes, free, *arriving)
+                .then(|| arriving.checked_add(declared))
+                .flatten();
+        let Some(next_arriving) = admitted else {
+            return Err(Status::resource_exhausted(format!(
+                "append spool has no room: object of {declared} bytes plus daemon.spool_disk_reserve of {reserve_bytes} bytes exceeds {free} bytes free in {} ({} bytes of other appends still arriving)",
+                spool_dir.display(),
+                *arriving
+            )));
+        };
+        *arriving = next_arriving;
+        drop(arriving);
+        Ok(Some(crate::append_request::DiskSpoolHold::new(
+            Arc::clone(&self.spool_arriving_bytes),
+            declared,
+        )))
     }
 
     pub(crate) fn reserve_io_memory(

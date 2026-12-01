@@ -18258,6 +18258,7 @@ mod tests {
                 state_dir: root.clone(),
                 spool_dir: None,
                 spool_tmpfs_ram_budget: None,
+                spool_disk_reserve: 1024 * 1024 * 1024,
                 io_memory_ceiling: remanence_state::DEFAULT_IO_MEMORY_CEILING_BYTES,
                 append_staging_mode: remanence_state::AppendStagingMode::Serial,
                 append_ring_bytes: remanence_state::DEFAULT_APPEND_RING_BYTES,

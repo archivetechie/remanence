@@ -20,6 +20,19 @@ per-release summaries.
   with `DATA_LOSS` when the digest is not the content hash. Reads by `file_id`,
   and reads of objects without a content hash, are unchanged. The API reference
   describes the rule under "Reading an object with an empty file_id".
+- A spool directory on a disk is limited by free space and no longer by
+  memory. When `spool_dir` is on any filesystem but tmpfs or ramfs (decided
+  on Linux, where the daemon reads the filesystem's kind), the daemon
+  reserves no I/O memory for the spool, an object that declares its size has
+  no 64 GiB cap, and an append is admitted when its declared size plus the
+  new `[daemon] spool_disk_reserve` (default 1 GiB) fits in the filesystem's
+  free space, less the bytes of other appends admitted and still arriving.
+  Two refusals are new, both `RESOURCE_EXHAUSTED`, and after either the
+  daemon leaves the write session open: `append spool has no room: ...` at
+  admission, and `append spool is full: ...` when the filesystem or a quota
+  fills while a chunk is written. The daemon names a disk spool, its free
+  bytes and the reserve in one line at startup. A spool on tmpfs or ramfs
+  keeps its rules and its texts.
 
 ## 0.2.0 — 2026-11-23
 

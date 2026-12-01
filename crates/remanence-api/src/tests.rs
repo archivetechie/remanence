@@ -1461,6 +1461,921 @@ fn append_object_refuses_request_beyond_effective_tmpfs_budget() {
     );
 }
 
+// ---- A spool on a disk: limited by free space and a reserve, not by memory ----
+
+const DISK_SPOOL_MIB: u64 = 1024 * 1024;
+const DISK_SPOOL_WAIT: Duration = Duration::from_secs(30);
+
+type DiskSpoolMessages = tokio::sync::mpsc::Sender<Result<pb::AppendObjectMessage, tonic::Status>>;
+type DiskSpoolAppend =
+    tokio::task::JoinHandle<Result<tonic::Response<pb::ObjectRecord>, tonic::Status>>;
+
+/// A state with a real spool directory, a 1 MiB budget and a 1 MiB I/O memory ceiling,
+/// and a pool of fake drives with one recorded session on each.
+struct DiskSpoolFixture {
+    _typed: TypedRoot,
+    _temp: tempfile::TempDir,
+    _changer: tokio::sync::mpsc::Receiver<crate::write_owner::ChangerCommand>,
+    spool_dir: PathBuf,
+    state: ApiState,
+    /// What the test's free-space reader reports; only a disk spool reads it.
+    free_bytes: Arc<std::sync::atomic::AtomicU64>,
+    free_read_fails: Arc<std::sync::atomic::AtomicBool>,
+    sessions: Vec<Uuid>,
+    drives: Vec<Option<tokio::sync::mpsc::Receiver<crate::write_owner::DriveCommand>>>,
+    /// DisconnectWrite commands the fake actors have taken, all drives together.
+    disconnects_seen: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// What a fake drive actor saw in the one AppendFinish it handled.
+struct DiskSpoolSeenFinish {
+    spool_bytes: Vec<u8>,
+    content_sha256: [u8; 32],
+    input_kind: crate::WriteObjectInputKind,
+}
+
+/// The memory kind: every state that was not told its spool is on a disk.
+fn memory_spool_fixture(session_count: u16) -> DiskSpoolFixture {
+    let temp = tempfile::Builder::new()
+        .prefix("remanence-api-disk-spool")
+        .tempdir()
+        .expect("tempdir");
+    let spool_dir = temp.path().join("spool");
+    std::fs::create_dir_all(&spool_dir).expect("spool dir");
+    let (typed, mut state) = typed_state_with_spool(spool_dir.clone(), DISK_SPOOL_MIB);
+    let (changer_tx, changer_rx) = tokio::sync::mpsc::channel(1);
+    let mut senders = HashMap::new();
+    let mut reservations = HashMap::new();
+    let mut drives = Vec::new();
+    for bay in 1..=session_count {
+        let (drive_tx, drive_rx) = tokio::sync::mpsc::channel(1);
+        senders.insert(bay, drive_tx);
+        reservations.insert(bay, std::sync::atomic::AtomicBool::new(false));
+        drives.push(Some(drive_rx));
+    }
+    let pool = crate::write_owner::DrivePool::new_for_library(
+        "LIB-A",
+        changer_tx,
+        senders,
+        Arc::new(reservations),
+    );
+    let mut sessions = Vec::new();
+    for bay in 1..=session_count {
+        let session_id = Uuid::new_v4();
+        pool.record_session(
+            session_id,
+            crate::write_owner::MountedSession {
+                bay,
+                library_serial: "LIB-A".into(),
+                barcode: None,
+                home_slot: None,
+                tape_uuid: [bay as u8; 16],
+                drive_uuid: None,
+            },
+        );
+        sessions.push(session_id);
+    }
+    state.drive_pool = Some(pool);
+    DiskSpoolFixture {
+        _typed: typed,
+        _temp: temp,
+        _changer: changer_rx,
+        spool_dir,
+        state,
+        free_bytes: Arc::default(),
+        free_read_fails: Arc::default(),
+        sessions,
+        drives,
+        disconnects_seen: Arc::default(),
+    }
+}
+
+/// The disk kind, set as the daemon sets it: the reserve and a free-space reader.
+fn disk_spool_fixture(free_bytes: u64, reserve_bytes: u64, session_count: u16) -> DiskSpoolFixture {
+    let mut fixture = memory_spool_fixture(session_count);
+    fixture
+        .free_bytes
+        .store(free_bytes, std::sync::atomic::Ordering::SeqCst);
+    let free = Arc::clone(&fixture.free_bytes);
+    let fails = Arc::clone(&fixture.free_read_fails);
+    let expected_dir = fixture.spool_dir.clone();
+    fixture.state = fixture
+        .state
+        .with_disk_spool(reserve_bytes, move |spool_dir: &Path| {
+            assert_eq!(spool_dir, expected_dir.as_path());
+            if fails.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "statfs refused",
+                ))
+            } else {
+                Ok(free.load(std::sync::atomic::Ordering::SeqCst))
+            }
+        });
+    fixture
+}
+
+impl DiskSpoolFixture {
+    fn arriving(&self) -> u64 {
+        *self
+            .state
+            .spool_arriving_bytes
+            .lock()
+            .expect("arriving count")
+    }
+
+    fn io_memory_in_use(&self) -> u64 {
+        self.state.io_memory.granted()
+    }
+
+    fn spool_files(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(&self.spool_dir)
+            .expect("read spool dir")
+            .map(|entry| entry.expect("spool entry").path())
+            .collect()
+    }
+
+    fn spool_file_len(&self) -> Option<u64> {
+        match self.spool_files().as_slice() {
+            [only] => Some(std::fs::metadata(only).expect("spool file").len()),
+            _ => None,
+        }
+    }
+
+    fn session_is_recorded(&self, index: usize) -> bool {
+        self.state
+            .drive_pool
+            .as_ref()
+            .expect("drive pool")
+            .append_session(self.sessions[index])
+            .is_ok()
+    }
+
+    /// True when no command is waiting in the fake drive's channel.
+    fn drive_channel_is_empty(&mut self, index: usize) -> bool {
+        matches!(
+            self.drives[index]
+                .as_mut()
+                .expect("drive receiver still held by the test")
+                .try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        )
+    }
+
+    /// Start the production handler on a stream the test feeds message by message.
+    fn open_append(&self) -> (DiskSpoolMessages, DiskSpoolAppend) {
+        let (messages, stream) = tokio::sync::mpsc::channel(4);
+        let api = WriteSessionApi {
+            state: self.state.clone(),
+        };
+        let append = tokio::spawn(async move {
+            api.append_object_stream(tokio_stream::wrappers::ReceiverStream::new(stream))
+                .await
+        });
+        (messages, append)
+    }
+
+    /// Run the production handler over a complete list of messages.
+    async fn run_append(
+        &self,
+        messages: Vec<pb::AppendObjectMessage>,
+    ) -> Result<tonic::Response<pb::ObjectRecord>, tonic::Status> {
+        let api = WriteSessionApi {
+            state: self.state.clone(),
+        };
+        tokio::time::timeout(
+            DISK_SPOOL_WAIT,
+            api.append_object_stream(tokio_stream::iter(
+                messages.into_iter().map(Ok).collect::<Vec<_>>(),
+            )),
+        )
+        .await
+        .expect("append handler ends")
+    }
+
+    /// A fake drive actor for one session. It completes one AppendFinish as the real
+    /// actor does (it takes the spool file and replies with a record naming
+    /// `record_caller_object_id`), accepts a DisconnectWrite, and ends when the test
+    /// asks for what it saw.
+    fn spawn_actor(
+        &mut self,
+        index: usize,
+        record_caller_object_id: &'static str,
+    ) -> (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<(Option<DiskSpoolSeenFinish>, usize)>,
+    ) {
+        let mut drive = self.drives[index].take().expect("one actor for each drive");
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let disconnects_seen = Arc::clone(&self.disconnects_seen);
+        let actor = tokio::spawn(async move {
+            let mut seen = None;
+            let mut disconnects = 0;
+            loop {
+                let command = tokio::select! {
+                    command = drive.recv() => command,
+                    _ = &mut stopped => None,
+                };
+                match command {
+                    Some(crate::write_owner::DriveCommand::AppendFinish {
+                        source,
+                        input_kind,
+                        reply,
+                        ..
+                    }) => {
+                        assert!(seen.is_none(), "one AppendFinish for each actor");
+                        let crate::WriteObjectSource::Spool {
+                            path,
+                            content_sha256,
+                            ..
+                        } = source
+                        else {
+                            panic!("a completed spool is required");
+                        };
+                        let spool_bytes = std::fs::read(&path).expect("read completed spool");
+                        std::fs::remove_file(&path).expect("actor removes the spool file");
+                        seen = Some(DiskSpoolSeenFinish {
+                            spool_bytes,
+                            content_sha256,
+                            input_kind,
+                        });
+                        reply
+                            .send(Ok(crate::write_owner::AppendFinishOutcome {
+                                native_record: empty_actor_native_record(),
+                                durable_receipt: Default::default(),
+                                record: pb::ObjectRecord {
+                                    caller_object_id: Some(record_caller_object_id.to_string()),
+                                    ..Default::default()
+                                },
+                                replay: false,
+                            }))
+                            .expect("handler awaits the reply");
+                    }
+                    Some(crate::write_owner::DriveCommand::DisconnectWrite { .. }) => {
+                        disconnects += 1;
+                        disconnects_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Some(_) => panic!("unexpected drive command"),
+                    None => return (seen, disconnects),
+                }
+            }
+        });
+        (stop, actor)
+    }
+}
+
+async fn disk_spool_wait_until(what: &str, mut reached: impl FnMut() -> bool) {
+    let deadline = Instant::now() + DISK_SPOOL_WAIT;
+    while !reached() {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+async fn disk_spool_send(messages: &DiskSpoolMessages, message: pb::AppendObjectMessage) {
+    messages
+        .send(Ok(message))
+        .await
+        .expect("handler is receiving");
+}
+
+/// Send the Finish and end the stream, as a caller does.
+async fn disk_spool_finish(messages: DiskSpoolMessages, finish: pb::AppendObjectMessage) {
+    disk_spool_send(&messages, finish).await;
+}
+
+async fn disk_spool_reply(
+    append: DiskSpoolAppend,
+) -> Result<tonic::Response<pb::ObjectRecord>, tonic::Status> {
+    tokio::time::timeout(DISK_SPOOL_WAIT, append)
+        .await
+        .expect("append handler ends")
+        .expect("append handler task")
+}
+
+fn disk_spool_payload(len: u64) -> (Vec<u8>, [u8; 32]) {
+    let payload: Vec<u8> = (0..len).map(|index| (index % 251) as u8).collect();
+    let digest = Sha256::digest(&payload).into();
+    (payload, digest)
+}
+
+fn disk_spool_canonical_start(
+    session_id: Uuid,
+    declared_size_bytes: u64,
+    digest: [u8; 32],
+) -> pb::AppendObjectMessage {
+    pb::AppendObjectMessage {
+        payload: Some(pb::append_object_message::Payload::CanonicalStart(
+            pb::AppendCanonicalPlaintextObjectStart {
+                session_id: session_id.as_bytes().to_vec(),
+                declared_size_bytes,
+                expected_plaintext_digest: Some(pb::Digest {
+                    algorithm: "sha256".into(),
+                    value: digest.to_vec(),
+                }),
+                source_replay_capability: pb::SourceReplayCapability::ReplayFromStart as i32,
+                expected_object_id: Uuid::new_v4().as_bytes().to_vec(),
+                expected_caller_object_id: "caller-object".into(),
+            },
+        )),
+    }
+}
+
+/// The start, the payload in 1 MiB chunks, and the Finish of one canonical object.
+fn disk_spool_canonical_messages(
+    session_id: Uuid,
+    payload: &[u8],
+    digest: [u8; 32],
+) -> Vec<pb::AppendObjectMessage> {
+    let mut messages = vec![disk_spool_canonical_start(
+        session_id,
+        payload.len() as u64,
+        digest,
+    )];
+    for chunk in payload.chunks(DISK_SPOOL_MIB as usize) {
+        messages.push(append_chunk_message(session_id, chunk.to_vec()));
+    }
+    messages.push(append_finish_message(session_id, digest));
+    messages
+}
+
+fn disk_spool_no_room_text(
+    fixture: &DiskSpoolFixture,
+    declared: u64,
+    reserve: u64,
+    free: u64,
+    arriving: u64,
+) -> String {
+    format!(
+        "append spool has no room: object of {declared} bytes plus daemon.spool_disk_reserve of {reserve} bytes exceeds {free} bytes free in {} ({arriving} bytes of other appends still arriving)",
+        fixture.spool_dir.display()
+    )
+}
+
+/// U1: the admission arithmetic and the cap of one spool file.
+#[test]
+fn disk_spool_admission_rule_and_cap_are_exact() {
+    use crate::append_request::{disk_append_spool_cap, disk_spool_admits};
+
+    // declared, reserve, free, arriving
+    assert!(disk_spool_admits(100, 10, 200, 0), "fits");
+    assert!(disk_spool_admits(100, 10, 110, 0), "fits exactly");
+    assert!(!disk_spool_admits(100, 10, 109, 0), "over by one byte");
+    assert!(
+        disk_spool_admits(100, 10, 150, 40),
+        "the count is taken off the free space: exactly fits"
+    );
+    assert!(
+        !disk_spool_admits(100, 10, 150, 41),
+        "the count is taken off the free space: over by one byte"
+    );
+    assert!(
+        !disk_spool_admits(u64::MAX, 1, u64::MAX, 0),
+        "declared plus reserve overflows"
+    );
+    assert!(
+        !disk_spool_admits(0, 0, 5, 6),
+        "more bytes arriving than free"
+    );
+    assert!(
+        disk_spool_admits(0, 10, 10, 0),
+        "no declared size is admitted when the reserve alone fits"
+    );
+    assert!(
+        !disk_spool_admits(0, 10, 9, 0),
+        "no declared size is refused when the reserve alone does not fit"
+    );
+
+    let over_fixed_cap = APPEND_SPOOL_MAX_BYTES + 1;
+    assert_eq!(disk_append_spool_cap(Some(over_fixed_cap)), over_fixed_cap);
+    assert_eq!(disk_append_spool_cap(Some(0)), 0);
+    assert_eq!(disk_append_spool_cap(None), APPEND_SPOOL_MAX_BYTES);
+    // A memory spool keeps today's clamp.
+    assert_eq!(
+        append_spool_cap(Some(over_fixed_cap)),
+        APPEND_SPOOL_MAX_BYTES
+    );
+    assert_eq!(append_spool_cap(None), APPEND_SPOOL_MAX_BYTES);
+}
+
+/// T1: on a disk neither the budget nor the I/O memory ceiling limits the receive.
+#[tokio::test]
+async fn disk_spool_receives_object_beyond_budget_and_ceiling_without_io_memory() {
+    let mut fixture = disk_spool_fixture(1024 * DISK_SPOOL_MIB, DISK_SPOOL_MIB, 1);
+    assert_eq!(fixture.state.spool_budget_bytes, Some(DISK_SPOOL_MIB));
+    assert_eq!(fixture.state.io_memory.ceiling(), DISK_SPOOL_MIB);
+    let session_id = fixture.sessions[0];
+    let (payload, digest) = disk_spool_payload(8 * DISK_SPOOL_MIB);
+    let declared = payload.len() as u64;
+
+    let (messages, append) = fixture.open_append();
+    disk_spool_send(
+        &messages,
+        disk_spool_canonical_start(session_id, declared, digest),
+    )
+    .await;
+    disk_spool_wait_until("the start is admitted", || fixture.arriving() == declared).await;
+    assert_eq!(fixture.io_memory_in_use(), 0);
+    let mut received = 0u64;
+    for chunk in payload.chunks(DISK_SPOOL_MIB as usize) {
+        disk_spool_send(&messages, append_chunk_message(session_id, chunk.to_vec())).await;
+        received += chunk.len() as u64;
+        disk_spool_wait_until("the chunk is in the spool file", || {
+            fixture.arriving() == declared - received
+        })
+        .await;
+        assert_eq!(
+            fixture.io_memory_in_use(),
+            0,
+            "no I/O memory is in use after {received} bytes"
+        );
+        assert_eq!(fixture.spool_file_len(), Some(received));
+    }
+    let (stop, actor) = fixture.spawn_actor(0, "disk-spool-t1");
+    disk_spool_finish(messages, append_finish_message(session_id, digest)).await;
+    let record = disk_spool_reply(append)
+        .await
+        .expect("append is stored")
+        .into_inner();
+    assert_eq!(record.caller_object_id.as_deref(), Some("disk-spool-t1"));
+    stop.send(()).expect("actor is running");
+    let (seen, disconnects) = actor.await.expect("actor task");
+    let seen = seen.expect("AppendFinish reached the actor");
+    assert_eq!(seen.spool_bytes.len() as u64, declared);
+    assert_eq!(seen.spool_bytes, payload);
+    assert_eq!(seen.content_sha256, digest);
+    assert_eq!(
+        seen.input_kind,
+        crate::WriteObjectInputKind::CanonicalPlaintextRemObject
+    );
+    assert_eq!(disconnects, 0);
+    assert_eq!(fixture.arriving(), 0);
+    assert_eq!(fixture.io_memory_in_use(), 0);
+    assert!(fixture.spool_files().is_empty());
+}
+
+/// T1b: a declared size over the fixed 64 GiB cap is admitted whole on a disk.
+#[tokio::test]
+async fn disk_spool_admits_declared_size_over_the_fixed_cap() {
+    let mut fixture = disk_spool_fixture(1024 * 1024 * DISK_SPOOL_MIB, DISK_SPOOL_MIB, 1);
+    let session_id = fixture.sessions[0];
+    let declared = 68_719_476_737u64;
+    assert_eq!(declared, APPEND_SPOOL_MAX_BYTES + 1);
+
+    let (messages, append) = fixture.open_append();
+    disk_spool_send(
+        &messages,
+        disk_spool_canonical_start(session_id, declared, [7; 32]),
+    )
+    .await;
+    disk_spool_wait_until("the start is admitted", || fixture.arriving() != 0).await;
+    assert_eq!(fixture.arriving(), declared);
+
+    disk_spool_send(
+        &messages,
+        append_chunk_message(session_id, vec![3; DISK_SPOOL_MIB as usize]),
+    )
+    .await;
+    disk_spool_finish(messages, append_finish_message(session_id, [7; 32])).await;
+    let status = disk_spool_reply(append)
+        .await
+        .expect_err("a short stream is refused");
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        status.message(),
+        "canonical REM object streamed 1048576 bytes, expected 68719476737"
+    );
+    assert_eq!(fixture.arriving(), 0);
+    assert!(fixture.spool_files().is_empty());
+    assert!(fixture.drive_channel_is_empty(0));
+}
+
+/// T1c: the spool branch also serves ordinary starts; on a disk they take no memory.
+#[tokio::test]
+async fn disk_spool_serves_ordinary_starts_that_take_the_spool_route() {
+    for declares_size in [true, false] {
+        let mut fixture = disk_spool_fixture(1024 * DISK_SPOOL_MIB, DISK_SPOOL_MIB, 1);
+        if declares_size {
+            fixture.state.append_staging_mode = remanence_state::AppendStagingMode::Serial;
+        }
+        let session_id = fixture.sessions[0];
+        let (payload, digest) = disk_spool_payload(2 * DISK_SPOOL_MIB);
+        let declared = payload.len() as u64;
+        let mut start = append_start_message(session_id, declared);
+        if let Some(pb::append_object_message::Payload::Start(fields)) = start.payload.as_mut() {
+            if !declares_size {
+                fields.declared_size_bytes = None;
+            }
+        }
+        let held_after_start = if declares_size { declared } else { 0 };
+
+        let (messages, append) = fixture.open_append();
+        disk_spool_send(&messages, start).await;
+        disk_spool_wait_until("the spool file is made", || {
+            fixture.spool_file_len() == Some(0)
+        })
+        .await;
+        assert_eq!(fixture.arriving(), held_after_start);
+        assert_eq!(fixture.io_memory_in_use(), 0);
+        let mut received = 0u64;
+        for chunk in payload.chunks(DISK_SPOOL_MIB as usize) {
+            disk_spool_send(&messages, append_chunk_message(session_id, chunk.to_vec())).await;
+            received += chunk.len() as u64;
+            disk_spool_wait_until("the chunk is in the spool file and counted", || {
+                fixture.spool_file_len() == Some(received)
+                    && fixture.arriving() == held_after_start.saturating_sub(received)
+            })
+            .await;
+            assert_eq!(fixture.io_memory_in_use(), 0);
+        }
+        let (stop, actor) = fixture.spawn_actor(0, "disk-spool-t1c");
+        disk_spool_finish(messages, append_finish_message(session_id, digest)).await;
+        let record = disk_spool_reply(append)
+            .await
+            .expect("append is stored")
+            .into_inner();
+        assert_eq!(record.caller_object_id.as_deref(), Some("disk-spool-t1c"));
+        stop.send(()).expect("actor is running");
+        let (seen, _) = actor.await.expect("actor task");
+        let seen = seen.expect("AppendFinish reached the actor");
+        assert_eq!(seen.spool_bytes, payload);
+        assert_eq!(seen.content_sha256, digest);
+        assert_eq!(seen.input_kind, crate::WriteObjectInputKind::LogicalFile);
+        assert_eq!(fixture.arriving(), 0);
+        assert_eq!(fixture.io_memory_in_use(), 0);
+    }
+}
+
+/// T2: the declared size plus the reserve must fit in the free space, to the byte.
+#[tokio::test]
+async fn disk_spool_refuses_at_admission_when_the_reserve_does_not_fit() {
+    let free = 10 * DISK_SPOOL_MIB;
+    let reserve = 2 * DISK_SPOOL_MIB;
+    let mut fixture = disk_spool_fixture(free, reserve, 1);
+    let session_id = fixture.sessions[0];
+    let (payload, digest) = disk_spool_payload(8 * DISK_SPOOL_MIB);
+    let fits_exactly = payload.len() as u64;
+    assert_eq!(fits_exactly + reserve, free);
+
+    // One byte over.
+    let status = fixture
+        .run_append(vec![disk_spool_canonical_start(
+            session_id,
+            fits_exactly + 1,
+            digest,
+        )])
+        .await
+        .expect_err("one byte over is refused");
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(
+        status.message(),
+        disk_spool_no_room_text(&fixture, fits_exactly + 1, reserve, free, 0)
+    );
+    assert!(fixture.spool_files().is_empty());
+    assert_eq!(fixture.arriving(), 0);
+    assert!(fixture.drive_channel_is_empty(0));
+    assert!(fixture.session_is_recorded(0));
+
+    // The free space cannot be read.
+    fixture
+        .free_read_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let status = fixture
+        .run_append(vec![disk_spool_canonical_start(session_id, 1, digest)])
+        .await
+        .expect_err("an unreadable filesystem is refused");
+    assert_eq!(status.code(), tonic::Code::Internal);
+    assert_eq!(
+        status.message(),
+        format!(
+            "read free space of append spool {}: statfs refused",
+            fixture.spool_dir.display()
+        )
+    );
+    assert!(fixture.spool_files().is_empty());
+    assert_eq!(fixture.arriving(), 0);
+    assert!(fixture.drive_channel_is_empty(0));
+    assert!(fixture.session_is_recorded(0));
+    fixture
+        .free_read_fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // A start that fits exactly is then admitted on the same state and stored.
+    let (stop, actor) = fixture.spawn_actor(0, "disk-spool-t2");
+    let record = fixture
+        .run_append(disk_spool_canonical_messages(session_id, &payload, digest))
+        .await
+        .expect("a start that fits is admitted")
+        .into_inner();
+    assert_eq!(record.caller_object_id.as_deref(), Some("disk-spool-t2"));
+    stop.send(()).expect("actor is running");
+    let (seen, _) = actor.await.expect("actor task");
+    assert_eq!(
+        seen.expect("AppendFinish reached the actor").spool_bytes,
+        payload
+    );
+    assert_eq!(fixture.arriving(), 0);
+}
+
+/// T3: appends at once are summed in the one count, on every clone of the state, and
+/// the count follows the bytes as they land and the handler however it ends.
+#[tokio::test]
+async fn disk_spool_sums_appends_at_once_in_one_count() {
+    for first_ends_by in ["finish", "dropped handler"] {
+        let free = 8 * DISK_SPOOL_MIB;
+        let reserve = DISK_SPOOL_MIB;
+        let chunk = DISK_SPOOL_MIB;
+        let mut fixture = disk_spool_fixture(free, reserve, 2);
+        let (first_session, second_session) = (fixture.sessions[0], fixture.sessions[1]);
+        let (first_payload, first_digest) = disk_spool_payload(4 * DISK_SPOOL_MIB);
+        let (second_payload, second_digest) = disk_spool_payload(4 * DISK_SPOOL_MIB);
+        let first_declared = first_payload.len() as u64;
+        let second_declared = second_payload.len() as u64;
+        // The second fits alone and does not fit beside the first.
+        assert!(second_declared + reserve <= free);
+        assert!(second_declared + reserve > free - first_declared);
+        let second_start =
+            || disk_spool_canonical_start(second_session, second_declared, second_digest);
+        let (stop_first, first_actor) = fixture.spawn_actor(0, "disk-spool-t3-first");
+
+        // (1) The first append is admitted and held open after its start.
+        let (first_messages, first_append) = fixture.open_append();
+        disk_spool_send(
+            &first_messages,
+            disk_spool_canonical_start(first_session, first_declared, first_digest),
+        )
+        .await;
+        disk_spool_wait_until("the first start is admitted and its file made", || {
+            fixture.arriving() == first_declared && fixture.spool_file_len() == Some(0)
+        })
+        .await;
+
+        // (2) The second, on its own clone of the state, is refused beside it.
+        let status = fixture
+            .run_append(vec![second_start()])
+            .await
+            .expect_err("the second does not fit beside the first");
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(
+            status.message(),
+            disk_spool_no_room_text(&fixture, second_declared, reserve, free, first_declared)
+        );
+        assert_eq!(
+            fixture.spool_files().len(),
+            1,
+            "no file for the refused append"
+        );
+        assert_eq!(fixture.arriving(), first_declared);
+
+        // (3) One chunk of the first lands: the count falls by it, and so does the disk.
+        let mut first_chunks = first_payload.chunks(chunk as usize);
+        disk_spool_send(
+            &first_messages,
+            append_chunk_message(first_session, first_chunks.next().unwrap().to_vec()),
+        )
+        .await;
+        disk_spool_wait_until("the first chunk is counted", || {
+            fixture.arriving() == first_declared - chunk
+        })
+        .await;
+        assert_eq!(fixture.spool_file_len(), Some(chunk));
+        fixture
+            .free_bytes
+            .store(free - chunk, std::sync::atomic::Ordering::SeqCst);
+        let status = fixture
+            .run_append(vec![second_start()])
+            .await
+            .expect_err("the second still does not fit");
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(
+            status.message(),
+            disk_spool_no_room_text(
+                &fixture,
+                second_declared,
+                reserve,
+                free - chunk,
+                first_declared - chunk
+            )
+        );
+        assert_eq!(fixture.arriving(), first_declared - chunk);
+
+        // (4) The first append ends.
+        if first_ends_by == "finish" {
+            for rest in first_chunks {
+                disk_spool_send(
+                    &first_messages,
+                    append_chunk_message(first_session, rest.to_vec()),
+                )
+                .await;
+            }
+            disk_spool_finish(
+                first_messages,
+                append_finish_message(first_session, first_digest),
+            )
+            .await;
+            let record = disk_spool_reply(first_append)
+                .await
+                .expect("the first append is stored")
+                .into_inner();
+            assert_eq!(
+                record.caller_object_id.as_deref(),
+                Some("disk-spool-t3-first")
+            );
+        } else {
+            // The handler's future is dropped while it waits for its next message.
+            first_append.abort();
+            let cancelled = tokio::time::timeout(DISK_SPOOL_WAIT, first_append)
+                .await
+                .expect("aborted handler ends")
+                .expect_err("the handler was dropped");
+            assert!(cancelled.is_cancelled());
+        }
+        assert_eq!(fixture.arriving(), 0, "{first_ends_by}");
+        assert!(fixture.spool_files().is_empty(), "{first_ends_by}");
+
+        // With the free space restored, the same second request is admitted and stored.
+        fixture
+            .free_bytes
+            .store(free, std::sync::atomic::Ordering::SeqCst);
+        let (stop_second, second_actor) = fixture.spawn_actor(1, "disk-spool-t3-second");
+        let record = fixture
+            .run_append(disk_spool_canonical_messages(
+                second_session,
+                &second_payload,
+                second_digest,
+            ))
+            .await
+            .expect("the second is admitted once the first is over")
+            .into_inner();
+        assert_eq!(
+            record.caller_object_id.as_deref(),
+            Some("disk-spool-t3-second")
+        );
+        assert_eq!(fixture.arriving(), 0, "both appends are over");
+
+        stop_second.send(()).expect("second actor is running");
+        let (second_seen, _) = second_actor.await.expect("second actor task");
+        assert_eq!(
+            second_seen
+                .expect("the second AppendFinish reached its actor")
+                .spool_bytes,
+            second_payload
+        );
+        if first_ends_by == "finish" {
+            stop_first.send(()).expect("first actor is running");
+            let (first_seen, disconnects) = first_actor.await.expect("first actor task");
+            assert_eq!(
+                first_seen
+                    .expect("the first AppendFinish reached its actor")
+                    .spool_bytes,
+                first_payload
+            );
+            assert_eq!(disconnects, 0);
+        } else {
+            // The dropped handler's owner guard disconnects its session; the actor
+            // accepts that command and never sees an AppendFinish.
+            disk_spool_wait_until("the dropped handler's disconnect reaches the actor", || {
+                fixture
+                    .disconnects_seen
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == 1
+            })
+            .await;
+            stop_first.send(()).expect("first actor is running");
+            let (first_seen, disconnects) = first_actor.await.expect("first actor task");
+            assert!(
+                first_seen.is_none(),
+                "no AppendFinish for a dropped handler"
+            );
+            assert_eq!(disconnects, 1);
+        }
+    }
+}
+
+/// T4: a disk that fills in the middle of a receive is refused with its own text and
+/// leaves the session as it was: nothing reaches the drive actor, the pool keeps the
+/// session, and the ingress dispatches a following append on it.
+#[tokio::test]
+async fn disk_spool_full_disk_mid_receive_leaves_the_session_usable() {
+    for kind in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+        let mut fixture = disk_spool_fixture(1024 * DISK_SPOOL_MIB, DISK_SPOOL_MIB, 1);
+        let session_id = fixture.sessions[0];
+        let (payload, digest) = disk_spool_payload(4 * DISK_SPOOL_MIB);
+        // The write of the third chunk fails.
+        crate::append_spool::write_fault::arm(&fixture.spool_dir, 2 * DISK_SPOOL_MIB, kind);
+
+        let status = fixture
+            .run_append(disk_spool_canonical_messages(session_id, &payload, digest))
+            .await
+            .expect_err("a full disk is refused");
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{kind:?}");
+        assert_eq!(
+            status.message(),
+            format!(
+                "append spool is full: {} ran out of space after 2097152 bytes of this object; no tape was written",
+                fixture.spool_dir.display()
+            ),
+            "{kind:?}"
+        );
+        assert!(fixture.spool_files().is_empty(), "{kind:?}");
+        assert_eq!(fixture.arriving(), 0, "{kind:?}");
+        assert!(fixture.drive_channel_is_empty(0), "{kind:?}");
+        assert!(fixture.session_is_recorded(0), "{kind:?}");
+
+        // A following append on the same session reaches the actor and returns its record.
+        let (stop, actor) = fixture.spawn_actor(0, "disk-spool-t4-following");
+        let record = fixture
+            .run_append(disk_spool_canonical_messages(session_id, &payload, digest))
+            .await
+            .expect("the session accepts a following append")
+            .into_inner();
+        assert_eq!(
+            record.caller_object_id.as_deref(),
+            Some("disk-spool-t4-following")
+        );
+        stop.send(()).expect("actor is running");
+        let (seen, disconnects) = actor.await.expect("actor task");
+        assert_eq!(
+            seen.expect("AppendFinish reached the actor").spool_bytes,
+            payload
+        );
+        assert_eq!(disconnects, 0);
+        assert_eq!(fixture.arriving(), 0, "{kind:?}");
+    }
+
+    // Any other write error keeps today's mapping.
+    let mut fixture = disk_spool_fixture(1024 * DISK_SPOOL_MIB, DISK_SPOOL_MIB, 1);
+    let session_id = fixture.sessions[0];
+    let (payload, digest) = disk_spool_payload(4 * DISK_SPOOL_MIB);
+    crate::append_spool::write_fault::arm(
+        &fixture.spool_dir,
+        2 * DISK_SPOOL_MIB,
+        io::ErrorKind::PermissionDenied,
+    );
+    let status = fixture
+        .run_append(disk_spool_canonical_messages(session_id, &payload, digest))
+        .await
+        .expect_err("a failed write is refused");
+    assert_eq!(status.code(), tonic::Code::Internal);
+    assert!(
+        status.message().starts_with("write append spool: write "),
+        "{status}"
+    );
+    assert!(fixture.spool_files().is_empty());
+    assert_eq!(fixture.arriving(), 0);
+    assert!(fixture.drive_channel_is_empty(0));
+    assert!(fixture.session_is_recorded(0));
+}
+
+/// T5: a memory spool is untouched: the same object is refused with today's budget text.
+#[tokio::test]
+async fn disk_spool_rule_leaves_a_memory_spool_untouched() {
+    let mut fixture = memory_spool_fixture(1);
+    let session_id = fixture.sessions[0];
+    let (payload, digest) = disk_spool_payload(8 * DISK_SPOOL_MIB);
+
+    let status = fixture
+        .run_append(disk_spool_canonical_messages(session_id, &payload, digest))
+        .await
+        .expect_err("a memory spool refuses an object over its budget");
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(
+        status.message(),
+        format!(
+            "append spool request 8388608 bytes exceeds effective daemon.spool_tmpfs_ram_budget 1048576 bytes for {}; overflow-to-disk is not implemented",
+            fixture.spool_dir.display()
+        )
+    );
+    assert!(fixture.spool_files().is_empty());
+    assert_eq!(fixture.arriving(), 0);
+    assert!(fixture.drive_channel_is_empty(0));
+}
+
+/// T5b: a memory spool still takes an I/O memory permit for each chunk.
+#[tokio::test]
+async fn memory_spool_refuses_the_chunk_that_passes_the_io_memory_ceiling() {
+    let mut fixture = memory_spool_fixture(1);
+    // The budget admits the object; the ceiling of 1 MiB does not.
+    fixture.state.spool_budget_bytes = Some(8 * DISK_SPOOL_MIB);
+    let session_id = fixture.sessions[0];
+    let (payload, digest) = disk_spool_payload(8 * DISK_SPOOL_MIB);
+
+    let status = fixture
+        .run_append(disk_spool_canonical_messages(session_id, &payload, digest))
+        .await
+        .expect_err("the second chunk passes the ceiling");
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    assert!(
+        status.message().starts_with(
+            "append spool growth of 1048576 bytes exceeds remaining daemon.io_memory_ceiling capacity"
+        ),
+        "{status}"
+    );
+    assert!(fixture.spool_files().is_empty());
+    assert_eq!(fixture.io_memory_in_use(), 0);
+    assert!(fixture.drive_channel_is_empty(0));
+}
+
 #[test]
 fn actor_from_request_uses_metadata_fallback_when_no_peer_cert() {
     let mut request = Request::new(());

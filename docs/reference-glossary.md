@@ -458,8 +458,10 @@ different path requires its recorded paths, rather than a reset; see
 
 ### spool
 
-The daemon's pre-commit staging directory for appends (default `<state_dir>/spool`), sized
-from the shared `io_memory_ceiling` budget (see [I/O memory ceiling](#io-memory-ceiling)).
+The daemon's pre-commit staging directory for appends (default `<state_dir>/spool`). On tmpfs
+or ramfs it is sized from the shared `io_memory_ceiling` budget (see
+[I/O memory ceiling](#io-memory-ceiling)). On any other filesystem it takes no I/O memory and is
+limited by the filesystem's free space less `daemon.spool_disk_reserve`.
 
 ### drive stewardship
 
@@ -856,7 +858,7 @@ long write or read, which catches arithmetic position drift between checks.
 ### I/O memory ceiling
 
 `daemon.io_memory_ceiling`, default 24 GiB: the one shared budget that every pipeline consumer
-draws from, the append spool and every drive's read reservoir. A single atomic permit manager
+draws from, an append spool on tmpfs and every drive's read reservoir. A single atomic permit manager
 enforces it. Exceeding it at daemon start-up (in `validate_config`) or when a read pipeline
 starts (if the reservoir cannot fit its minimum staging pool) is a hard error, not a gradual
 slowdown.
