@@ -87,3 +87,48 @@ reports a medium or hardware error, `transient` otherwise (a blank region, or an
 ILI alone); the finding's advice holds either way. It means this copy could
 not be read here: read another copy. It does not by itself prove the medium is
 bad; a dirty head in one drive can give the same answer.
+
+## Reading an object with an empty file_id
+
+`ReadObjectRange` and `ReadFile` take a `file_id`. A non-empty `file_id` names
+one member of the object, and the read returns that member or a range of it. An
+empty `file_id` asks for the object, and one rule governs it on both RPCs: the
+read returns exactly the bytes whose SHA-256 is the catalogue's recorded content
+hash of the object, and is refused otherwise.
+
+The daemon decides from the catalogue alone, for the copy on the read session's
+tape. It tries four cases in this order:
+
+| Case | Condition | What the read returns |
+| --- | --- | --- |
+| 1 | The object has no recorded content hash. | The object's sole payload member, as before this rule. A ranged read of an object that does not have exactly one file row is refused with `FAILED_PRECONDITION` and `empty file_id ranged reads require exactly one object file row; found N`. A whole read of an object with several payload members sends member bytes and then fails with `INTERNAL` and a message containing `object contains N payload entries; single-file restore only`. |
+| 2 | The copy is `plaintext`, the object has exactly one file row, and that row's digest equals the content hash. | That member. An unencrypted object appended as one payload with `AppendObjectStart` is this case. |
+| 3 | The copy is `plaintext` and its stored digest equals the content hash. | The stored object: every block of the object's tape file, in order. An object appended as built with `AppendCanonicalPlaintextObjectStart` is this case, whether it has one member or several. |
+| 4 | Anything else. | Nothing. The read is refused with `FAILED_PRECONDITION` and `empty file_id read refused: this copy holds no bytes that hash to the object's content hash`. |
+
+A recorded digest counts in cases 2 and 3 only when its recorded algorithm is
+`sha256` and it is 32 bytes long. A digest of any other kind equals nothing, so
+neither case holds for it. A copy whose representation is `encrypted` or
+`unknown`, of an object that has a content hash, is case 4.
+
+A range `[start_byte, end_byte)` on `ReadObjectRange` addresses the byte string
+the case returns: the member in cases 1 and 2, and in case 3 the stored object
+from the first byte of its tape file. A range is not verified.
+
+`ReadFile`, and `ReadObjectRange` with both offsets zero, are whole reads. In
+cases 2 and 3 the daemon hashes the bytes it streams and compares the digest
+with the content hash before it ends the stream. If they differ, the stream
+ends with `DATA_LOSS` and
+`read object: the bytes read do not hash to the object's content hash`. The
+bytes have been sent by then, and this status is what tells the client that
+they are not the bytes of the content hash.
+
+The refusal of case 4 is decided before any command that moves or reads the
+tape. The drive actor then records a health snapshot of the drive, as it does
+after every failed read.
+
+`rem-debug archive read` and `rem-debug archive verify` read a tape without the
+daemon and do not apply this rule: for a plaintext copy each takes the object's
+sole payload member and refuses an object with several, and `archive read`
+compares that member with the content hash in its locator, so it does not verify
+an object that was appended as built.

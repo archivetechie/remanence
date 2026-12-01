@@ -15,7 +15,7 @@ use remanence_parity::{FileRowsKind, FileRowsReport, ParityConfig, TapeFileEntry
 use remanence_state::{
     NativeObjectFileProjectionInput, NativeObjectInstanceProjectionInput,
     NativeObjectProjectionInput, ProvisionTapeInput, TapeJournalIndexInput,
-    OBJECT_INSTANCE_REPRESENTATION_PLAINTEXT,
+    OBJECT_INSTANCE_REPRESENTATION_ENCRYPTED,
 };
 use tonic::Code;
 
@@ -78,8 +78,52 @@ fn two_member_object_with_flipped_member_1() -> (Vec<Vec<u8>>, RemTarObjectLayou
     (blocks, layout)
 }
 
+/// A well-formed object of one member, `member-1.bin`, holding `data`.
+fn one_member_object(data: &[u8]) -> (Vec<Vec<u8>>, RemTarObjectLayout) {
+    let mut opts = RemTarObjectOptions::new(
+        OBJECT_ID,
+        "caller-stored-corrupt",
+        "2026-11-08T00:00:00Z",
+        "d1d1d1d1-d1d1-4d1d-8d1d-d1d1d1d1d1d1",
+    );
+    opts.chunk_size = BLOCK;
+    let files = [RemTarFile {
+        path: MEMBER_1,
+        file_id: "file-member-1",
+        data,
+        mtime: Some("0"),
+        executable: Some(false),
+    }];
+    let mut sink = VecBlockSink::new();
+    let layout = write_rem_tar_object(&mut sink, &opts, &files).expect("write object");
+    (sink.blocks, layout)
+}
+
+/// What the catalogue records of the object beyond its layout: the fields the empty-`file_id`
+/// rule reads.
+struct Catalogued {
+    content_hash: Option<[u8; 32]>,
+    representation: &'static str,
+    stored_digest: Option<[u8; 32]>,
+    /// Replaces the digest of every file row.
+    row_sha256: Option<[u8; 32]>,
+}
+
+impl Catalogued {
+    /// An object without a content hash on a plaintext copy: case 1 of the rule.
+    fn without_content_hash() -> Self {
+        Self {
+            content_hash: None,
+            representation: OBJECT_INSTANCE_REPRESENTATION_PLAINTEXT,
+            stored_digest: None,
+            row_sha256: None,
+        }
+    }
+}
+
 /// Catalog the object as tape file 1 of a provisioned no-parity tape.
-fn project_object(index: &mut CatalogIndex, layout: &RemTarObjectLayout) {
+fn project_object(index: &mut CatalogIndex, layout: &RemTarObjectLayout, catalogued: &Catalogued) {
+    let encrypted = catalogued.representation == OBJECT_INSTANCE_REPRESENTATION_ENCRYPTED;
     let files = layout
         .files
         .iter()
@@ -88,7 +132,10 @@ fn project_object(index: &mut CatalogIndex, layout: &RemTarObjectLayout) {
             file_id: file.file_id.clone(),
             path: file.path.clone(),
             size_bytes: file.size_bytes,
-            file_sha256: file.file_sha256.expect("regular member hash").to_vec(),
+            file_sha256: catalogued
+                .row_sha256
+                .unwrap_or_else(|| file.file_sha256.expect("regular member hash"))
+                .to_vec(),
             first_chunk_lba: file.first_chunk_lba.map(|lba| lba.0),
             chunk_count: file.chunk_count,
             mtime: Some("0".to_string()),
@@ -102,7 +149,7 @@ fn project_object(index: &mut CatalogIndex, layout: &RemTarObjectLayout) {
                 caller_object_id: Some("caller-stored-corrupt".to_string()),
                 body_format: "rem-object-v1".to_string(),
                 logical_size_bytes: Some(layout.files.iter().map(|file| file.size_bytes).sum()),
-                content_hash: None,
+                content_hash: catalogued.content_hash.map(|hash| hash.to_vec()),
                 metadata_hash: Some(layout.manifest_sha256.to_vec()),
                 created_at_utc: Some("2026-11-08T00:00:00Z".to_string()),
             },
@@ -115,11 +162,12 @@ fn project_object(index: &mut CatalogIndex, layout: &RemTarObjectLayout) {
                 first_parity_data_ordinal: None,
                 protected_until_ordinal: None,
                 status: "committed".to_string(),
-                representation: OBJECT_INSTANCE_REPRESENTATION_PLAINTEXT.to_string(),
-                recipient_epoch_ids: None,
-                metadata_frame_len: None,
+                representation: catalogued.representation.to_string(),
+                recipient_epoch_ids: encrypted
+                    .then(|| vec!["0123456789abcdef0123456789abcdef".into()]),
+                metadata_frame_len: encrypted.then_some(64),
                 plaintext_digest: None,
-                stored_digest: None,
+                stored_digest: catalogued.stored_digest.map(|digest| digest.to_vec()),
             }],
             TapeJournalIndexInput {
                 tape_uuid: TAPE_UUID,
@@ -232,14 +280,35 @@ struct ModelObjectRead {
     /// READ(6) commands the drive saw during `stream_one_object`.
     reads: usize,
     block_count: u64,
+    /// `file_range_read_request` for an empty `file_id` and the whole range, asked after the
+    /// command log was cleared and before `stream_one_object`.
+    ranged: Result<crate::read_core::PlaintextFileRangeReadRequest, Status>,
+    /// Commands any model device saw after the log was cleared, over both calls.
+    commands: usize,
 }
 
-/// Write the corrupt object to tape file 1 of a model cartridge, open the
-/// drive with `read_batch_blocks` per READ and a two-buffer staging ring, set
-/// it to fixed reads as a read session does, and run `stream_one_object` with
-/// the minimum reservoir for that batch.
+/// The corrupt two-member object, catalogued without a content hash.
 fn read_corrupt_object_through_model_drive(read_batch_blocks: u32) -> ModelObjectRead {
     let (blocks, layout) = two_member_object_with_flipped_member_1();
+    read_object_through_model_drive(
+        blocks,
+        &layout,
+        &Catalogued::without_content_hash(),
+        read_batch_blocks,
+    )
+}
+
+/// Write the object's blocks to tape file 1 of a model cartridge and catalogue it as
+/// `catalogued` says, open the drive with `read_batch_blocks` per READ and a two-buffer staging
+/// ring, set it to fixed reads as a read session does, and ask both read functions for the
+/// object with an empty `file_id`: `file_range_read_request`, then `stream_one_object` with the
+/// minimum reservoir for that batch.
+fn read_object_through_model_drive(
+    blocks: Vec<Vec<u8>>,
+    layout: &RemTarObjectLayout,
+    catalogued: &Catalogued,
+    read_batch_blocks: u32,
+) -> ModelObjectRead {
     let root = crate::tests::TypedRoot::open_with_tape_inputs([(
         ProvisionTapeInput {
             tape_uuid: TAPE_UUID,
@@ -255,7 +324,7 @@ fn read_corrupt_object_through_model_drive(read_batch_blocks: u32) -> ModelObjec
         }),
     )]);
     let mut index = root.catalog().write_handle();
-    project_object(&mut index, &layout);
+    project_object(&mut index, layout, catalogued);
 
     let mut tape = VirtualTape::empty(64 * 1024 * 1024, BLOCK as u32);
     tape.records = std::iter::once(Record::Block(vec![0; BLOCK]))
@@ -309,6 +378,7 @@ fn read_corrupt_object_through_model_drive(read_batch_blocks: u32) -> ModelObjec
     let cfg = write_owner_config(&root, &library, tape_io);
     world.lock().expect("world lock").command_log.clear();
 
+    let ranged = file_range_read_request(&index, &TAPE_UUID, OBJECT_ID, "", 0, 0);
     let (chunk_tx, _chunk_rx) = crate::read_core::read_stream_channel(0);
     let result = stream_one_object(
         &mut index,
@@ -320,9 +390,8 @@ fn read_corrupt_object_through_model_drive(read_batch_blocks: u32) -> ModelObjec
         0,
         chunk_tx,
     );
+    let world = world.lock().expect("world lock");
     let reads = world
-        .lock()
-        .expect("world lock")
         .command_log
         .iter()
         .filter(|command| command.role == DeviceRole::Drive { bay: BAY } && command.opcode == 0x08)
@@ -331,6 +400,8 @@ fn read_corrupt_object_through_model_drive(read_batch_blocks: u32) -> ModelObjec
         result,
         reads,
         block_count: layout.projected_size_blocks,
+        ranged,
+        commands: world.command_log.len(),
     }
 }
 
@@ -386,6 +457,156 @@ fn whole_object_read_answers_data_loss_when_the_object_is_one_read_batch() {
     let read = read_corrupt_object_through_model_drive(64);
     assert_eq!(read.reads, 1, "T5 reads the object in one batch");
     assert_stored_corrupt_data_loss("T5", read);
+}
+
+const CASE_4_REFUSAL: &str =
+    "empty file_id read refused: this copy holds no bytes that hash to the object's content hash";
+
+fn assert_case_4_refusal(test: &str, result: Result<(), Status>) {
+    let status = result.expect_err("case 4 refuses the read");
+    assert_eq!(
+        status.code(),
+        Code::FailedPrecondition,
+        "{test}: {status:?}"
+    );
+    assert_eq!(status.message(), CASE_4_REFUSAL, "{test}");
+    assert!(status.metadata().is_empty(), "{test}: {status:?}");
+}
+
+/// SW-R1 T5 (i), case 1: an object without a content hash keeps the refusal the ranged read had
+/// before the rule, for an object of two file rows.
+#[test]
+fn empty_file_id_read_of_an_object_without_content_hash_is_unchanged() {
+    let mut read = read_corrupt_object_through_model_drive(64);
+    let ranged = std::mem::replace(&mut read.ranged, Err(Status::ok("taken")));
+    let status = ranged.expect_err("two file rows refuse the ranged read");
+    assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+    assert_eq!(
+        status.message(),
+        "empty file_id ranged reads require exactly one object file row; found 2"
+    );
+    // The whole read asks nothing of the rule's digests: it reads the tape and finds the
+    // flipped byte, as it did before the rule.
+    assert!(
+        read.reads >= 1 && read.commands >= read.reads,
+        "the whole read reads the tape: {} READs of {} commands",
+        read.reads,
+        read.commands
+    );
+    assert_stored_corrupt_data_loss("T5 (i)", read);
+}
+
+/// SW-R1 T5 (i), case 1, on a sound object: without a content hash an object of two members
+/// keeps both refusals it had before the rule, the ranged read's from the catalogue and the
+/// whole read's after it has read the object.
+#[test]
+fn empty_file_id_read_of_a_sound_object_without_content_hash_is_unchanged() {
+    let (mut blocks, layout) = two_member_object_with_flipped_member_1();
+    let member = &layout.files[0];
+    let last = member
+        .first_chunk_lba
+        .expect("member 1 has payload chunks")
+        .0
+        + member.chunk_count
+        - 1;
+    blocks[usize::try_from(last).unwrap()][0] ^= 0x01;
+    let read =
+        read_object_through_model_drive(blocks, &layout, &Catalogued::without_content_hash(), 64);
+    let status = read
+        .ranged
+        .expect_err("two file rows refuse the ranged read");
+    assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+    assert_eq!(
+        status.message(),
+        "empty file_id ranged reads require exactly one object file row; found 2"
+    );
+    assert!(read.reads >= 1, "the whole read reads the object");
+    let status = read
+        .result
+        .expect_err("two payload members fail the whole read");
+    assert_eq!(status.code(), Code::Internal, "{status:?}");
+    assert_eq!(
+        status.message(),
+        "finish payload stream: object contains 2 payload entries; single-file restore only \
+         (no --path in v1)"
+    );
+}
+
+/// SW-R1 T5 (ii), case 4: a plaintext copy of an object with two file rows whose stored digest
+/// is not the content hash holds no bytes that hash to it, and the read is refused.
+#[test]
+fn empty_file_id_read_is_refused_when_the_stored_digest_is_not_the_content_hash() {
+    let (blocks, layout) = two_member_object_with_flipped_member_1();
+    let read = read_object_through_model_drive(
+        blocks,
+        &layout,
+        &Catalogued {
+            content_hash: Some([0x11; 32]),
+            stored_digest: Some([0x22; 32]),
+            ..Catalogued::without_content_hash()
+        },
+        64,
+    );
+    assert_case_4_refusal("T5 (ii) ranged", read.ranged.map(|_| ()));
+    assert_case_4_refusal("T5 (ii) whole", read.result);
+    assert_eq!(read.commands, 0, "T5 (ii): a refusal issues no command");
+}
+
+/// SW-R1 T5 (iii), case 4: an encrypted copy is refused even when the object's one file row has
+/// the content hash as its digest, since cases 2 and 3 require a plaintext copy.
+#[test]
+fn empty_file_id_read_is_refused_for_an_encrypted_copy() {
+    let (blocks, layout) = one_member_object(b"one member of an encrypted copy");
+    let member_sha256 = layout.files[0].file_sha256.expect("regular member hash");
+    let read = read_object_through_model_drive(
+        blocks,
+        &layout,
+        &Catalogued {
+            content_hash: Some(member_sha256),
+            representation: OBJECT_INSTANCE_REPRESENTATION_ENCRYPTED,
+            stored_digest: Some(member_sha256),
+            row_sha256: None,
+        },
+        64,
+    );
+    assert_case_4_refusal("T5 (iii) ranged", read.ranged.map(|_| ()));
+    assert_case_4_refusal("T5 (iii) whole", read.result);
+    assert_eq!(read.commands, 0, "T5 (iii): a refusal issues no command");
+}
+
+/// SW-R1 T5 (iv), case 2: the catalogue's one file row has the content hash as its digest, and
+/// the tape holds a well-formed object, with the catalogued manifest digest, whose member is
+/// other bytes. Nothing in the object on tape is inconsistent, so only the comparison with the
+/// content hash can tell: the whole read ends with DATA_LOSS.
+#[test]
+fn whole_read_of_a_sole_member_that_is_not_the_content_hash_answers_data_loss() {
+    use sha2::{Digest, Sha256};
+    let catalogued_member = b"the member the catalogue records";
+    let (blocks, layout) = one_member_object(b"another member, of an object sound in itself");
+    let content_hash: [u8; 32] = Sha256::digest(catalogued_member).into();
+    assert_ne!(Some(content_hash), layout.files[0].file_sha256);
+    let read = read_object_through_model_drive(
+        blocks,
+        &layout,
+        &Catalogued {
+            content_hash: Some(content_hash),
+            row_sha256: Some(content_hash),
+            ..Catalogued::without_content_hash()
+        },
+        64,
+    );
+    read.ranged
+        .expect("case 2 resolves the sole file row for a range");
+    assert!(read.reads >= 1, "the whole read reads the object");
+    let status = read
+        .result
+        .expect_err("the member read is not the bytes of the content hash");
+    assert_eq!(status.code(), Code::DataLoss, "{status:?}");
+    assert_eq!(
+        status.message(),
+        "read object: the bytes read do not hash to the object's content hash"
+    );
+    assert!(status.metadata().is_empty(), "{status:?}");
 }
 
 /// Names every `FormatError` variant; a new variant fails to compile here
