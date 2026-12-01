@@ -223,6 +223,51 @@ fn canonical_plaintext_object_is_validated_and_written_verbatim() {
     assert!(error.to_string().contains("requires expected_object_id"));
 }
 
+fn probe_status_kb(field: &str) -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
+        .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
+        .expect("status field in kB")
+}
+
+/// Measurement probe: admit the canonical object named by the environment through the production
+/// admission function and print the process's peak resident memory. One object per process.
+#[test]
+#[ignore = "measurement probe: set REM_ADMISSION_PROBE_OBJECT, _BLOCK_SIZE, _OBJECT_ID and _CALLER_OBJECT_ID; run alone with --ignored --nocapture"]
+fn canonical_admission_memory_probe() {
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+    let path = PathBuf::from(var("REM_ADMISSION_PROBE_OBJECT"));
+    let block_size: u32 = var("REM_ADMISSION_PROBE_BLOCK_SIZE")
+        .parse()
+        .expect("block size");
+    let object_uuid = Uuid::parse_str(&var("REM_ADMISSION_PROBE_OBJECT_ID")).expect("object id");
+    let request = WriteObjectToPoolRequest {
+        pool_id: "probe-pool".to_string(),
+        source: WriteObjectSource::Path(path),
+        archive_path: PathBuf::new(),
+        caller_object_id: var("REM_ADMISSION_PROBE_CALLER_OBJECT_ID"),
+        expected_content_sha256: None,
+        expected_object_id: Some(*object_uuid.as_bytes()),
+        input_kind: WriteObjectInputKind::CanonicalPlaintextRemObject,
+        representation: PoolWriteRepresentation::Plaintext,
+    };
+    let hwm_start_kb = probe_status_kb("VmHWM");
+    let prepared = prepare_pool_object(&request, block_size).expect("admit canonical object");
+    let hwm_admitted_kb = probe_status_kb("VmHWM");
+    let rss_admitted_kb = probe_status_kb("VmRSS");
+    let mut sink = CanonicalDigestSink::new(block_size as usize);
+    let digest =
+        write_canonical_plaintext_blocks(&mut sink, &prepared).expect("write canonical blocks");
+    assert_eq!(digest, prepared.content_sha256);
+    println!(
+        "ADMISSION-PROBE members={} hwm_start_kb={hwm_start_kb} hwm_admitted_kb={hwm_admitted_kb} rss_admitted_kb={rss_admitted_kb} hwm_written_kb={}",
+        prepared.files.len(),
+        probe_status_kb("VmHWM"),
+    );
+}
+
 #[test]
 fn canonical_member_ranges_share_one_spool_descriptor() {
     let temp = tempfile::tempdir().expect("tempdir");

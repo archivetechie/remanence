@@ -12,7 +12,7 @@ use crate::model::{
     BodyLba, RemTarEntryType, RemTarExtensions, FORMAT_ID, MANIFEST_PATH, SCHEMA_VERSION,
     TAR_RECORD_SIZE,
 };
-use crate::pax::{tar_padding_len, validate_chunk_size};
+use crate::pax::{is_alignment_pad_key, tar_padding_len, validate_chunk_size};
 use crate::tar::{
     parse_ustar_octal, TYPE_DIRECTORY, TYPE_HARDLINK, TYPE_PAX_EXTENDED, TYPE_PAX_GLOBAL,
     TYPE_REGULAR, TYPE_SYMLINK,
@@ -61,7 +61,7 @@ pub struct RemTarReadEntry {
     pub chunk_count: u64,
     /// Byte offset where file payload begins within the object archive.
     pub data_offset: u64,
-    /// Per-file pax records attached to this entry.
+    /// Per-file pax records attached to this entry; alignment filler `REMANENCE.pad` is not kept.
     pub pax_records: BTreeMap<String, String>,
     /// Link target. Present only for symbolic-link and hardlink entries.
     pub link_target: Option<String>,
@@ -88,7 +88,7 @@ pub struct RemTarStreamEntry {
     pub chunk_count: u64,
     /// Byte offset where file payload begins within the object archive.
     pub data_offset: u64,
-    /// Per-file pax records attached to this entry.
+    /// Per-file pax records attached to this entry; alignment filler `REMANENCE.pad` is not kept.
     pub pax_records: BTreeMap<String, String>,
     /// Link target. Present only for symbolic-link and hardlink entries.
     pub link_target: Option<String>,
@@ -490,12 +490,11 @@ where
         match typeflag {
             TYPE_PAX_GLOBAL | TYPE_PAX_EXTENDED => {
                 let body = reader.read_payload_vec(header_size)?;
-                let records = parse_pax_records(&body)?;
                 if typeflag == TYPE_PAX_GLOBAL {
-                    global_pax.extend(records);
+                    global_pax.extend(parse_pax_records(&body)?);
                     global_contract_validated = false;
                 } else {
-                    pending_pax = records;
+                    pending_pax = parse_entry_pax_records(&body)?;
                 }
                 reader.skip_padding(header_size)?;
             }
@@ -671,12 +670,11 @@ fn parse_rem_tar_bytes_with_mode_and_manifest_anchor(
         match typeflag {
             TYPE_PAX_GLOBAL | TYPE_PAX_EXTENDED => {
                 let body = read_payload(bytes, offset, header_size)?;
-                let records = parse_pax_records(body)?;
                 if typeflag == TYPE_PAX_GLOBAL {
-                    global_pax.extend(records);
+                    global_pax.extend(parse_pax_records(body)?);
                     global_contract_validated = false;
                 } else {
-                    pending_pax = records;
+                    pending_pax = parse_entry_pax_records(body)?;
                 }
                 offset = skip_payload(offset, header_size)?;
             }
@@ -985,7 +983,21 @@ fn skip_payload(offset: usize, size: u64) -> Result<usize, FormatError> {
         .ok_or_else(|| FormatError::parse("payload skip overflow"))
 }
 
-fn parse_pax_records(mut body: &[u8]) -> Result<BTreeMap<String, String>, FormatError> {
+/// Parse and retain every global pax record, including alignment filler.
+fn parse_pax_records(body: &[u8]) -> Result<BTreeMap<String, String>, FormatError> {
+    parse_pax_records_with_retention(body, false)
+}
+
+/// Parse per-entry pax records without owning the validated alignment filler.
+fn parse_entry_pax_records(body: &[u8]) -> Result<BTreeMap<String, String>, FormatError> {
+    parse_pax_records_with_retention(body, true)
+}
+
+/// Validate every pax record before deciding whether to retain its key and value.
+fn parse_pax_records_with_retention(
+    mut body: &[u8],
+    omit_alignment_pad: bool,
+) -> Result<BTreeMap<String, String>, FormatError> {
     let mut records = BTreeMap::new();
     while !body.is_empty() {
         let space = body.iter().position(|&byte| byte == b' ').ok_or_else(|| {
@@ -1021,7 +1033,9 @@ fn parse_pax_records(mut body: &[u8]) -> Result<BTreeMap<String, String>, Format
         }
         let value = std::str::from_utf8(value_bytes)
             .map_err(|_| FormatError::PaxRecordMalformed("value is not UTF-8".to_string()))?;
-        records.insert(key.to_string(), value.to_string());
+        if !omit_alignment_pad || !is_alignment_pad_key(key) {
+            records.insert(key.to_string(), value.to_string());
+        }
         body = &body[length..];
     }
     Ok(records)
@@ -2467,6 +2481,157 @@ mod tests {
         let mut validated = false;
         let err = validate_global_contract_once(4096, &global, &mut validated).unwrap_err();
         assert!(matches!(err, FormatError::Parse(_)), "{err}");
+    }
+
+    /// Three 100-byte members at 256 KiB blocks: each header carries a pad of about one block.
+    fn padded_object_blocks() -> (Vec<Vec<u8>>, u64) {
+        let opts = options(262_144);
+        let body = [0x5Au8; 100];
+        let files = [
+            RemTarFile {
+                path: "m/a.bin",
+                file_id: "file-a",
+                data: &body,
+                mtime: Some("0"),
+                executable: Some(false),
+            },
+            RemTarFile {
+                path: "m/b.bin",
+                file_id: "file-b",
+                data: &body,
+                mtime: None,
+                executable: Some(false),
+            },
+            RemTarFile {
+                path: "m/c.bin",
+                file_id: "file-c",
+                data: &body,
+                mtime: None,
+                executable: Some(true),
+            },
+        ];
+        let mut sink = VecBlockSink::new();
+        let layout = write_rem_tar_object(&mut sink, &opts, &files).unwrap();
+        (sink.blocks, layout.projected_size_blocks)
+    }
+
+    fn kept_pax_bytes(records: &BTreeMap<String, String>) -> usize {
+        records
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum()
+    }
+
+    #[test]
+    fn readers_keep_no_alignment_pad_per_entry() {
+        let (blocks, block_count) = padded_object_blocks();
+        let raw = blocks.concat();
+        let needle = b" REMANENCE.pad=";
+        let pads = raw
+            .windows(needle.len())
+            .filter(|window| window == needle)
+            .count();
+        assert_eq!(
+            pads, 4,
+            "three members and the manifest each carry a pad record"
+        );
+
+        let mut source = VecBlockSource::new(blocks.clone());
+        let mut seen = CollectingEntrySink::default();
+        let report = stream_rem_tar_object(&mut source, 262_144, block_count, &mut seen).unwrap();
+        assert_eq!(report.entries.len(), 4);
+        assert_eq!(report.entries, seen.entries);
+        for entry in &report.entries {
+            assert!(
+                !entry.pax_records.contains_key("REMANENCE.pad"),
+                "stream entry {} keeps the pad",
+                entry.path
+            );
+            assert!(
+                kept_pax_bytes(&entry.pax_records) < 1024,
+                "stream entry {} keeps {} bytes",
+                entry.path,
+                kept_pax_bytes(&entry.pax_records)
+            );
+            assert!(entry.pax_records.contains_key("REMANENCE.file_id"));
+            assert!(entry.pax_records.contains_key("REMANENCE.file_sha256"));
+        }
+
+        let mut source = VecBlockSource::new(blocks);
+        let read = read_rem_tar_object(&mut source, 262_144, block_count).unwrap();
+        assert_eq!(read.entries.len(), 4);
+        for entry in &read.entries {
+            assert!(
+                !entry.pax_records.contains_key("REMANENCE.pad"),
+                "read entry {} keeps the pad",
+                entry.path
+            );
+            assert!(kept_pax_bytes(&entry.pax_records) < 1024);
+        }
+    }
+
+    #[test]
+    fn pad_value_is_still_validated_on_both_readers() {
+        let (blocks, block_count) = padded_object_blocks();
+        let raw = blocks.concat();
+        let needle = b" REMANENCE.pad=";
+        let first = raw
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .unwrap();
+        for (bad, text) in [(0x09u8, "control character"), (0xFFu8, "not UTF-8")] {
+            let mut bytes = raw.clone();
+            bytes[first + needle.len() + 10] = bad;
+            let blocks: Vec<Vec<u8>> = bytes.chunks(262_144).map(<[u8]>::to_vec).collect();
+            let mut source = VecBlockSource::new(blocks.clone());
+            let err = stream_rem_tar_object(
+                &mut source,
+                262_144,
+                block_count,
+                &mut CollectingEntrySink::default(),
+            )
+            .unwrap_err();
+            assert!(matches!(err, FormatError::PaxRecordMalformed(_)), "{err}");
+            assert!(err.to_string().contains(text), "{err}");
+            let mut source = VecBlockSource::new(blocks);
+            let err = read_rem_tar_object(&mut source, 262_144, block_count).unwrap_err();
+            assert!(matches!(err, FormatError::PaxRecordMalformed(_)), "{err}");
+            assert!(err.to_string().contains(text), "{err}");
+        }
+    }
+
+    #[test]
+    fn global_pax_records_are_kept_whole() {
+        let records = parse_pax_records(&pax_record("REMANENCE.pad", "    ")).unwrap();
+        assert_eq!(
+            records.get("REMANENCE.pad").map(String::as_str),
+            Some("    ")
+        );
+    }
+
+    #[test]
+    fn global_header_pad_is_kept_by_both_readers() {
+        let (mut blocks, block_count) = padded_object_blocks();
+        let filler = " ".repeat(26);
+        replace_once_in_blocks(
+            &mut blocks,
+            &pax_record("REMANENCE.caller_object_id", "caller-reader"),
+            &pax_record("REMANENCE.pad", &filler),
+        );
+
+        let mut source = VecBlockSource::new(blocks.clone());
+        let report = stream_rem_tar_object(
+            &mut source,
+            262_144,
+            block_count,
+            &mut CollectingEntrySink::default(),
+        )
+        .unwrap();
+        assert_eq!(report.global_pax.get("REMANENCE.pad"), Some(&filler));
+
+        let mut source = VecBlockSource::new(blocks);
+        let read = read_rem_tar_object(&mut source, 262_144, block_count).unwrap();
+        assert_eq!(read.global_pax.get("REMANENCE.pad"), Some(&filler));
     }
 
     #[derive(Default)]
