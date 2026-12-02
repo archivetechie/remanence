@@ -1914,6 +1914,133 @@ async fn disk_spool_receives_object_beyond_budget_and_ceiling_without_io_memory(
     assert!(fixture.spool_files().is_empty());
 }
 
+/// T0 uses its own actor to sample arriving bytes at the handoff itself.
+#[cfg(target_os = "linux")]
+async fn local_source_resource_exemption(disk: bool) {
+    use std::os::unix::fs::MetadataExt;
+    let mut fixture = if disk {
+        disk_spool_fixture(DISK_SPOOL_MIB, 0, 1)
+    } else {
+        memory_spool_fixture(1)
+    };
+    let root = fixture._temp.path().join("local-source");
+    std::fs::create_dir(&root).unwrap();
+    let (payload, digest) = disk_spool_payload(8 * DISK_SPOOL_MIB);
+    let path = root.join("finished-object");
+    std::fs::write(&path, &payload).unwrap();
+    let roots = crate::LocalSourceRoots::open_and_check(&[root], &fixture.spool_dir).unwrap();
+    fixture.state = fixture.state.with_local_source_roots(roots);
+    let _memory = if disk {
+        assert_eq!(
+            fixture
+                .state
+                .admit_disk_spool(Some(payload.len() as u64))
+                .err()
+                .expect("disk admission refuses")
+                .code(),
+            tonic::Code::ResourceExhausted
+        );
+        None
+    } else {
+        assert_eq!(
+            fixture
+                .state
+                .validate_spool_budget(payload.len() as u64)
+                .unwrap_err()
+                .code(),
+            tonic::Code::ResourceExhausted
+        );
+        Some(
+            fixture
+                .state
+                .reserve_io_memory(fixture.state.io_memory.ceiling())
+                .unwrap(),
+        )
+    };
+    let arriving = Arc::clone(&fixture.state.spool_arriving_bytes);
+    let mut drive = fixture.drives[0].take().unwrap();
+    let actor = tokio::spawn(async move {
+        let command = drive.recv().await.expect("append reaches actor");
+        let sampled = *arriving.lock().unwrap();
+        let crate::write_owner::DriveCommand::AppendFinish {
+            source,
+            input_kind,
+            reply,
+            ..
+        } = command
+        else {
+            panic!("expected AppendFinish");
+        };
+        let crate::WriteObjectSource::Spool {
+            path,
+            content_sha256,
+            received_bytes,
+            ..
+        } = source
+        else {
+            panic!("expected completed source");
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        reply
+            .send(Ok(crate::write_owner::AppendFinishOutcome {
+                native_record: empty_actor_native_record(),
+                durable_receipt: Default::default(),
+                record: pb::ObjectRecord::default(),
+                replay: false,
+            }))
+            .unwrap();
+        (sampled, input_kind, content_sha256, received_bytes, bytes)
+    });
+    let session_id = fixture.sessions[0];
+    fixture
+        .run_append(vec![
+            pb::AppendObjectMessage {
+                payload: Some(pb::append_object_message::Payload::CanonicalLocalStart(
+                    pb::AppendCanonicalLocalObjectStart {
+                        session_id: session_id.as_bytes().to_vec(),
+                        declared_size_bytes: payload.len() as u64,
+                        expected_plaintext_digest: Some(pb::Digest {
+                            algorithm: "sha256".into(),
+                            value: digest.to_vec(),
+                        }),
+                        expected_object_id: vec![0x73; 16],
+                        expected_caller_object_id: "local-t0".into(),
+                        local_source_path: path.to_str().unwrap().into(),
+                    },
+                )),
+            },
+            append_finish_message(session_id, digest),
+        ])
+        .await
+        .expect("local source bypasses receive-spool limits");
+    let (sampled, kind, seen_digest, declared, bytes) = actor.await.unwrap();
+    assert_eq!(sampled, 0);
+    assert_eq!(fixture.arriving(), 0);
+    assert_eq!(
+        kind,
+        crate::WriteObjectInputKind::CanonicalPlaintextRemObject
+    );
+    assert_eq!(seen_digest, digest);
+    assert_eq!(declared, payload.len() as u64);
+    assert_eq!(bytes, payload);
+    assert!(fixture.spool_files().is_empty());
+    assert_eq!(std::fs::metadata(&path).unwrap().nlink(), 1);
+    assert_eq!(std::fs::read(path).unwrap(), payload);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn local_source_t0_disk_takes_no_arriving_allowance() {
+    local_source_resource_exemption(true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn local_source_t0_memory_takes_no_budget_or_permit() {
+    local_source_resource_exemption(false).await;
+}
+
 /// T1b: a declared size over the fixed 64 GiB cap is admitted whole on a disk.
 #[tokio::test]
 async fn disk_spool_admits_declared_size_over_the_fixed_cap() {

@@ -1281,6 +1281,9 @@ mod tests {
                         size += chunk.data.len() as u64;
                         hasher.update(&chunk.data);
                     }
+                    pb::append_object_message::Payload::CanonicalLocalStart(_) => {
+                        panic!("rem put does not send canonical local starts before SW-R2-IPb");
+                    }
                     pb::append_object_message::Payload::Finish(_) => {}
                 }
             }

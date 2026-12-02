@@ -1867,6 +1867,7 @@ message AppendObjectMessage {
     AppendObjectChunk                    chunk           = 2;
     AppendObjectFinish                   finish          = 3;
     AppendCanonicalPlaintextObjectStart  canonical_start = 4;
+    AppendCanonicalLocalObjectStart      canonical_local_start = 5;
   }
 }
 
@@ -1921,6 +1922,16 @@ message AppendCanonicalPlaintextObjectStart {
   SourceReplayCapability source_replay_capability = 4;
   bytes expected_object_id            = 5; // required UUID bytes; must match global PAX
   string expected_caller_object_id    = 6; // required; must match global PAX
+}
+
+// Start a verbatim plaintext REM-OBJECT append from a finished local file.
+message AppendCanonicalLocalObjectStart {
+  bytes session_id                    = 1;
+  uint64 declared_size_bytes           = 2; // required, nonzero: the file's exact size
+  Digest expected_plaintext_digest     = 3; // required SHA-256 of all object bytes
+  bytes expected_object_id             = 4; // required UUID bytes; must match the global PAX header
+  string expected_caller_object_id     = 5; // required; must match the global PAX header
+  string local_source_path             = 6; // required absolute file path beneath a configured root
 }
 
 message AppendObjectChunk {

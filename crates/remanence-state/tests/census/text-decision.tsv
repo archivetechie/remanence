@@ -52,6 +52,7 @@ crates/remanence-api/src/drive_pool.rs::is_status::text-equality	1
 crates/remanence-api/src/library.rs::clean_drive::text-equality	2
 crates/remanence-api/src/library.rs::ensure_mutable_drive::text-equality	2
 crates/remanence-api/src/library.rs::poll_drive::text-equality	2
+crates/remanence-api/src/local_source.rs::mount_id::text-strip_prefix	1
 crates/remanence-api/src/mount.rs::enrich_actor_mount_from_catalog::text-equality	1
 crates/remanence-api/src/mount.rs::manual_finalize_tape_critical::text-equality	1
 crates/remanence-api/src/mount.rs::open_write_session_reserved_for_caller::text-equality	2

@@ -247,3 +247,8 @@ TornTailInspection.failing_lba        always set when inspection is present; zer
 TornTailInspection.blocks_read        always set when inspection is present; zero is a real readable-block count
 TornTailInspection.read_sense         always set when inspection is present; empty means no current sense was decoded (qualifying evidence today always has one)
 TornTailInspection.head               always set when inspection is present; unknown means no kept block or an undecided identity; at a named site, unknown is used unless the head matches and a rendered first named file is available
+AppendCanonicalLocalObjectStart.session_id refused by decode_uuid_bytes
+AppendCanonicalLocalObjectStart.declared_size_bytes required; zero is refused before opening the local file
+AppendCanonicalLocalObjectStart.expected_object_id required UUID bytes; malformed and nil UUIDs are refused
+AppendCanonicalLocalObjectStart.expected_caller_object_id required; empty or whitespace-only caller ids are refused
+AppendCanonicalLocalObjectStart.local_source_path required; empty or relative paths are refused

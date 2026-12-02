@@ -217,6 +217,11 @@ tape_catalog_dir = "{path}/cache"
         let injection = Arc::clone(&self.injection);
         let spool = self.root.join("spool");
         std::fs::create_dir_all(&spool).unwrap();
+        let local_roots = remanence_api::LocalSourceRoots::open_and_check(
+            &self.config.daemon.local_source_roots,
+            &spool,
+        )
+        .unwrap();
         let state = ApiState::with_drive_pool_opener(
             open_runtime_catalog(&self.config),
             &self.config,
@@ -242,6 +247,7 @@ tape_catalog_dir = "{path}/cache"
             },
         )
         .unwrap();
+        let state = state.with_local_source_roots(local_roots);
         let (client, server) = tokio::io::duplex(1024 * 1024);
         let task = tokio::spawn(
             Server::builder()
@@ -1000,6 +1006,17 @@ struct Injection {
         tokio::sync::oneshot::Sender<()>,
         std::sync::mpsc::Receiver<()>,
     )>,
+    /// One WRITE barrier, taken out of the mutex before waiting.
+    held_write: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
+    /// Observe successfully forwarded WRITE bytes and the model records they created.
+    #[expect(
+        clippy::type_complexity,
+        reason = "Keep this optional test callback inline beside the existing transport barriers"
+    )]
+    post_write: Option<Box<dyn FnMut(&[u8], &[u8]) + Send>>,
     load_delay: Duration,
     waiting_until: Option<Instant>,
     waiting_commands: Vec<u8>,
@@ -1150,7 +1167,19 @@ impl SgTransport for Transport {
             std::thread::sleep(delay);
         }
         self.before(cdb)?;
+        if cdb[0] == 0x0a && matches!(self.role, DeviceRole::Drive { .. }) {
+            let held = self.injection.lock().unwrap().held_write.take();
+            if let Some((entered, release)) = held {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+        }
         let outcome = self.inner.execute_out(cdb, buf)?;
+        if cdb[0] == 0x0a && matches!(self.role, DeviceRole::Drive { .. }) {
+            if let Some(observer) = self.injection.lock().unwrap().post_write.as_mut() {
+                observer(cdb, buf);
+            }
+        }
         let mut injection = self.injection.lock().unwrap();
         let sidecar = cdb[0] == 0x0a
             && injection.lose_sidecar_reply
@@ -2562,6 +2591,8 @@ mod cu1a_history;
 #[path = "characterisation/full_pass.rs"]
 mod full_pass;
 
+#[path = "characterisation/sw_local_start.rs"]
+mod sw_local_start;
 #[path = "characterisation/sw_read_rule.rs"]
 mod sw_read_rule;
 

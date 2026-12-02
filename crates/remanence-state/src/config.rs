@@ -112,6 +112,9 @@ pub struct DaemonConfig {
     /// Directory for pre-commit append spool files. Absent → `<state_dir>/spool`.
     #[serde(default)]
     pub spool_dir: Option<PathBuf>,
+    /// Allowed directories for finished local objects. Empty disables local ingestion.
+    #[serde(default)]
+    pub local_source_roots: Vec<PathBuf>,
     /// Required operator acknowledgment when `spool_dir` is RAM-backed tmpfs.
     #[serde(default, deserialize_with = "deserialize_optional_byte_size")]
     pub spool_tmpfs_ram_budget: Option<u64>,
@@ -644,6 +647,9 @@ pub fn validate_config(config: &RemConfig) -> Result<(), StateError> {
     require_absolute("daemon.state_dir", &config.daemon.state_dir)?;
     if let Some(spool_dir) = &config.daemon.spool_dir {
         require_absolute("daemon.spool_dir", spool_dir)?;
+    }
+    for root in &config.daemon.local_source_roots {
+        require_absolute("daemon.local_source_roots", root)?;
     }
     if let Some(socket_path) = &config.daemon.socket_path {
         require_absolute("daemon.socket_path", socket_path)?;
@@ -1479,6 +1485,36 @@ id = "camera copy a"
         assert_eq!(
             config.daemon.spool_tmpfs_ram_budget,
             Some(16 * 1024 * 1024 * 1024)
+        );
+    }
+
+    /// Local roots default off; config loading rejects relative entries before startup.
+    #[test]
+    fn daemon_local_source_roots_default_parse_and_require_absolute_paths() {
+        assert!(parse_config_toml(&valid_config())
+            .unwrap()
+            .daemon
+            .local_source_roots
+            .is_empty());
+        let config = parse_config_toml(&with_daemon_lines(
+            "local_source_roots = [\"/source-a\", \"/source-b\"]\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            config.daemon.local_source_roots,
+            vec![PathBuf::from("/source-a"), PathBuf::from("/source-b")]
+        );
+        let error = parse_config_toml(&with_daemon_lines(
+            "local_source_roots = [\"/source-a\", \"relative/source\"]\n",
+        ))
+        .unwrap_err();
+        println!("local_source config refusal: {error}");
+        let StateError::ConfigInvalid(message) = error else {
+            panic!("expected a configuration validation refusal");
+        };
+        assert_eq!(
+            message,
+            "daemon.local_source_roots must be an absolute path: relative/source"
         );
     }
 

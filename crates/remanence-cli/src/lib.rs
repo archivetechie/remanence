@@ -18257,6 +18257,7 @@ mod tests {
             daemon: remanence_state::DaemonConfig {
                 state_dir: root.clone(),
                 spool_dir: None,
+                local_source_roots: Vec::new(),
                 spool_tmpfs_ram_budget: None,
                 spool_disk_reserve: 1024 * 1024 * 1024,
                 io_memory_ceiling: remanence_state::DEFAULT_IO_MEMORY_CEILING_BYTES,
