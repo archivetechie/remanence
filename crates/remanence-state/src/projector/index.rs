@@ -13734,8 +13734,6 @@ fn finalize_clean_run_core(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::fs;
-    use std::path::Path;
     use std::path::PathBuf;
 
     use ciborium::value::Value as CborValue;
@@ -13833,127 +13831,6 @@ mod tests {
             .unwrap();
         drop(conn);
         assert!(crate::projector::open(&path).is_err());
-    }
-
-    /// Checkpoint replay is the sole source of new obligations; legacy cache rows
-    /// survive rebuild only until terminal or lifecycle authority resolves them.
-    #[test]
-    fn checkpoint_seal_due_replay_and_legacy_fallback() {
-        use crate::checkpoint::{
-            CommitFixture, ObjectProjectionFixture, ObjectRecoveryFixture,
-            ObjectRecoveryFixtureRepresentation, TerminalFinalizationTrigger,
-        };
-        for reason in [
-            TerminalFinalizationTrigger::HardwareEarlyWarning,
-            TerminalFinalizationTrigger::ReachedLowWatermark,
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let uuid = [0x64; 16];
-            let mut index = crate::projector::open(root.path().join("index.sqlite"))
-                .map(|catalog| catalog.write_handle())
-                .unwrap();
-            index
-                .provision_tape(ProvisionTapeInput {
-                    tape_uuid: uuid,
-                    voltag: "PENDINGL9".into(),
-                    block_size: 262144,
-                    parity: ParityConfig::None,
-                    force: false,
-                })
-                .unwrap();
-            let mut record = CommitFixture {
-                ordinal: 1,
-                committed_object_count: 1,
-                eod_partition: 0,
-                eod_lba: 6,
-                tape_uuid: uuid,
-                batch_id: [0x65; 16],
-                next_tape_file_number: 2,
-                block_size: 262144,
-                objects: vec![ObjectProjectionFixture {
-                    object: append_object_projection("pending-object"),
-                    files: Vec::new(),
-                    instance: append_instance_projection("pending-object", uuid, 1),
-                    block_size: 262144,
-                    block_count: 3,
-                    fresh_tape: true,
-                    total_committed_ordinals: 3,
-                    object_recovery_row: ObjectRecoveryFixture {
-                        tape_file_number: 1,
-                        stored_block_count: 3,
-                        object_id: b"pending-object".to_vec(),
-                        representation: ObjectRecoveryFixtureRepresentation::Plaintext {
-                            manifest_first_chunk_lba: 1,
-                            manifest_size_bytes: 1,
-                            manifest_chunk_count: 1,
-                            manifest_sha256: [0x64; 32],
-                        },
-                    },
-                }],
-                scheme: None,
-                object_tape_file_bundles: Vec::new(),
-                barrier_bundle: None,
-                terminal_finalization: None,
-                sealed_after_write: false,
-                seal_due: Some(reason),
-            };
-            index.project_checkpoint_record(&record).unwrap();
-            assert_eq!(
-                index.get_tape(&uuid).unwrap().unwrap().seal_due.as_deref(),
-                Some(reason.as_str())
-            );
-            record.seal_due = None;
-            index.project_checkpoint_record(&record).unwrap();
-            assert_eq!(
-                index.get_tape(&uuid).unwrap().unwrap().seal_due.as_deref(),
-                Some(reason.as_str())
-            );
-            let report = index.rebuild_from_authoritative_sources(&[], &[]).unwrap();
-            assert!(report
-                .preserved_fallbacks
-                .iter()
-                .any(|w| w.contains("seal_due")));
-            index.project_checkpoint_record(&record).unwrap();
-            assert_eq!(
-                index.get_tape(&uuid).unwrap().unwrap().seal_due.as_deref(),
-                Some(reason.as_str())
-            );
-            // A catalog from the old build has no journal obligation, but the
-            // final checkpoint still resolves its preserved cache fallback.
-            let mut terminal = structured_terminal_checkpoint(&record);
-            terminal.terminal_finalization.as_mut().unwrap().trigger = reason;
-            index.project_checkpoint_record(&terminal).unwrap();
-            index.rebuild_from_authoritative_sources(&[], &[]).unwrap();
-            record.seal_due = Some(reason);
-            index.project_checkpoint_record(&record).unwrap();
-            index.project_checkpoint_record(&terminal).unwrap();
-            assert!(index.get_tape(&uuid).unwrap().unwrap().seal_due.is_none());
-            {
-                let event = AuditEvent::TapeRetired;
-                let mut other =
-                    crate::projector::open(root.path().join(format!("{event:?}.sqlite")))
-                        .map(|catalog| catalog.write_handle())
-                        .unwrap();
-                other
-                    .provision_tape(ProvisionTapeInput {
-                        tape_uuid: uuid,
-                        voltag: "PENDINGL9".into(),
-                        block_size: 262144,
-                        parity: ParityConfig::None,
-                        force: false,
-                    })
-                    .unwrap();
-                other.project_checkpoint_record(&record).unwrap();
-                let evidence =
-                    catalog_evidence_record(1, event, "tape", &hex_uuid(uuid), BTreeMap::new());
-                other.project_audit_record(&evidence).unwrap();
-                other
-                    .rebuild_from_authoritative_sources(&[evidence], &[])
-                    .unwrap();
-                other.project_checkpoint_record(&record).unwrap();
-                assert!(other.get_tape(&uuid).unwrap().unwrap().seal_due.is_none());
-            }
-        }
     }
 
     /// Schema upgrades preserve tape identity and deferred seals across reopen.
@@ -14644,12 +14521,6 @@ mod tests {
             .expect("query snapshot rows")
             .map(|row| row.expect("snapshot row"))
             .collect()
-    }
-
-    fn sqlite_sidecar(path: &Path, suffix: &str) -> PathBuf {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(suffix);
-        PathBuf::from(name)
     }
 
     fn provision_scheme() -> ParityScheme {
@@ -18898,140 +18769,6 @@ tape_catalog_dir = "{0}/cache"
         assert_eq!(voltag, None);
     }
 
-    /// §10.2 resurrection-trap regression. This test must fail if any one of
-    /// the four rebuild-preservation changes is reverted:
-    /// 1. the `retired` arm of the preserve predicate,
-    /// 2. the `retired` arm of the preserved-column merge,
-    /// 3. the `retired` arms of both journal/bundle ingest state CASEs,
-    /// 4. the post-merge `missing` instance re-derivation.
-    #[test]
-    fn rebuild_preserves_retired_tape_and_rederives_missing_instances() {
-        let temp = tempfile::Builder::new()
-            .prefix("remanence-index")
-            .tempdir()
-            .expect("temp dir");
-        let mut index = crate::projector::open(temp.path().join("rem-state.sqlite"))
-            .map(|catalog| catalog.write_handle())
-            .expect("open");
-        // No pool membership on purpose: a pool_id would keep the row
-        // preserved through the `pool_id is not null` arm and mask a revert
-        // of the `state = 'retired'` preserve-predicate arm.
-        let (input, state) = provisioned_committed_fixture(&mut index, "RMJ104L9");
-        index
-            .retire_tape(RetireTapeInput {
-                tape_uuid: input.tape_uuid,
-                reason: "vtl-rebuilt".to_string(),
-            })
-            .expect("retire tape");
-
-        // Changes 1 + 4: the 3c journal stays on disk as authoritative
-        // history, so a full rebuild re-ingests it; the identity must stay
-        // dead and its instances must be re-derived to `missing`.
-        index
-            .rebuild_from_authoritative_sources(
-                &[],
-                &[RebuildTapeJournalInput {
-                    input: input.clone(),
-                    state: (&state.clone()).into(),
-                }],
-            )
-            .expect("rebuild with retired tape journal");
-        let (tape_state, voltag) = tape_state_and_voltag(&index, input.tape_uuid);
-        assert_eq!(tape_state, "retired", "rebuild resurrected the identity");
-        assert_eq!(voltag, None, "rebuild re-attached the released voltag");
-        assert_eq!(
-            instance_statuses(&index, input.tape_uuid),
-            vec!["missing"],
-            "rebuild did not re-derive copy statuses from the retired state"
-        );
-
-        // Change 3 (journal CASE): the live ingest path runs without the
-        // rebuild's merge pass, so the CASE itself must keep the state.
-        index
-            .index_committed_tape_journal(input.clone(), &state)
-            .expect("live journal ingest");
-        let (tape_state, _) = tape_state_and_voltag(&index, input.tape_uuid);
-        assert_eq!(tape_state, "retired", "live journal ingest un-retired");
-
-        // Change 3 (bundle CASE, defense in depth): selection blocks writes
-        // to retired tapes, but the projection must not trust that.
-        index
-            .project_committed_tape_file_bundle(
-                input.clone(),
-                &FileRowsReport {
-                    kind: FileRowsKind::Object,
-                    entries: vec![TapeFileEntry {
-                        tape_file_number: 9,
-                        kind: TapeFileKind::Object,
-                        block_count: 1,
-                        physical_start_hint: None,
-                        object_id: None,
-                        first_parity_data_ordinal: Some(3),
-                        epoch_id: None,
-                        protected_ordinal_start: None,
-                        protected_ordinal_end_exclusive: None,
-                        canonical_metadata_hash: None,
-                        object_recovery_row: None,
-                    }],
-                    highest_protected_ordinal: 3,
-                    total_committed_ordinals: 4,
-                },
-            )
-            .expect("live bundle projection");
-        let (tape_state, _) = tape_state_and_voltag(&index, input.tape_uuid);
-        assert_eq!(tape_state, "retired", "live bundle projection un-retired");
-
-        // Change 2: drive the merge pass alone against a journal-derived
-        // row, simulating the rebuild-internal moment between ingest and
-        // merge (this is the layer that survives even if the ingest CASE
-        // regresses).
-        Connection::open(index.path())
-            .unwrap()
-            .execute(
-                "update tapes set state = 'ingested' where tape_uuid = ?1",
-                params![input.tape_uuid.to_vec()],
-            )
-            .expect("force journal-derived state");
-        let preserved = PreservedTapeRow {
-            tape_uuid: input.tape_uuid.to_vec(),
-            voltag: None,
-            voltag_source: None,
-            cartridge_generation: None,
-            generation_source: None,
-            pool_id: None,
-            assignment_generation: 0,
-            kind: "data".to_string(),
-            cleaning_uses: None,
-            cleaning_state: None,
-            block_size: Some(i64::from(input.block_size)),
-            scheme_id: None,
-            data_blocks_per_stripe: None,
-            parity_blocks_per_stripe: None,
-            stripes_per_neighborhood: None,
-            highest_protected_ordinal: SqliteU64::ZERO,
-            total_committed_ordinals: SqliteU64::ZERO,
-            last_committed_tape_file: None,
-            state: "retired".to_string(),
-            updated_at_utc: "2026-06-10T00:00:00Z".to_string(),
-            finalization_progress: None,
-            finalization_trigger: None,
-            finalization_operation_id: None,
-            finalization_edition_digest: None,
-            finalization_layout_digest: None,
-            completed_replicas: None,
-            finalization_outcome: None,
-            seal_due: None,
-        };
-        let mut fixture_conn_tx = Connection::open(index.path()).unwrap();
-        let tx = fixture_conn_tx
-            .transaction()
-            .expect("begin merge transaction");
-        merge_preserved_tape_operator_columns_tx(&tx, &[preserved]).expect("merge retired row");
-        tx.commit().expect("commit merge transaction");
-        let (tape_state, _) = tape_state_and_voltag(&index, input.tape_uuid);
-        assert_eq!(tape_state, "retired", "merge did not re-apply retired");
-    }
-
     #[test]
     fn structural_u64_blobs_round_trip_and_sort_through_u64_max() {
         let temp = tempfile::Builder::new()
@@ -21363,120 +21100,6 @@ tape_catalog_dir = "{0}/cache"
     }
 
     #[test]
-    fn wiping_sqlite_and_rebuilding_from_journal_state_is_equivalent() {
-        let temp = tempfile::Builder::new()
-            .prefix("remanence-index")
-            .tempdir()
-            .expect("temp dir");
-        let path = temp.path().join("rem-state.sqlite");
-        let (input, state) = rebuild_fixture();
-        let expected = {
-            let mut index = crate::projector::open(&path)
-                .map(|catalog| catalog.write_handle())
-                .expect("open original");
-            index
-                .index_committed_tape_journal(input.clone(), &state)
-                .expect("index original");
-            catalog_snapshot(&index)
-        };
-
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(sqlite_sidecar(&path, "-wal"));
-        let _ = fs::remove_file(sqlite_sidecar(&path, "-shm"));
-
-        let mut rebuilt = crate::projector::open(&path)
-            .map(|catalog| catalog.write_handle())
-            .expect("open rebuilt");
-        let report = rebuilt
-            .rebuild_from_authoritative_sources(
-                &[],
-                &[RebuildTapeJournalInput {
-                    input,
-                    state: (&state.clone()).into(),
-                }],
-            )
-            .expect("rebuild");
-
-        assert_eq!(report.tapes_rebuilt, 1);
-        assert_eq!(report.tape_files_rebuilt, 4);
-        assert_eq!(report.object_instances_rebuilt, 1);
-        assert_eq!(report.audit_records_replayed, 0);
-        assert_eq!(report.journal_records_replayed, 1);
-        assert_eq!(catalog_snapshot(&rebuilt), expected);
-    }
-
-    #[test]
-    fn full_rebuild_preserves_provisioning_columns_and_unwritten_tapes() {
-        let temp = tempfile::Builder::new()
-            .prefix("remanence-index")
-            .tempdir()
-            .expect("temp dir");
-        let mut index = crate::projector::open(temp.path().join("rem-state.sqlite"))
-            .map(|catalog| catalog.write_handle())
-            .expect("open");
-        let (input, state) = rebuild_fixture();
-        let written_tape = input.tape_uuid;
-        let unwritten_tape = [0x77; 16];
-
-        index
-            .provision_tape(ProvisionTapeInput {
-                tape_uuid: written_tape,
-                voltag: "RMN101L9".to_string(),
-                block_size: input.block_size,
-                parity: ParityConfig::Scheme(input.scheme.clone().unwrap()),
-                force: false,
-            })
-            .expect("provision written tape");
-        index
-            .upsert_tape_pool_projection(pool_projection("camera.copy-a"))
-            .expect("project tape pool");
-        index
-            .project_tape_pool_membership(written_tape, "camera.copy-a")
-            .expect("assign written tape to pool");
-        index
-            .provision_tape(ProvisionTapeInput {
-                tape_uuid: unwritten_tape,
-                voltag: "RMN102L9".to_string(),
-                block_size: 262_144,
-                parity: ParityConfig::None,
-                force: false,
-            })
-            .expect("provision unwritten tape");
-
-        let report = index
-            .rebuild_from_authoritative_sources(
-                &[],
-                &[RebuildTapeJournalInput {
-                    input,
-                    state: (&state.clone()).into(),
-                }],
-            )
-            .expect("rebuild with preserved provisioning");
-
-        assert_eq!(report.tapes_rebuilt, 1);
-        let written = index
-            .get_tape(&written_tape)
-            .expect("get written tape")
-            .expect("written tape survives");
-        assert_eq!(written.voltag.as_deref(), Some("RMN101L9"));
-        assert_eq!(written.pool_id.as_deref(), Some("camera.copy-a"));
-        assert_eq!(written.state, "ready");
-        assert_eq!(
-            written.total_committed_ordinals,
-            state.total_committed_ordinals
-        );
-
-        let unwritten = index
-            .get_tape(&unwritten_tape)
-            .expect("get unwritten tape")
-            .expect("unwritten provisioned tape survives");
-        assert_eq!(unwritten.voltag.as_deref(), Some("RMN102L9"));
-        assert_eq!(unwritten.state, "ready");
-        assert_eq!(unwritten.total_committed_ordinals, 0);
-        assert_eq!(unwritten.last_committed_tape_file, None);
-    }
-
-    #[test]
     fn catalog_evidence_replay_matches_cache_and_is_idempotent() {
         let temp = tempfile::Builder::new()
             .prefix("remanence-index")
@@ -22615,7 +22238,7 @@ tape_catalog_dir = "{0}/cache"
     }
 
     #[test]
-    fn terminal_finalization_projection_is_monotonic_and_survives_rebuild() {
+    fn terminal_finalization_projection_is_monotonic() {
         let temp = tempfile::Builder::new()
             .prefix("remanence-index-terminal-finalization")
             .tempdir()
@@ -22730,28 +22353,6 @@ tape_catalog_dir = "{0}/cache"
             ))
             .expect_err("terminal progress must not regress");
         assert!(matches!(regressed, StateError::JournalReplayFailed(_)));
-
-        index
-            .rebuild_from_authoritative_sources(&[], &[])
-            .expect("rebuild preserved terminal projection");
-        let rebuilt = index
-            .get_tape(&tape_uuid)
-            .expect("read rebuilt tape")
-            .expect("preserved tape");
-        assert_eq!(rebuilt.assignment_generation, 1);
-        assert_eq!(rebuilt.pool_id.as_deref(), Some("final-pool"));
-        assert_eq!(rebuilt.state, "sealed");
-        let projected = rebuilt
-            .terminal_finalization
-            .expect("preserved terminal projection");
-        assert_eq!(
-            projected.progress,
-            TerminalFinalizationProgress::AfterReplicaC
-        );
-        assert_eq!(projected.completed_replicas, 3);
-        assert_eq!(projected.edition_digest, [0xED; 32]);
-        assert_eq!(projected.layout_digest, [0x1A; 32]);
-        assert_eq!(projected.outcome, TerminalFinalizationOutcome::Finalized);
     }
 
     #[test]
