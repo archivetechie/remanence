@@ -187,6 +187,27 @@ impl Typed {
             .unwrap()
     }
 
+    /// Remove only this tape's SQL watermark, retaining its populated catalogue row for historical replay.
+    fn clear_watermark(&mut self, id: u8) {
+        let before = self.tape(id);
+        let deleted = Connection::open(&self.state().paths().sqlite_path)
+            .unwrap()
+            .execute(
+                "delete from tape_log_projection where tape_uuid = ?1",
+                [[id; 16].to_vec()],
+            )
+            .unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(
+            self.state()
+                .catalog()
+                .projected_through_sequence([id; 16])
+                .unwrap(),
+            0
+        );
+        assert_eq!(self.tape(id), before);
+    }
+
     /// Seal the parity-off stream commit through the native writer, then apply its actual suffix.
     fn seal(&mut self, id: u8, reason: TerminalFinalizationTrigger) -> AuthoritySnapshot {
         let authority =
@@ -435,7 +456,7 @@ fn seal_due_survives_typed_rebuild_and_a_seal_clears_it() {
     }
 }
 
-/// V1: replay of an already consumed commit keeps the reason; no later commit is published.
+/// V1: reprocess the same historical commit over its populated row after deleting only its watermark.
 #[test]
 fn same_due_snapshot_replay_keeps_the_catalogue_reason() {
     for reason in [
@@ -456,11 +477,18 @@ fn same_due_snapshot_replay_keeps_the_catalogue_reason() {
                 .unwrap(),
             through
         );
+        typed.clear_watermark(0x64);
         typed
             .state()
             .write_handle()
             .project_tape_log(&snapshot)
             .unwrap();
+        let replayed = typed.tape(0x64);
+        assert_eq!(
+            (replayed.state.as_str(), replayed.seal_due.as_deref()),
+            ("ready", Some(reason.as_str())),
+            "V1: historical commit reprocessing keeps the reason"
+        );
         assert_eq!(
             typed.tape(0x64).seal_due.as_deref(),
             Some(reason.as_str()),
@@ -522,11 +550,26 @@ fn typed_rebuild_discards_cache_only_debt_and_replays_native_seals() {
                 "V2: sealed-history replay, step {step}"
             );
             assert_eq!(native.tape(0x64).state, "sealed");
+            native.clear_watermark(0x64);
             native
                 .state()
                 .write_handle()
                 .project_tape_log(&sealed)
                 .unwrap();
+            assert_eq!(
+                native
+                    .state()
+                    .catalog()
+                    .projected_through_sequence([0x64; 16])
+                    .unwrap(),
+                sealed.log_reference().0
+            );
+            let replayed = native.tape(0x64);
+            assert_eq!(
+                (replayed.state.as_str(), replayed.seal_due.as_deref()),
+                ("sealed", None),
+                "V2: historical sealed replay keeps the row sealed without debt"
+            );
             assert_eq!(native.tape(0x64).seal_due, None);
         }
     }
