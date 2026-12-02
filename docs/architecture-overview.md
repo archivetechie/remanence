@@ -375,29 +375,38 @@ finalization.
    checkpoint retains all committed receipts for the caller's next
    `CheckpointSession` or close, including earlier objects in the same batch.
 
-   Other supported streams and explicit `"serial"` mode use a private staging
-   file (mode 0700, named `spool-<uuid>.bin`). Every spool hashes bytes as they
-   arrive. The daemon checks the caller's digest before writing to tape and
-   verifies that the completed spool size matches the received byte count
-   before motion. Preparation reuses the receipt digest; the writer also checks
-   the streamed bytes. A spool on tmpfs or ramfs counts every chunk against
+   Other supported streams and explicit `"serial"` mode receive chunks into a
+   private staging file (mode 0700, named `spool-<uuid>.bin`). Spools that receive
+   chunks hash bytes as they arrive. The daemon checks the caller's digest
+   before writing to tape and verifies that the completed spool size matches the received byte count
+   before the object's first WRITE. Preparation reuses the receipt digest;
+   the writer also checks the streamed bytes. A spool on tmpfs or ramfs counts every chunk against
    `daemon.io_memory_ceiling` (default 24 GiB), which it shares with rings and
    read reservoirs, and requires an acknowledged `spool_tmpfs_ram_budget`. A
    spool on any other filesystem reserves no I/O memory: an object is admitted
    when its declared size plus `daemon.spool_disk_reserve` fits in the
    filesystem's free space, less the bytes of other appends admitted and still
-   arriving. Startup deletes spool files left by
-   the daemon's earlier unclean exit before resolving the budget. The
-   [configuration reference](reference-configuration.md) lists the admission
+   arriving. These receive-spool limits do not apply to a canonical local
+   start's hard link. Startup deletes spool files left by the daemon's earlier
+   unclean exit before resolving the budget; for a hard link it deletes only
+   the daemon's name. The [configuration reference](reference-configuration.md) lists the admission
    settings.
 
-   A separate canonical-object start message handles an already-built
-   plaintext REM-OBJECT. It always uses the completed spool, never overlap mode.
-   Before any media motion the daemon verifies the whole-object digest, the
-   embedded object and caller identities, fixed-block alignment, the member
-   digests, the final manifest, the deterministic layout, and the zero fill
-   after the tar end-of-archive marker. It then copies those blocks to tape
-   unchanged, instead of wrapping the object as one outer file.
+   A finished plaintext REM-OBJECT reaches the spool in either of two ways:
+   `AppendCanonicalPlaintextObjectStart` streams it into a spool file;
+   `AppendCanonicalLocalObjectStart` names a local file the daemon hard-links
+   into the spool beneath a configured local source root. Both use a completed
+   file, never overlap mode. Opening the session may load and position the tape.
+   For a fresh append, admission checks the embedded object and caller identities,
+   fixed-block alignment, member digests, final manifest, deterministic layout,
+   and zero fill after the tar end-of-archive marker, and verifies the regenerated
+   object's digest before the object's first WRITE. The streamed start also
+   hashes received bytes; the local start hashes bytes handed to the drive's
+   staging before the commit. The blocks reach tape unchanged. A streamed retry
+   still receives and hashes its chunks; a matching local retry checks the
+   declarations without reading the file's contents. The local link takes no
+   receive-spool allowance. See [the API reference](reference-api.md#appending-an-object-that-is-already-built)
+   for the trust boundary, caller obligations and refusal behavior.
 4. The object is laid out as a plaintext `rem-object-v1` body or sealed as a
    recipient envelope, then written through the parity sink. Tape I/O is
    pipelined. A fixed pool of page-aligned staging-ring buffers

@@ -458,10 +458,22 @@ different path requires its recorded paths, rather than a reset; see
 
 ### spool
 
-The daemon's pre-commit staging directory for appends (default `<state_dir>/spool`). On tmpfs
-or ramfs it is sized from the shared `io_memory_ceiling` budget (see
-[I/O memory ceiling](#io-memory-ceiling)). On any other filesystem it takes no I/O memory and is
-limited by the filesystem's free space less `daemon.spool_disk_reserve`.
+The daemon's pre-commit staging directory for appends (default `<state_dir>/spool`).
+For spools that receive chunks, tmpfs or ramfs uses the shared `io_memory_ceiling`
+budget (see [I/O memory ceiling](#io-memory-ceiling)); any other filesystem takes
+no receive I/O memory and limits admission by free space less
+`daemon.spool_disk_reserve`. A canonical local start gives the caller's finished
+file a second name in the spool, a hard link rather than a copy, and takes none
+of those receive allowances.
+
+### local source root
+
+An existing absolute directory in `daemon.local_source_roots` beneath which a
+client with the write role may name a finished local object. At a writable
+start the daemon checks roots for overlap and the spool's mount, then retains
+the checked directory handles. Below a root it follows no links and crosses no
+mounts. An empty list disables local starts. See the
+[configuration reference](reference-configuration.md#daemon-required).
 
 ### drive stewardship
 

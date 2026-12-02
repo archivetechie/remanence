@@ -2044,8 +2044,9 @@ rem put [OPTIONS] <PATH>...
 
 - `<PATH>...` are files or directories. Directories are walked recursively, `tar`-style,
   and each regular file becomes one object whose single member carries the file's archive
-  path. Archive-path collisions, `..` components and non-UTF-8 paths are refused;
-  non-regular files are skipped with a warning.
+  path. For this collection route, archive-path collisions, `..` components and non-UTF-8
+  paths are refused; non-regular files are skipped with a warning. `--in-place` instead
+  takes exactly one argument naming a regular file, without directory walking.
 - `--pool <POOL_ID>` is the target pool. When it is omitted and exactly one pool is
   configured, that pool is used; with several, the choice is real policy and must be
   explicit. With `--tape` it is the mandatory guard: the pool you believe that tape belongs
@@ -2059,6 +2060,9 @@ rem put [OPTIONS] <PATH>...
   key is reserved, because it carries the archive path.
 - `--stored-object` and `--stored-object-id <UUID>` write an already-built object (see
   below).
+- `--in-place` requires `--stored-object` and sends `AppendCanonicalLocalObjectStart`
+  with the file's absolute path, followed by Finish and no chunks. It defaults off.
+  It takes exactly one argument naming a regular file (see the limits below).
 - `--chunk-bytes <BYTES>` is the append stream's chunk size. Default `1048576` (1 MiB).
 - `--no-wait` fails at once instead of watching a media-readiness load.
 - `--drive <ELEMENT>` is accepted by the parser and rejected by the daemon, which opens pool
@@ -2114,13 +2118,32 @@ fixed blocks byte for byte through the normal write path. The `--stored-object-i
 the `--id` caller id must match the identities embedded in the object. The object must use
 the selected tape block size, exactly match the deterministic writer output, contain a valid
 final manifest and regular payload members, and have canonical zero fill after tar EOF. It
-is fully spooled and validated before tape moves, and it is never wrapped inside another
-object. An exact retry with the same pool, caller id, input kind, content and stored
+is received into the spool without `--in-place`; with it, the daemon links the local
+file into its spool. For a fresh append, validation precedes the object's first WRITE
+(opening the session may already have loaded and positioned the tape). It is never
+wrapped inside another object. On a retry `rem put` hashes the input again. A streamed
+retry also transfers the bytes and the daemon hashes them on receipt; for a matching
+`--in-place` retry the daemon checks the declarations without reading the file's contents.
+An exact retry with the same pool, caller id, input kind, content and stored
 representation is idempotent; changing the input kind or stored representation under the
 same caller id is refused, both before and after the checkpoint. This surface refuses an
 object UUID that already exists outside that exact retry, rather than attaching an additional
 copy after media motion. Targeting a tape with no pool assignment (`allow_unpooled` in the
 API) is likewise rejected.
+
+Use `--stored-object --in-place` only when `rem` runs on the daemon's host and the
+file lies beneath a configured `daemon.local_source_roots` directory on the spool's
+filesystem. The path must name the same file in the daemon's mount namespace.
+`rem put` still reads the file once to hash it: the option saves the transfer, not
+the read. The path is made absolute by joining a relative argument to the current
+directory, without resolving symlinks or `..`, and that spelling is sent. A symlink
+to a regular file can pass the CLI's metadata lookup; the daemon's refusal of links
+below a root still applies. A directory is refused even if it holds exactly one
+file, and a path that cannot be represented as UTF-8 is refused before connecting.
+Keep the complete file unchanged and available until the checkpoint or close
+confirms it `CHECKPOINTED`. See the
+[API reference](reference-api.md#appending-an-object-that-is-already-built) for the
+checks, retry behavior and exact refusals.
 
 Each input file is a separate object with its own trailing filemark. To store many small
 files behind one filemark, build one multi-member object with `rem archive build` and write

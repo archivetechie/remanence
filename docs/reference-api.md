@@ -88,6 +88,131 @@ ILI alone); the finding's advice holds either way. It means this copy could
 not be read here: read another copy. It does not by itself prove the medium is
 bad; a dirty head in one drive can give the same answer.
 
+## Appending an object that is already built
+
+`AppendObject` accepts a finished plaintext REM-OBJECT through either canonical
+start. Both store its fixed blocks verbatim through the write session. The
+session's write role is required.
+
+| Field | `AppendCanonicalPlaintextObjectStart` (streamed) | `AppendCanonicalLocalObjectStart` (local) |
+|---|---|---|
+| `session_id` | The write session's UUID bytes. | The write session's UUID bytes. |
+| `declared_size_bytes` | Nonzero exact object size; the chunks must carry exactly this count. | Nonzero exact size of the local file. |
+| `expected_plaintext_digest` | Required `sha256` digest, 32 bytes, of all object bytes. | The same requirement. |
+| `source_replay_capability` | `REPLAY_FROM_START`. | No such field. |
+| `expected_object_id` | 16 non-nil UUID bytes matching the global PAX header. | The same requirement. |
+| `expected_caller_object_id` | Non-empty, not whitespace-only, matching the global PAX header. | The same requirement. |
+| `local_source_path` | No such field. | Absolute file path beneath a configured `daemon.local_source_roots` directory. |
+
+The streamed call sends the start, ordered `AppendObjectChunk` messages, then
+one `AppendObjectFinish`, and ends the stream. The daemon receives the bytes
+into a spool file, hashes them as they arrive, and checks their count and digest.
+The local call sends the start, one Finish, and ends the stream; it takes no
+chunk, including an empty chunk. In both calls the Finish belongs to the same
+session. Its digest, when supplied, must equal the start's; if both Finish
+digest encodings are supplied, they must agree.
+
+Any client with the write role can name any regular file beneath an enabled
+root that the daemon can link. The daemon trusts its configuration and processes
+running as its own user. Configured roots and their ancestors are trusted as
+configured. Below the selected root, the daemon opens the file through the
+root's held directory handle without following links or crossing a mount. It
+requires a regular file of the declared size on the spool's filesystem and
+gives itself a second name for the file, a hard link in its spool, from which
+it reads. It reads no byte before canonical admission and takes no receive-spool
+budget, I/O memory permit or disk admission allowance for that link.
+
+The daemon never writes the file's bytes, renames it, removes the caller's name,
+or copies it. Linking changes the file's link count and change time. The caller
+must supply a complete file and keep it unchanged and available until a
+checkpoint or close confirms the object `CHECKPOINTED`. A `WRITTEN` reply is
+provisional and a failed checkpoint may require the source again.
+
+For a fresh append, canonical admission reads the file and checks fixed-block
+alignment, layout, regular payload members, member digests, the final manifest,
+canonical zero fill, and the embedded object and caller identities. The object
+regenerated from those members must hash to the declared digest before the
+object's first WRITE. Opening the session may already have loaded and positioned
+the tape. While writing, the daemon hashes the bytes it hands to the drive's
+staging and checks the file's end before committing. Neither digest check is a
+read back from tape.
+
+After admission, growth is `INVALID_ARGUMENT`, a digest mismatch is
+`FAILED_PRECONDITION`, and a read error, such as a shortened file, is `INTERNAL`.
+A read can fail before the object's first WRITE. Nothing of the refused object
+is committed. Whether the session ends follows the actor's tape-started decision
+for that session's kind: a parity session uses its write-attempt flag, while a
+library session without parity treats a refusal below the ingress as tape-started.
+If the actor treats the failure as tape-started and discards a pending batch,
+the reply is `UNAVAILABLE`; send every earlier `WRITTEN` object in that batch
+and the current object again. For a digest mismatch after a cleanly closed,
+checkpointed prefix, reopening the same tape puts the next object's first data
+record where the refused object's began, both live and after a service restart.
+
+The daemon removes its own name when the append ends, as far as removal succeeds.
+A name left by failed removal, a crash, or a request cancelled before the daemon
+queued the write is removed by the next writable start's sweep, when that sweep
+succeeds. The caller's name survives every route.
+
+A matching local retry of an object already stored, or pending in the same
+session, checks the declarations and returns that record without reading the
+file's contents. It still validates the stream, opens and checks the file, and
+links it; the file must exist and have the declared size. Retry with the same
+pool, caller id, object id, input kind, representation, size and digest. A
+streamed retry still receives and hashes its chunks. Before each local open,
+the daemon compares the configured root's device and inode with its held handle.
+A missing or replaced root is refused with the restart text below. A replacement
+after that comparison cannot redirect the held handle.
+
+Both starts reply with an `ObjectRecord`. For a fresh canonical copy,
+`logical_size_bytes` is the sum of the member sizes, not the stored file's size.
+
+The local start's refusals are listed below. `<path>` is `local_source_path`,
+`<root>` a configured root, and `<spool>` the spool directory. Ingress refusals
+leave the session open except for a failed stream, missing Finish or deadline.
+Refusals below the ingress follow the session behavior described above; before
+admission completes they issue no WRITE of the object, though drive health
+commands can precede the reply.
+
+| Situation | Code | Message |
+|---|---|---|
+| No root installed (checked before request fields) | `FAILED_PRECONDITION` | `canonical local start is not enabled: daemon.local_source_roots is empty` |
+| First message is none of the three starts | `INVALID_ARGUMENT` | `first AppendObject message must be Start or CanonicalStart` |
+| Zero size | `INVALID_ARGUMENT` | `canonical REM object declared_size_bytes must be nonzero` |
+| Missing digest | `INVALID_ARGUMENT` | `canonical REM object expected_plaintext_digest is required` |
+| Digest algorithm or length invalid | `INVALID_ARGUMENT` | `expected_content_digest.algorithm must be sha256`; `expected_content_digest.value must be 32 bytes` |
+| Nil object id | `INVALID_ARGUMENT` | `canonical REM object expected_object_id must not be nil` |
+| Empty or whitespace-only caller id | `INVALID_ARGUMENT` | `canonical REM object expected_caller_object_id must not be empty` |
+| Path empty or not absolute | `INVALID_ARGUMENT` | `canonical local start local_source_path must be an absolute path` |
+| Path beneath no root | `FAILED_PRECONDITION` | `local_source_path <path> is not beneath any daemon.local_source_roots directory` |
+| Open fails, including a link or mount crossed below the root | `FAILED_PRECONDITION` | `cannot open local_source_path <path> beneath <root> without following links: <os error>` |
+| Not a regular file | `FAILED_PRECONDITION` | `local_source_path <path> is not a regular file` |
+| Size differs | `INVALID_ARGUMENT` | `canonical REM object file holds <actual> bytes, expected <declared>` |
+| Different device | `FAILED_PRECONDITION` | `local_source_path <path> is not on the spool filesystem of <spool>` |
+| Link or linked-name inspection fails | `FAILED_PRECONDITION` | `cannot link local_source_path <path> into the spool <spool>: <os error>` |
+| Linked name has another identity | `FAILED_PRECONDITION` | `cannot link local_source_path <path> into the spool <spool>: linked file identity differs from opened file` |
+| Root missing or replaced since start | `FAILED_PRECONDITION` | `local source root <root> was replaced after the daemon started; restart the daemon` |
+| Any chunk | `INVALID_ARGUMENT` | `canonical local start takes no chunks` |
+| Second start; second Finish; Finish for another session | `INVALID_ARGUMENT` | `append stream has more than one start message`; `append stream has more than one finish message`; `append stream contains more than one session_id` |
+| Missing payload after the start; missing Finish | `INVALID_ARGUMENT` | `append stream message is missing payload`; `append stream must end with Finish` |
+| Finish differs from start | `INVALID_ARGUMENT` | `Start and Finish expected_content_sha256 values disagree` |
+| Invalid legacy Finish digest; inconsistent Finish encodings | `INVALID_ARGUMENT` | `expected_content_sha256 must be 32 bytes when supplied`; `expected_content_sha256 and expected_content_digest disagree` |
+| Admission: malformed object | `INVALID_ARGUMENT` | `invalid pool write input: canonical plaintext REM object is malformed: <detail>` |
+| Admission: integrity warnings or missing final manifest | `INVALID_ARGUMENT` | `invalid pool write input: canonical plaintext REM object requires a valid final manifest and no integrity warnings` |
+| Admission: embedded object id differs | `INVALID_ARGUMENT` | `invalid pool write input: canonical plaintext REM object_id mismatch: embedded=<uuid>, expected=<uuid>` |
+| Admission: embedded caller id differs | `INVALID_ARGUMENT` | `invalid pool write input: canonical plaintext REM caller_object_id mismatch: embedded=<debug text>, requested=<debug text>` |
+| Admission: non-regular member | `INVALID_ARGUMENT` | `invalid pool write input: canonical daemon ingest currently requires regular payload members; <debug path> is <type>` |
+| Admission: layout differs | `INVALID_ARGUMENT` | `invalid pool write input: canonical plaintext REM bytes do not match the deterministic layout plan` |
+| Admission: regenerated digest differs | `INVALID_ARGUMENT` | `invalid pool write input: canonical plaintext REM bytes differ from the deterministic writer output` |
+| Other identity, layout or member admission errors | As for the streamed canonical start | The same canonical admission diagnostic, with `invalid pool write input: ` for invalid input. |
+| File grew after admission | `INVALID_ARGUMENT` | `invalid pool write input: canonical plaintext REM object grew after admission` |
+| Bytes handed to staging hash differently | `FAILED_PRECONDITION` | `content SHA-256 mismatch: expected <hex>, actual <hex>` |
+| Read error after admission | `INTERNAL` | `<context> at <spool file>: <os error>` |
+
+A successful whole read with an empty `file_id` of a committed plaintext
+canonical copy returns the stored bytes, whichever start stored them; ranges
+and failed verification follow the [read rule](#reading-an-object-with-an-empty-file_id).
+
 ## Reading an object with an empty file_id
 
 `ReadObjectRange` and `ReadFile` take a `file_id`. A non-empty `file_id` names
@@ -103,7 +228,7 @@ tape. It tries four cases in this order:
 | --- | --- | --- |
 | 1 | The object has no recorded content hash. | The object's sole payload member, as before this rule. A ranged read of an object that does not have exactly one file row is refused with `FAILED_PRECONDITION` and `empty file_id ranged reads require exactly one object file row; found N`. A whole read of an object with several payload members sends member bytes and then fails with `INTERNAL` and a message containing `object contains N payload entries; single-file restore only`. |
 | 2 | The copy is `plaintext`, the object has exactly one file row, and that row's digest equals the content hash. | That member. An unencrypted object appended as one payload with `AppendObjectStart` is this case. |
-| 3 | The copy is `plaintext` and its stored digest equals the content hash. | The stored object: every block of the object's tape file, in order. An object appended as built with `AppendCanonicalPlaintextObjectStart` is this case, whether it has one member or several. |
+| 3 | The copy is `plaintext` and its stored digest equals the content hash. | The stored object: every block of the object's tape file, in order. An object appended as built with `AppendCanonicalPlaintextObjectStart` or `AppendCanonicalLocalObjectStart` is this case, whether it has one member or several. |
 | 4 | Anything else. | Nothing. The read is refused with `FAILED_PRECONDITION` and `empty file_id read refused: this copy holds no bytes that hash to the object's content hash`. |
 
 A recorded digest counts in cases 2 and 3 only when its recorded algorithm is

@@ -219,9 +219,12 @@ pub enum WriteObjectSource {
         path: PathBuf,
         /// Optional validated decimal PAX timestamp supplied by the caller.
         mtime: Option<String>,
-        /// SHA-256 computed by the daemon while receiving the spool.
+        /// SHA-256 measured during receive, or the local start's declared digest.
+        /// Fresh admission and the writer check it; replay compares it with the
+        /// stored or same-session pending record's digest.
         content_sha256: [u8; 32],
-        /// Byte count measured alongside the receipt digest.
+        /// Byte count measured during receive, or the local start's declared size,
+        /// checked against the opened file.
         received_bytes: u64,
         /// Configured serial mode or the overlap admission condition that fails.
         staging_reason: &'static str,

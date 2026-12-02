@@ -6,6 +6,14 @@ per-release summaries.
 
 ## Unreleased
 
+- `AppendCanonicalLocalObjectStart` stores a finished plaintext REM-OBJECT from
+  the daemon's host through a hard link in its spool, without copying the file
+  or taking receive-spool allowances. `[daemon] local_source_roots` defaults to
+  empty; writable startup checks enabled roots for overlap and the spool's
+  mount. Admission and write-time digest checks precede commit; the caller
+  retains its source until `CHECKPOINTED`. `rem put --stored-object --in-place`
+  hashes one regular file and sends its absolute path with no chunks.
+
 - An empty `file_id` on `ReadObjectRange` and `ReadFile` returns exactly the
   bytes whose SHA-256 is the catalogue's recorded content hash of the object,
   and is refused with `FAILED_PRECONDITION` before any tape motion when the
