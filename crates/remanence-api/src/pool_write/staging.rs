@@ -942,6 +942,74 @@ pub(crate) struct RingStagedTransferOutcome<R> {
     pub(crate) staging_diagnostics: StagingPhaseDiagnostics,
 }
 
+/// Canonical parity producers stage sixteen one-block buffers per window.
+pub(crate) const PARITY_STAGING_RING_BUFFERS: u32 = 16;
+
+/// Reserve the actual backing allocations, including each buffer's alignment slack.
+pub(crate) fn parity_staging_ring_bytes(block_size: u32) -> u64 {
+    u64::from(PARITY_STAGING_RING_BUFFERS) * (u64::from(block_size) + system_page_size() as u64 - 1)
+}
+
+/// Present only object-body writes to the ring; positions seed its synthetic producer cursor.
+/// Keep BlockSink's default error finisher so producer failures never retain a drive failure.
+struct ParityStagingSink<'sink, 'raw> {
+    inner: &'sink mut remanence_parity::ParitySink<'raw>,
+    start_lba: u64,
+    forwarded: u64,
+}
+
+impl BlockSink for ParityStagingSink<'_, '_> {
+    fn write_block(&mut self, buf: &[u8]) -> Result<WriteOutcome, TapeIoError> {
+        let outcome = self.inner.write_block(buf)?;
+        self.forwarded += 1;
+        Ok(outcome)
+    }
+
+    fn position(&mut self) -> Result<TapePosition, TapeIoError> {
+        let lba = self.start_lba + self.forwarded;
+        Ok(TapePosition {
+            partition: 0,
+            lba,
+            beginning_of_partition: lba == 0,
+            end_of_partition: false,
+            block_position_end_of_warning: false,
+        })
+    }
+
+    fn position_pipelined(&mut self) -> Result<TapePosition, TapeIoError> {
+        self.position()
+    }
+
+    fn staging_ring_buffers(&self) -> u32 {
+        PARITY_STAGING_RING_BUFFERS
+    }
+
+    fn write_filemarks(&mut self, _count: u32) -> Result<WriteFilemarksOutcome, TapeIoError> {
+        Err(TapeIoError::new(
+            remanence_library::TapeIoErrorKind::OperationFailed(
+                "canonical parity staging accepts only object-body blocks".into(),
+            ),
+        ))
+    }
+}
+
+/// Run canonical reading and hashing on the producer while parity and tape writes stay here.
+pub(crate) fn run_parity_staged_transfer<R: Send>(
+    parity: &mut remanence_parity::ParitySink<'_>,
+    block_size: usize,
+    producer: impl FnOnce(&mut dyn BlockSink) -> Result<R, PoolWriteError> + Send,
+) -> Result<RingStagedTransferOutcome<R>, PoolWriteError> {
+    let start_lba = parity
+        .terminal_triple_capacity_runtime_state()?
+        .used_tape_blocks;
+    let mut adapter = ParityStagingSink {
+        inner: parity,
+        start_lba,
+        forwarded: 0,
+    };
+    run_ring_staged_transfer(&mut adapter, block_size, producer, None, |_| Ok(()))
+}
+
 pub(crate) fn run_ring_staged_transfer<S, R>(
     inner: &mut S,
     block_size: usize,

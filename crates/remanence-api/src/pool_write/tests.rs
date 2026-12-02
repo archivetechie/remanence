@@ -4121,3 +4121,535 @@ fn l1b_pool_skips_unrecorded_and_pinned_refusals() {
     assert_code(&records[0], T, 1);
     assert_code(&records[1], B, 2);
 }
+
+/// Canonical parity H1 fixture: retain the detached session and inspect physical writes.
+struct Pw1ParityHarness {
+    _typed: crate::tests::TypedRoot,
+    temp: tempfile::TempDir,
+    state: CatalogIndex,
+    selected: SelectedTape,
+    pool: TapePoolConfig,
+    backing: VecBlockSink,
+    journal: PerObjectTestJournal,
+    session: Option<remanence_parity::ParitySinkSessionState>,
+    attempted: bool,
+    calls: Vec<String>,
+    adapter_errors: usize,
+}
+
+impl Pw1ParityHarness {
+    /// Start after the sole Bootstrap, as the production append funnel does.
+    fn new() -> Self {
+        let block_size = 256 * 1024;
+        let tape_uuid = [0x79; 16];
+        let scheme = ParityScheme {
+            id: SchemeId::new_static("pw1"),
+            data_blocks_per_stripe: 2,
+            parity_blocks_per_stripe: 1,
+            stripes_per_neighborhood: 1,
+        };
+        let typed = provisioned_root(remanence_state::ProvisionTapeInput {
+            tape_uuid,
+            voltag: "PW1001L9".into(),
+            block_size,
+            parity: ParityConfig::Scheme(scheme.clone()),
+            force: false,
+        });
+        let mut state = typed.catalog().write_handle();
+        state
+            .project_tape_pool_membership(tape_uuid, "pw1")
+            .unwrap();
+        let selected = SelectedTape {
+            standalone_endpoint: None,
+            pool_id: "pw1".into(),
+            tape_uuid,
+            block_size,
+            parity_config: ParityConfig::Scheme(scheme.clone()),
+        };
+        let pool = test_capacity_pool_config(&selected);
+        let mut backing = VecBlockSink::new();
+        let mut journal = PerObjectTestJournal {
+            tape_uuid,
+            bundles: Vec::new(),
+        };
+        let session = {
+            let mut raw = BlockSinkRawTapeSink::new(&mut backing);
+            let mut parity = ParitySink::new_with_journal(
+                &mut raw,
+                &mut journal,
+                scheme,
+                tape_uuid,
+                block_size,
+                remanence_parity::WriterIdentity::fixed(
+                    "pw1-test".into(),
+                    std::time::SystemTime::UNIX_EPOCH.into(),
+                ),
+            )
+            .unwrap();
+            parity.write_bootstrap().unwrap();
+            Some(parity.into_session_state().unwrap())
+        };
+        Self {
+            _typed: typed,
+            temp: tempfile::tempdir().unwrap(),
+            state,
+            selected,
+            pool,
+            backing,
+            journal,
+            session,
+            attempted: false,
+            calls: Vec::new(),
+            adapter_errors: 0,
+        }
+    }
+
+    /// Fixed IDs, member bytes and time make the admitted canonical spool reproducible.
+    fn request(&self, id: u8, blocks: usize) -> WriteObjectToPoolRequest {
+        let uuid = Uuid::from_bytes([id; 16]);
+        let caller = format!("pw1-{id}");
+        let path = self.temp.path().join(format!("{caller}.rem-object"));
+        let mut options = RemTarObjectOptions::new(
+            uuid.to_string(),
+            &caller,
+            "2026-08-11T09:30:00Z",
+            Uuid::from_bytes([id.wrapping_add(1); 16]).to_string(),
+        );
+        options.chunk_size = self.selected.block_size as usize;
+        let payload = vec![id; (blocks - 3) * options.chunk_size];
+        let file_id = Uuid::from_bytes([id.wrapping_add(2); 16]).to_string();
+        let files = [remanence_format::RemTarFile {
+            path: "pw1/payload.bin",
+            file_id: &file_id,
+            data: &payload,
+            mtime: None,
+            executable: Some(false),
+        }];
+        let mut sink = remanence_library::FileBlockSink::create(&path, options.chunk_size).unwrap();
+        let layout = remanence_format::write_rem_tar_object(&mut sink, &options, &files).unwrap();
+        sink.sync_all().unwrap();
+        assert_eq!(layout.projected_size_blocks, blocks as u64);
+        WriteObjectToPoolRequest {
+            pool_id: self.selected.pool_id.clone(),
+            source: WriteObjectSource::Path(path.clone()),
+            archive_path: PathBuf::new(),
+            caller_object_id: caller,
+            expected_content_sha256: Some(sha256_file(&path).unwrap()),
+            expected_object_id: Some(*uuid.as_bytes()),
+            input_kind: WriteObjectInputKind::CanonicalPlaintextRemObject,
+            representation: PoolWriteRepresentation::Plaintext,
+        }
+    }
+
+    /// Reset the raw-attempt fact for every append, including admission refusals.
+    fn append(
+        &mut self,
+        request: &WriteObjectToPoolRequest,
+        memory: u64,
+        fail_write: Option<usize>,
+    ) -> Result<PoolWriteResult, PoolWriteError> {
+        let WriteObjectSource::Path(path) = &request.source else {
+            panic!("canonical path")
+        };
+        let request = WriteObjectToPoolRequest {
+            pool_id: request.pool_id.clone(),
+            source: WriteObjectSource::Path(path.clone()),
+            archive_path: request.archive_path.clone(),
+            caller_object_id: request.caller_object_id.clone(),
+            expected_content_sha256: request.expected_content_sha256,
+            expected_object_id: request.expected_object_id,
+            input_kind: WriteObjectInputKind::CanonicalPlaintextRemObject,
+            representation: PoolWriteRepresentation::Plaintext,
+        };
+        self.attempted = false;
+        self.calls.clear();
+        self.adapter_errors = 0;
+        let memory = crate::io_memory::IoMemoryReservation::new(memory).unwrap();
+        let mut raw = Pw1Raw {
+            inner: BlockSinkRawTapeSink::new(&mut self.backing),
+            calls: &mut self.calls,
+            adapter_errors: &mut self.adapter_errors,
+            fail_write,
+            writes: 0,
+        };
+        write_batched_parity_to_selected_tape_after_replay_check(
+            &self.state,
+            &mut raw,
+            &mut self.journal,
+            &mut self.session,
+            &self.pool,
+            request,
+            self.selected.clone(),
+            &memory,
+            &mut self.attempted,
+            None,
+        )
+    }
+}
+
+/// Observe every raw operation and reject a selected data WRITE before forwarding it.
+struct Pw1Raw<'a> {
+    inner: BlockSinkRawTapeSink<'a>,
+    calls: &'a mut Vec<String>,
+    adapter_errors: &'a mut usize,
+    fail_write: Option<usize>,
+    writes: usize,
+}
+
+impl RawTapeSink for Pw1Raw<'_> {
+    fn finish_adapter_error(
+        &mut self,
+        kind: remanence_library::TapeIoErrorKind,
+        class: remanence_library::outcome::CommandClass,
+    ) -> TapeIoError {
+        *self.adapter_errors += 1;
+        self.calls.push("finish_adapter_error".into());
+        self.inner.finish_adapter_error(kind, class)
+    }
+
+    fn write_fixed_block(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<remanence_parity::RawWriteOutcome, ParityError> {
+        let index = self.writes;
+        self.writes += 1;
+        self.calls.push(format!("write:{index}"));
+        if self.fail_write == Some(index) {
+            return Err(ParityError::TapeIo(TapeIoError::new(
+                remanence_library::TapeIoErrorKind::PartialBatchUncommittable {
+                    requested_records: 1,
+                    written_records: 0,
+                    requested_bytes: bytes.len() as u64,
+                    written_bytes: 0,
+                    end_of_medium: false,
+                    sense: Some(vec![0x70, 0, 0x40, 0x51]),
+                },
+            )));
+        }
+        self.inner.write_fixed_block(bytes)
+    }
+
+    fn write_filemarks(
+        &mut self,
+        count: u32,
+        immed: bool,
+    ) -> Result<remanence_parity::RawWriteOutcome, ParityError> {
+        self.calls.push(format!("filemarks:{count}:{immed}"));
+        self.inner.write_filemarks(count, immed)
+    }
+
+    fn position(&mut self) -> Result<remanence_parity::PhysicalPositionHint, ParityError> {
+        self.calls.push("position".into());
+        self.inner.position()
+    }
+}
+
+/// Keep each process-wide fault scoped to its own UUID, even on a failed assertion.
+struct Pw1Fault(Uuid);
+impl Pw1Fault {
+    fn new(id: u8, index: u64, flip: bool) -> Self {
+        let uuid = Uuid::from_bytes([id; 16]);
+        set_canonical_block_fault(uuid, index, flip);
+        Self(uuid)
+    }
+}
+impl Drop for Pw1Fault {
+    fn drop(&mut self) {
+        remove_canonical_block_fault(self.0);
+    }
+}
+
+/// Recognize the original producer read error, including its spool path.
+fn pw1_assert_read_error(error: &PoolWriteError, request: &WriteObjectToPoolRequest) {
+    let WriteObjectSource::Path(expected_path) = &request.source else {
+        panic!("canonical path")
+    };
+    assert!(
+        matches!(error, PoolWriteError::Io { context: "read canonical plaintext REM object block", path, source }
+        if path == expected_path && source.to_string() == "PW-1 injected canonical block read failure"),
+        "{error:?}"
+    );
+}
+
+/// Recognize the injected completion-unknown WRITE error without replacing its kind.
+fn pw1_assert_device_error(error: &PoolWriteError) {
+    assert!(
+        matches!(error, PoolWriteError::TapeIo(TapeIoError {
+        kind: remanence_library::TapeIoErrorKind::PartialBatchUncommittable {
+            requested_records: 1, written_records: 0, requested_bytes: 262144,
+            written_bytes: 0, end_of_medium: false, sense: Some(sense),
+        }, ..
+    }) if sense == &[0x70, 0, 0x40, 0x51]),
+        "{error:?}"
+    );
+}
+
+/// T3: producer failures choose the session branch by the actual raw-attempt fact.
+#[test]
+fn pw1_producer_faults_follow_raw_attempt() {
+    for (id, index, blocks, flip) in [
+        (0x81, 0, 24, false),
+        (0x82, 3, 24, false),
+        (0x83, 16, 24, false),
+        (0x84, 20, 24, false),
+        (0x85, 19, 20, true),
+    ] {
+        let mut h = Pw1ParityHarness::new();
+        let request = h.request(id, blocks);
+        let _fault = Pw1Fault::new(id, index, flip);
+        let before = h.backing.blocks.len();
+        let error = h.append(&request, 64 * 1024 * 1024, None).unwrap_err();
+        if flip {
+            assert!(
+                matches!(error, PoolWriteError::ContentHashMismatch { .. }),
+                "{error:?}"
+            );
+        } else {
+            pw1_assert_read_error(&error, &request);
+        }
+        assert_eq!(h.attempted, h.backing.blocks.len() > before);
+        assert_eq!(h.session.is_some(), !h.attempted);
+        println!(
+            "PW1 T3 block={index} flip={flip} attempted={} kept={}",
+            h.attempted,
+            h.session.is_some()
+        );
+    }
+}
+
+/// T3 device case: a dispatched but rejected WRITE still consumes the session.
+#[test]
+fn pw1_first_write_rejection_is_attempted() {
+    let mut h = Pw1ParityHarness::new();
+    let request = h.request(0x86, 24);
+    let before = h.backing.blocks.len();
+    let error = h.append(&request, 64 * 1024 * 1024, Some(0)).unwrap_err();
+    pw1_assert_device_error(&error);
+    assert_eq!(h.backing.blocks.len(), before);
+    assert!(h.attempted);
+    assert!(h.session.is_none());
+    remove_canonical_block_fault(Uuid::from_bytes([0x86; 16]));
+}
+
+/// T4: the named R6 change at block three is the only pre-window assertion flip.
+#[test]
+fn pw1_read_three_exact_outcome() {
+    let mut h = Pw1ParityHarness::new();
+    let request = h.request(0x87, 24);
+    let _fault = Pw1Fault::new(0x87, 3, false);
+    let before = h.backing.blocks.len();
+    let runtime_before = h
+        .session
+        .as_ref()
+        .unwrap()
+        .terminal_triple_capacity_runtime_state()
+        .unwrap();
+    let error = h.append(&request, 64 * 1024 * 1024, None).unwrap_err();
+    pw1_assert_read_error(&error, &request);
+    assert_eq!(
+        (
+            h.backing.blocks.len() - before,
+            h.attempted,
+            h.session.is_some()
+        ),
+        (0, false, true)
+    );
+    if let Some(session) = &h.session {
+        let runtime = session.terminal_triple_capacity_runtime_state().unwrap();
+        assert_eq!(runtime.used_tape_blocks, runtime_before.used_tape_blocks);
+        assert_eq!(
+            runtime.object_rows_before_object,
+            runtime_before.object_rows_before_object
+        );
+        assert!(
+            !h.append(&request, 64 * 1024 * 1024, None)
+                .unwrap()
+                .is_replay(),
+            "rolled-back object can be retried"
+        );
+    }
+    println!("PW1 T4 read3: blocks=0 attempted=false kept=true; rollback retry succeeded");
+}
+
+/// T4: a producer ahead of the drain leaves precisely one taken window at G2.
+#[test]
+fn pw1_read_twenty_exact_outcome() {
+    let mut h = Pw1ParityHarness::new();
+    let request = h.request(0x88, 24);
+    let _fault = Pw1Fault::new(0x88, 20, false);
+    let before = h.backing.blocks.len();
+    let error = h.append(&request, 64 * 1024 * 1024, None).unwrap_err();
+    pw1_assert_read_error(&error, &request);
+    assert_eq!(
+        (
+            h.backing.blocks.len() - before,
+            h.attempted,
+            h.session.is_some()
+        ),
+        (16, true, false)
+    );
+    println!("PW1 T4 read20: blocks=16 attempted=true kept=false");
+}
+
+/// T4: a later producer error preserves the bytes of the earlier successful object.
+#[test]
+fn pw1_second_object_read_three_preserves_first() {
+    let mut h = Pw1ParityHarness::new();
+    let first = h.request(0x89, 4);
+    assert!(!h
+        .append(&first, 64 * 1024 * 1024, None)
+        .unwrap()
+        .is_replay());
+    let previous = h.backing.blocks.clone();
+    let second = h.request(0x8c, 24);
+    let _fault = Pw1Fault::new(0x8c, 3, false);
+    let error = h.append(&second, 64 * 1024 * 1024, None).unwrap_err();
+    pw1_assert_read_error(&error, &second);
+    assert_eq!(&h.backing.blocks[..previous.len()], &previous);
+    assert_eq!((h.attempted, h.session.is_some()), (false, true));
+    println!("PW1 T4 second read3: attempted=false kept=true first unchanged");
+}
+
+/// T6: a producer read error must never be retained on the raw drive handle.
+#[test]
+fn pw1_read_error_does_not_reach_raw_adapter_finisher() {
+    let mut h = Pw1ParityHarness::new();
+    let request = h.request(0x8f, 24);
+    let _fault = Pw1Fault::new(0x8f, 20, false);
+    let error = h.append(&request, 64 * 1024 * 1024, None).unwrap_err();
+    pw1_assert_read_error(&error, &request);
+    assert_eq!(h.adapter_errors, 0);
+    println!("PW1 T6 raw finish_adapter_error=0");
+}
+
+/// T7: a poisoned write stops the taken window at exactly the failing record.
+#[test]
+fn pw1_write_five_stops_all_later_raw_calls() {
+    let mut h = Pw1ParityHarness::new();
+    let request = h.request(0x90, 24);
+    let before = h.backing.blocks.len();
+    let error = h.append(&request, 64 * 1024 * 1024, Some(5)).unwrap_err();
+    pw1_assert_device_error(&error);
+    assert_eq!(h.backing.blocks.len() - before, 5);
+    let failed = h.calls.iter().position(|call| call == "write:5").unwrap();
+    assert_eq!(&h.calls[failed + 1..], &[] as &[String]);
+    assert!(h.attempted);
+    assert!(h.session.is_none());
+    println!(
+        "PW1 T7 blocks=5 after-failure={:?} PartialBatchUncommittable attempted=true kept=false",
+        &h.calls[failed + 1..]
+    );
+    remove_canonical_block_fault(Uuid::from_bytes([0x90; 16]));
+}
+
+/// T8: ring memory is reserved after the spool, before session take or raw motion.
+#[test]
+fn pw1_ring_memory_reservation_precedes_session_take() {
+    let mut h = Pw1ParityHarness::new();
+    let request = h.request(0x93, 4);
+    let before = h.backing.blocks.clone();
+    let short = h.append(&request, 1, None).unwrap_err();
+    let required_spool = match short {
+        PoolWriteError::ParitySpoolRefused { cause, .. } => match *cause {
+            ParityError::CapacityReserveExceeded {
+                cause: CapacityReserveCause::ParitySpoolCapacity,
+                required_spool_bytes: Some(required),
+                ..
+            } => required,
+            other => panic!("spool refusal: {other:?}"),
+        },
+        other => panic!("spool refusal: {other:?}"),
+    };
+    assert!(required_spool > 0);
+    assert!(!h.attempted);
+    assert!(h.session.is_some());
+    let ring_bytes = parity_staging_ring_bytes(h.selected.block_size);
+    let error = h
+        .append(&request, required_spool, None)
+        .expect_err("spool-only ceiling cannot grant the ring");
+    assert!(
+        matches!(error, PoolWriteError::ParitySpoolRefused { ref cause, .. }
+        if matches!(cause.as_ref(), ParityError::CapacityReserveExceeded {
+            cause: CapacityReserveCause::ParitySpoolCapacity,
+            projected_object_blocks: 4, remaining_blocks: None, reserve_blocks: None,
+            remaining_spool_bytes: Some(0), required_spool_bytes: Some(required),
+        } if *required == ring_bytes)),
+        "{error:?}"
+    );
+    assert!(!h.attempted);
+    assert!(h.session.is_some());
+    assert_eq!(h.backing.blocks, before);
+    assert!(
+        h.calls.is_empty(),
+        "refusal occurs before reattachment or any raw call"
+    );
+    assert!(!h
+        .append(&request, required_spool + ring_bytes, None)
+        .unwrap()
+        .is_replay());
+    assert!(h.attempted);
+    assert!(h.session.is_some());
+    remove_canonical_block_fault(Uuid::from_bytes([0x93; 16]));
+    println!("PW1 T8 spool={required_spool} ring={ring_bytes}; exact spool refused, combined ceiling succeeded");
+}
+
+/// T9: inspect the canonical transfer event under an isolated tracing callsite registry.
+#[test]
+fn pw1_canonical_transfer_records_staging_diagnostics() {
+    const CHILD: &str = "REMANENCE_PW1_DIAGNOSTIC_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pool_write::tests::pw1_canonical_transfer_records_staging_diagnostics",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains("1 passed"));
+        println!("{stdout}");
+        return;
+    }
+    let diagnostic_file = tempfile::tempfile().unwrap();
+    let mut reader = diagnostic_file.try_clone().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_writer(move || diagnostic_file.try_clone().unwrap())
+        .finish();
+    crate::tests::ensure_log_capture_anchor();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let mut h = Pw1ParityHarness::new();
+    let request = h.request(0x96, 4);
+    assert!(!h
+        .append(&request, 64 * 1024 * 1024, None)
+        .unwrap()
+        .is_replay());
+    use std::io::Seek;
+    reader.rewind().unwrap();
+    let mut text = String::new();
+    reader.read_to_string(&mut text).unwrap();
+    let uuid = Uuid::from_bytes([0x96; 16]).to_string();
+    let events: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let event = events
+        .iter()
+        .find(|event| event["phase"] == "transfer" && event["object_id"] == uuid)
+        .unwrap_or_else(|| panic!("missing canonical transfer: {text}"));
+    assert_eq!(event["staging_ring_buffers"], 16);
+    assert!(
+        event["staging_wait_samples"].as_u64().unwrap() > 0,
+        "{event}"
+    );
+    println!("PW1 T9 {event}");
+    remove_canonical_block_fault(Uuid::from_bytes([0x96; 16]));
+}

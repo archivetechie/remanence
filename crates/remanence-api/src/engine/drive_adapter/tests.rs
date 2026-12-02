@@ -519,6 +519,42 @@ fn native_records(config: &remanence_state::RemConfig) -> Vec<remanence_state::t
     records
 }
 
+/// Submit a disposable canonical spool directly to the actor, retaining the caller's source.
+fn pw1_append_canonical(
+    owner: &MountedDrive,
+    path: &Path,
+    object_uuid: Uuid,
+    caller_object_id: &str,
+) -> std::result::Result<crate::write_owner::AppendFinishOutcome, ActorFailure> {
+    use sha2::{Digest, Sha256};
+    let copy = tempfile::NamedTempFile::new_in(path.parent().unwrap())
+        .unwrap()
+        .into_temp_path()
+        .keep()
+        .unwrap();
+    std::fs::copy(path, &copy).unwrap();
+    let digest: [u8; 32] = Sha256::digest(std::fs::read(path).unwrap()).into();
+    let (reply, rx) = oneshot::channel();
+    owner
+        .client
+        .send(DriveCommand::AppendFinish {
+            session_id: owner.client.session.as_ref().unwrap().0,
+            source: crate::WriteObjectSource::Path(copy),
+            archive_path: PathBuf::new(),
+            caller_object_id: caller_object_id.into(),
+            expected_content_sha256: Some(digest),
+            expected_object_id: Some(*object_uuid.as_bytes()),
+            input_kind: crate::WriteObjectInputKind::CanonicalPlaintextRemObject,
+            representation: crate::PoolWriteRepresentation::Plaintext,
+            live_write_counter: None,
+            reply,
+        })
+        .unwrap();
+    let outcome = receive(rx)?;
+    assert!(!outcome.replay, "PW-1 requires a fresh canonical append");
+    Ok(outcome)
+}
+
 #[test]
 fn pinned_endpoint_receipts_source_and_explicit_finish_release_both_locks() {
     let (fixture, state) = Fixture::new(false);

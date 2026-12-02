@@ -12,6 +12,8 @@ pub(crate) use prepare::{write_fixed_blocks, ValidateCanonicalEntrySink};
 mod staging;
 #[cfg(test)]
 pub(crate) use prepare::canonical_admission_format_error;
+#[cfg(test)]
+pub(crate) use prepare::{remove_canonical_block_fault, set_canonical_block_fault};
 mod capacity;
 pub(crate) use capacity::{
     batched_append_context_after_checkpoint, ensure_empty_checkpoint_matches_catalog_freshness,
