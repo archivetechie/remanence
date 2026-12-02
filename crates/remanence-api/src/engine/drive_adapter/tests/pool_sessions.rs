@@ -637,16 +637,7 @@ fn watermark_seal_journals_exact_terminal_authority_and_host_suffix() {
             &mut segments,
         );
         crate::tests::assert_one_native_seal(&f.config.journal.dir.join("tapes"), UUID);
-        let audit = FileAuditLog::replay(&f.config.audit.dir).unwrap();
-        assert_eq!(
-            audit
-                .iter()
-                .filter(|r| r.event == AuditEvent::TapeSealed
-                    && crate::audit_projection::audit_subject_matches_tape(r, UUID))
-                .count(),
-            0
-        );
-        assert!(audit.windows(2).all(|p| p[1].sequence == p[0].sequence + 1));
+        crate::tests::assert_no_legacy_audit_segments(&f.config.audit.dir);
         // The source Started suffix now proves host-writer continuity after terminal completion.
         assert_eq!(received.len(), prefix.len() + 1);
         assert_eq!(&received[..prefix.len()], prefix.as_slice());
@@ -1470,12 +1461,7 @@ fn b4b2b_tape_owned_decisions_survive_empty_catalog_rebuild() {
             library_uuid,
             &mut library_before,
         );
-        let audit_before = FileAuditLog::replay(&f.config.audit.dir).unwrap();
-        assert!(audit_before
-            .iter()
-            .all(|record| record.event != AuditEvent::TapeSealed));
-        assert!(audit_before.iter().all(|record| record.detail.get("action")
-            != Some(&ciborium::Value::Text("append_recovery_required".into()))));
+        crate::tests::assert_no_legacy_audit_segments(&f.config.audit.dir);
         for suffix in ["", "-wal", "-shm"] {
             let path = PathBuf::from(format!("{}{suffix}", f.config.index.sqlite_path.display()));
             if path.exists() {
@@ -1500,10 +1486,7 @@ fn b4b2b_tape_owned_decisions_survive_empty_catalog_rebuild() {
             .unwrap(),
             native_before
         );
-        assert_eq!(
-            FileAuditLog::replay(&f.config.audit.dir).unwrap(),
-            audit_before
-        );
+        crate::tests::assert_no_legacy_audit_segments(&f.config.audit.dir);
         let mut library_after = std::collections::BTreeMap::new();
         let (after_replay, received_after) = checked_received_pool(
             &library_dir,

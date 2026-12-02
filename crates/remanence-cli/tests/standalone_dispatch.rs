@@ -5465,10 +5465,21 @@ fn ruling24_assert_no_init_session(config_path: &Path) {
         .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 0, "standalone init must not create a SQL session");
-    assert!(remanence_state::FileAuditLog::replay(&config.audit.dir)
-        .unwrap()
-        .iter()
-        .all(|r| r.event != remanence_state::AuditEvent::SessionOpened));
+    let segments: Vec<std::path::PathBuf> = match std::fs::read_dir(&config.audit.dir) {
+        Ok(entries) => entries
+            .map(|entry| entry.expect("read audit directory entry").path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "remaudit"))
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!(
+            "read audit directory {}: {error}",
+            config.audit.dir.display()
+        ),
+    };
+    assert!(
+        segments.is_empty(),
+        "standalone init must write no legacy audit segment: {segments:?}"
+    );
 }
 
 /// Dispatch real standalone init over a persistent model, optionally cutting its first delimiter.

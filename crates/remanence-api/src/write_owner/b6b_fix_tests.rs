@@ -310,43 +310,6 @@ pub(super) fn native_records_in(directory: &Path) -> Vec<NativeRecord> {
     records
 }
 
-/// Keep the media bootstrap and selected geometry identical for both policies.
-#[allow(dead_code)]
-pub(super) fn selection(
-    root: &Path,
-    world: &Arc<Mutex<VirtualWorld>>,
-    parity: bool,
-) -> SelectedTape {
-    if parity {
-        return selected();
-    }
-    let mut index = remanence_state::projector::open(root.join("state.sqlite"))
-        .map(|catalog| catalog.write_handle())
-        .unwrap();
-    index
-        .provision_tape(ProvisionTapeInput {
-            tape_uuid: TAPE,
-            voltag: BARCODE.into(),
-            block_size: BLOCK,
-            parity: ParityConfig::None,
-            force: false,
-        })
-        .unwrap();
-    index.project_tape_pool_membership(TAPE, POOL).unwrap();
-    let mut model = world.lock().unwrap();
-    let Record::Block(block) = &mut model.tapes.get_mut(BARCODE).unwrap().records[0] else {
-        panic!("bootstrap")
-    };
-    let mut bootstrap = parse_bootstrap_block(block).unwrap();
-    bootstrap.scheme = None;
-    bootstrap.no_parity_flag = true;
-    write_bootstrap_block(&bootstrap, block).unwrap();
-    SelectedTape {
-        parity_config: ParityConfig::None,
-        ..selected()
-    }
-}
-
 /// A serial ingress deadline drops a pending batch but must retain its dispatched identity.
 #[tokio::test]
 async fn pending_serial_deadline_and_shutdown_abort_keep_named_tail() {

@@ -6,8 +6,7 @@ use remanence_chaos::model::{
     DeviceRole, ModelTransport, Record, SharedVirtualWorld, VirtualTape, VirtualWorld,
 };
 use remanence_library::{transport::TransferOutcome, ScsiError, TimeoutClass};
-use remanence_state::AuditSink as _;
-use remanence_state::{AuditActor, AuditEvent, AuditEventRecord, AuditSubject, SourceLayer};
+use remanence_state::{AuditActor, SourceLayer};
 use std::collections::BTreeMap;
 const UUID: TapeUuid = [
     0x73, 0x73, 0x73, 0x73, 0x73, 0x73, 0x43, 0x73, 0x83, 0x73, 0x73, 0x73, 0x73, 0x73, 0x73, 0x73,
@@ -1453,40 +1452,6 @@ fn seed_native_open_session(
     id
 }
 
-#[allow(dead_code)]
-fn seed_open_session(
-    state: &mut StateHandle,
-    endpoint: remanence_library::DriveKey,
-    tape: TapeUuid,
-) -> uuid::Uuid {
-    let id = uuid::Uuid::new_v4();
-    state.catch_up_authority_projection().unwrap();
-    remanence_state::FileAuditLog::open(&state.paths().audit_dir, true)
-        .unwrap()
-        .append(AuditEventRecord {
-            actor: AuditActor::System,
-            source_layer: SourceLayer::Layer5,
-            event: AuditEvent::SessionOpened,
-            operation_id: None,
-            session_id: Some(id),
-            idempotency_key: None,
-            subject: AuditSubject {
-                kind: "write".into(),
-                id: Some(id.to_string()),
-            },
-            detail: BTreeMap::from([
-                ("session_kind".into(), ciborium::Value::Text("write".into())),
-                (
-                    "endpoint_key".into(),
-                    ciborium::Value::Text(endpoint.encode()),
-                ),
-                ("tape_uuid".into(), ciborium::Value::Bytes(tape.to_vec())),
-            ]),
-        })
-        .unwrap();
-    state.replay_audit_projection().unwrap();
-    id
-}
 macro_rules! append_for_rollback {
     (&mut $state:ident, $world:expr, $root:expr, $name:expr) => {{
         let world = $world;
