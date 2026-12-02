@@ -634,6 +634,168 @@ impl remanence_library::durable_file::DurableDirectory for FaultDirectory {
 fn bot_group(lease: &Lease) -> crate::tape_log::store::PreparedGroup {
     lease.prepare().unwrap().close(&init(false)).unwrap()
 }
+
+/// T4 models a departed writer with a complete fixture append and no sync or fence.
+#[test]
+fn seal_debt_t4_cold_snapshot_syncs_departed_writers_frame() {
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let faults = Arc::new(Faults::default());
+    let _registration = remanence_library::durable_file::test_support::register(
+        dir.path().to_owned(),
+        Arc::new(FaultDirectory(faults.clone())),
+    );
+    let store = store(dir.path());
+    let mut lease = store.acquire(true).unwrap();
+    append_object(&mut lease);
+    let before = lease.summary().clone();
+    let group = lease.prepare().unwrap();
+    let sequence = group.sequence();
+    let record = Record::Committed(commit(
+        group.reference(0),
+        before.next_file,
+        before.cursor.lba,
+        before.object_count,
+    ));
+    drop(group);
+    drop(lease);
+    faults.events.lock().unwrap().clear();
+    // The active name is already published. This fixture write deliberately
+    // bypasses the writer's sync and error handler, as a death at that cut does.
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(store.path())
+        .unwrap();
+    encode_frame(&mut file, sequence, &record, &[]).unwrap();
+    drop(file);
+    assert!(!store.has_ambiguity().unwrap());
+    assert!(faults.events.lock().unwrap().is_empty());
+
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(snapshot.summary().last_closed_sequence, sequence);
+    assert_eq!(snapshot.summary().barrier_count, before.barrier_count + 1);
+    assert_eq!(snapshot.summary().object_count, before.object_count);
+    assert_eq!(*faults.events.lock().unwrap(), ["fsync", "directory"]);
+}
+
+/// Drive each cold reader independently, retaining the injected I/O cause.
+fn cold_reader_sync_failure(failure: u8, acquire: bool) {
+    use std::sync::{atomic::Ordering::SeqCst, Arc};
+    let dir = tempfile::tempdir().unwrap();
+    let faults = Arc::new(Faults::default());
+    let _registration = remanence_library::durable_file::test_support::register(
+        dir.path().to_owned(),
+        Arc::new(FaultDirectory(faults.clone())),
+    );
+    let store = store(dir.path());
+    let mut lease = store.acquire(true).unwrap();
+    append_object(&mut lease);
+    drop(lease);
+    faults.events.lock().unwrap().clear();
+    faults.fail.store(failure, SeqCst);
+    let result = if acquire {
+        store.acquire(false).map(|_| ())
+    } else {
+        store.snapshot().map(|_| ())
+    };
+    assert!(
+        matches!(&result, Err(StoreError::Io(error)) if error.raw_os_error() == Some(5)),
+        "cold reader must return the injected sync error: {result:?}"
+    );
+    let expected = if failure == 2 {
+        vec!["fsync"]
+    } else {
+        vec!["fsync", "directory"]
+    };
+    assert_eq!(*faults.events.lock().unwrap(), expected);
+    assert!(!store.has_ambiguity().unwrap());
+}
+
+/// T5: snapshot admission requires a successful file sync.
+#[test]
+fn seal_debt_t5_snapshot_refuses_file_sync_failure() {
+    cold_reader_sync_failure(2, false);
+}
+
+/// T5: lease admission requires a successful file sync, even for an existing log.
+#[test]
+fn seal_debt_t5_acquire_refuses_file_sync_failure() {
+    cold_reader_sync_failure(2, true);
+}
+
+/// T5b: snapshot admission requires a successful directory sync.
+#[test]
+fn seal_debt_t5b_snapshot_refuses_directory_sync_failure() {
+    cold_reader_sync_failure(4, false);
+}
+
+/// T5b: lease admission requires a successful directory sync.
+#[test]
+fn seal_debt_t5b_acquire_refuses_directory_sync_failure() {
+    cold_reader_sync_failure(4, true);
+}
+
+/// Inspect the same published inode with and without a companion lock file.
+fn inspection_sync_failure(companion: bool) {
+    use std::sync::{atomic::Ordering::SeqCst, Arc};
+    let dir = tempfile::tempdir().unwrap();
+    let faults = Arc::new(Faults::default());
+    let _registration = remanence_library::durable_file::test_support::register(
+        dir.path().to_owned(),
+        Arc::new(FaultDirectory(faults.clone())),
+    );
+    let store = store(dir.path());
+    let mut lease = store.acquire(true).unwrap();
+    append_object(&mut lease);
+    drop(lease);
+    let lock_path = store.path().with_extension("lock");
+    if !companion {
+        std::fs::remove_file(&lock_path).unwrap();
+    }
+    faults.events.lock().unwrap().clear();
+    faults.fail.store(2, SeqCst);
+    let result = store.inspect_tail();
+    assert!(
+        matches!(&result, Err(StoreError::Io(error)) if error.raw_os_error() == Some(5)),
+        "inspection must return the injected sync error: {result:?}"
+    );
+    assert_eq!(*faults.events.lock().unwrap(), ["fsync"]);
+    assert_eq!(lock_path.exists(), companion);
+    assert!(!store.has_ambiguity().unwrap());
+}
+
+/// T7: inspection under the existing companion lock refuses an unsynced capture.
+#[test]
+fn seal_debt_t7_inspection_with_companion_refuses_file_sync_failure() {
+    inspection_sync_failure(true);
+}
+
+/// T7: inspection of a restored copy also refuses an unsynced capture.
+#[test]
+fn seal_debt_t7_inspection_without_companion_refuses_file_sync_failure() {
+    inspection_sync_failure(false);
+}
+
+/// T8 is a base-green guard: live-owner snapshots do not repeat cold-open syncs.
+#[test]
+fn seal_debt_t8_live_snapshot_adds_no_sync() {
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let faults = Arc::new(Faults::default());
+    let _registration = remanence_library::durable_file::test_support::register(
+        dir.path().to_owned(),
+        Arc::new(FaultDirectory(faults.clone())),
+    );
+    let store = store(dir.path());
+    let mut lease = store.acquire(true).unwrap();
+    append_object(&mut lease);
+    drop(lease);
+    let lease = store.acquire(false).unwrap();
+    faults.events.lock().unwrap().clear();
+    assert_eq!(lease.snapshot().unwrap().summary().object_count, 1);
+    assert!(faults.events.lock().unwrap().is_empty());
+}
+
 #[test]
 fn single_log_fault_observer_surrounds_fsync_and_first_directory_publication() {
     use std::sync::Arc;
