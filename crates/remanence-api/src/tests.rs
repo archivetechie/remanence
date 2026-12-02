@@ -7498,42 +7498,180 @@ fn plaintext_write_transfer_failure_leaves_no_durable_catalog_reference() {
 /// instances read back `missing` while the second's read back `committed`.
 #[test]
 fn retire_then_reinit_same_barcode_round_trips_without_catalog_reset() {
+    // Exercise barcode reuse through two mounted writes and typed retirement,
+    // retaining one catalog and both native histories throughout the lifecycle.
+    use crate::engine::drive_adapter::{tests::Transport, MountedDrive};
+    use crate::pool_write::{select_tape_in_pool, SelectTapeError};
+    use remanence_library::StaticAllowlist;
+    use remanence_state::{
+        GenerationSource, LabelProvenance, LtoGen, MediaObservation, StateHandle, StatePaths,
+    };
     const FIRST_UUID: [u8; 16] = [0xA1; 16];
     const SECOND_UUID: [u8; 16] = [0xB2; 16];
     const VOLTAG: &str = "RMN161L9";
-    let mut index = test_index();
-    project_pool(&mut index, "scenario-a");
-    project_no_parity_tape(&mut index, "scenario-a", FIRST_UUID);
-    let source_dir = temp_dir("remanence-api-retire-cycle-src");
-    let first_path = source_dir.join("first.bin");
-    let second_path = source_dir.join("second.bin");
+    const BAY: u16 = 0x100;
+    const SERIAL: &str = "STEP1-MOUNTED";
+    // The injected model transport never opens this virtual device path.
+    const DEVICE: &str = "/virtual/step1-drive";
+
+    let root = tempfile::tempdir().expect("empty lifecycle root");
+    let mut config = TypedRoot::config_for(root.path());
+    let cfg = pool_config_with_block_size("scenario-a", API_SESSION_BLOCK_SIZE);
+    config.tape_pools.push(cfg.clone());
+    config
+        .tape_pool_rules
+        .push(remanence_state::TapePoolRuleConfig {
+            prefix: "RMN".into(),
+            pool_id: "scenario-a".into(),
+        });
+    let mut paths = StatePaths::from_config(root.path().join("config"), &config);
+    paths.calibration_dir = root.path().join("calibration");
+    let mut state = StateHandle::open_with_config(paths.clone(), config.clone())
+        .expect("admit empty authority layout before runtime/catalog");
+    assert!(paths.state_dir.join("authority-format").is_file());
+    let library_uuid = state.library_runtime().manifest().library_uuid();
+    state
+        .provision_tape_with_media(
+            ProvisionTapeInput {
+                tape_uuid: FIRST_UUID,
+                voltag: VOLTAG.into(),
+                block_size: API_SESSION_BLOCK_SIZE,
+                parity: ParityConfig::None,
+                force: false,
+            },
+            LabelProvenance::Operator,
+            Some(MediaObservation {
+                generation: LtoGen::Lto9,
+                source: GenerationSource::Operator,
+            }),
+        )
+        .expect("provision first identity with recorded media");
+    let first_tape = state
+        .catalog()
+        .get_tape(&FIRST_UUID)
+        .expect("first assignment query")
+        .expect("first provisioned tape");
+    assert_eq!(first_tape.pool_id.as_deref(), Some("scenario-a"));
+    assert_eq!(first_tape.assignment_generation, 1);
+    let initial_selection = select_tape_in_pool(
+        state.catalog(),
+        &cfg,
+        u64::from(API_SESSION_BLOCK_SIZE),
+        &HashSet::new(),
+    )
+    .expect("select before initialization");
+    assert_eq!(initial_selection.tape_uuid, FIRST_UUID);
+
+    let bootstrap = build_tape_bootstrap(
+        FIRST_UUID,
+        API_SESSION_BLOCK_SIZE,
+        ParityConfig::None,
+        "2026-10-15T00:00:00Z",
+        "mounted-test",
+    );
+    let mut block = vec![0; API_SESSION_BLOCK_SIZE as usize];
+    write_bootstrap_block(&bootstrap, &mut block).expect("encode first model bootstrap");
+    assert_eq!(
+        parse_bootstrap_block(&block)
+            .expect("parse first model bootstrap")
+            .tape_uuid,
+        FIRST_UUID
+    );
+    let mut medium = VirtualTape::empty(3 * 1024 * 1024 * 1024, API_SESSION_BLOCK_SIZE);
+    medium.records = vec![VirtualRecord::Block(block), VirtualRecord::Filemark];
+    medium.written_bytes = u64::from(API_SESSION_BLOCK_SIZE);
+    let mut world = VirtualWorld::single_drive("NOT-A-LIBRARY-ENDPOINT", BAY, SERIAL, 0x400, 0);
+    world.put_tape_in_drive(BAY, VOLTAG, None, medium);
+    let world = Arc::new(Mutex::new(world));
+    p125_publish_initialized(&state, &paths, FIRST_UUID);
+
+    let first_path = root.path().join("first.bin");
+    let second_path = root.path().join("second.bin");
     std::fs::write(&first_path, b"first lifecycle payload").expect("write first payload");
     std::fs::write(&second_path, b"second lifecycle payload").expect("write second payload");
-    let cfg = pool_config("scenario-a");
-
-    // Write + commit an object to the first identity (in-memory tape).
-    let mut first_sink = VecBlockSink::new();
-    let first = write_object_to_pool(
-        &mut index,
-        &mut first_sink,
+    let first_selection = select_tape_in_pool(
+        state.catalog(),
         &cfg,
-        WriteObjectToPoolRequest {
-            pool_id: "scenario-a".to_string(),
-            source: crate::WriteObjectSource::Path(first_path),
+        std::fs::metadata(&first_path)
+            .expect("first payload size")
+            .len(),
+        &HashSet::new(),
+    )
+    .expect("select first tape for actual payload");
+    assert_eq!(first_selection.tape_uuid, FIRST_UUID);
+    assert_eq!(p125_native_object_count(&paths, FIRST_UUID), 0);
+    let transport = Transport {
+        inner: ModelTransport::new(world.clone(), DeviceRole::Drive { bay: BAY }),
+        commands: Default::default(),
+        fault: Default::default(),
+        evidence: None,
+        last_opcode: None,
+        bootstrap_step: 0,
+        empty_prefix_recovery: None,
+    };
+    let mut owner = MountedDrive::with_transport(
+        state,
+        Path::new(DEVICE),
+        &StaticAllowlist::new([SERIAL]),
+        Box::new(transport),
+        root.path(),
+        None,
+    )
+    .expect("mount first identity from model BOT");
+    assert_eq!(owner.tape_uuid(), first_selection.tape_uuid);
+    let first = owner
+        .write_checkpointed(WriteObjectToPoolRequest {
+            pool_id: "scenario-a".into(),
+            source: WriteObjectSource::Path(first_path),
             archive_path: "first.bin".into(),
-            caller_object_id: "caller-retire-first".to_string(),
+            caller_object_id: "caller-retire-first".into(),
             expected_content_sha256: None,
             expected_object_id: None,
-            input_kind: crate::WriteObjectInputKind::LogicalFile,
+            input_kind: WriteObjectInputKind::LogicalFile,
             representation: PoolWriteRepresentation::Plaintext,
-        },
-    )
-    .expect("first write succeeds");
+        })
+        .expect("first write succeeds");
+    assert_eq!(first.object.copies.len(), 1);
     assert_eq!(first.object.copies[0].tape_uuid, FIRST_UUID);
+    assert_eq!(first.object.copies[0].tape_uuid, first_selection.tape_uuid);
+    let first_committed = owner
+        .catalog_index()
+        .get_native_object(&first.object.object_id_text())
+        .expect("query first object before finish")
+        .expect("first committed object before finish");
+    assert_eq!(first_committed.instances.len(), 1);
+    assert_eq!(
+        first_committed.instances[0].tape_uuid,
+        first_selection.tape_uuid
+    );
+    assert_eq!(first_committed.instances[0].status, "committed");
+    owner.finish().expect("finish first mounted write");
+    drop(owner);
+    assert_eq!(p125_native_object_count(&paths, FIRST_UUID), 1);
 
-    // Retire the identity — catalog + audit only, no hardware.
-    let outcome = index
-        .retire_tape(remanence_state::RetireTapeInput {
+    // Bind once for the paired whole-catalog retirement measurement. Neither a
+    // repair-capable reopen nor SECOND provisioning may intervene in this pair.
+    let mut state = StateHandle::open_with_config(paths.clone(), config.clone())
+        .expect("reopen after first finish");
+    let before_retire = state
+        .catalog()
+        .list_native_objects()
+        .expect("whole catalog before retire");
+    let missing_before = before_retire
+        .iter()
+        .flat_map(|object| &object.instances)
+        .filter(|instance| instance.status == "missing")
+        .count();
+    assert_eq!(missing_before, 0);
+    let first_before_retire = state
+        .catalog()
+        .get_native_object(&first.object.object_id_text())
+        .expect("query first immediately before retire")
+        .expect("first exists before retire");
+    assert_eq!(first_before_retire.instances.len(), 1);
+    assert_eq!(first_before_retire.instances[0].status, "committed");
+    let outcome = state
+        .retire_tape(RetireTapeInput {
             tape_uuid: FIRST_UUID,
             reason: "recycled".to_string(),
         })
@@ -7541,18 +7679,82 @@ fn retire_then_reinit_same_barcode_round_trips_without_catalog_reset() {
     assert!(outcome.newly_retired);
     assert_eq!(outcome.released_voltag.as_deref(), Some(VOLTAG));
     assert_eq!(outcome.instances_marked_missing, 1);
+    let after_retire = state
+        .catalog()
+        .list_native_objects()
+        .expect("whole catalog after retire");
+    let missing_after = after_retire
+        .iter()
+        .flat_map(|object| &object.instances)
+        .filter(|instance| instance.status == "missing")
+        .count();
+    assert_eq!(missing_after, 1);
+    let first_after_retire = state
+        .catalog()
+        .get_native_object(&first.object.object_id_text())
+        .expect("query first immediately after retire")
+        .expect("first retained after retire");
+    assert_eq!(first_after_retire.instances.len(), 1);
+    assert_eq!(first_after_retire.instances[0].status, "missing");
+    let retired_tape = state
+        .catalog()
+        .get_tape(&FIRST_UUID)
+        .expect("query retired tape")
+        .expect("retained first tape");
+    assert_eq!(retired_tape.state, "retired");
+    assert!(state
+        .catalog()
+        .get_tape_by_voltag(VOLTAG)
+        .expect("released label lookup")
+        .is_none());
+    let empty_selection = select_tape_in_pool(
+        state.catalog(),
+        &cfg,
+        std::fs::metadata(&second_path)
+            .expect("second payload size")
+            .len(),
+        &HashSet::new(),
+    );
+    assert!(
+        matches!(empty_selection, Err(SelectTapeError::EmptyPool { ref pool_id }) if pool_id == "scenario-a")
+    );
+    let native_path = paths.journal_dir.join("tapes").join(format!(
+        "{}.remtape",
+        uuid::Uuid::from_bytes(FIRST_UUID).simple()
+    ));
+    let first_native_bytes =
+        std::fs::read(&native_path).expect("FIRST native bytes after retirement");
 
-    // Re-init the same physical medium: BOT still carries the retired
-    // identity's bootstrap with object data past it.
-    let mut bot_source = VecBlockSource::new(first_sink.blocks.clone());
+    // Omit filemarks from the BOT probe, retaining the actual completed model
+    // write's Bootstrap and data blocks, rather than a synthesized source.
+    let blocks = world.lock().unwrap().tapes[VOLTAG]
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            VirtualRecord::Block(bytes) => Some(bytes.clone()),
+            VirtualRecord::Filemark | VirtualRecord::ZeroBlock(_) => None,
+        })
+        .collect();
+    let mut bot_source = VecBlockSource::new(blocks);
     let projection = classify_bot_from_source(&mut bot_source);
+    assert!(matches!(
+        projection.classification,
+        BotClassification::OursBootstrap {
+            uuid: FIRST_UUID,
+            ..
+        }
+    ));
     assert!(
         projection.physical_data_past_bootstrap,
         "fixture must reproduce the concern doc's data-past-bootstrap state"
     );
-    let catalog_inputs =
-        project_tape_init_catalog_inputs(&index, VOLTAG, &projection.classification, "scenario-a")
-            .expect("project init inputs");
+    let catalog_inputs = project_tape_init_catalog_inputs(
+        state.catalog(),
+        VOLTAG,
+        &projection.classification,
+        "scenario-a",
+    )
+    .expect("project init inputs");
     assert_eq!(catalog_inputs.barcode_state, LabelLifecycleState::Available);
     assert_eq!(
         catalog_inputs
@@ -7561,6 +7763,7 @@ fn retire_then_reinit_same_barcode_round_trips_without_catalog_reset() {
             .map(|row| row.disposition),
         Some(CatalogRowDisposition::Retired)
     );
+    assert_eq!(catalog_inputs.committed_copies, CommittedCopyState::None);
     let decision = decide_tape_init(
         &projection.classification,
         catalog_inputs.catalog_row.as_ref(),
@@ -7577,8 +7780,11 @@ fn retire_then_reinit_same_barcode_round_trips_without_catalog_reset() {
         "retirement alone must not authorize overwrite"
     );
 
-    // Fresh bootstrap + fresh catalog row for the same barcode.
     let mut reinit_sink = VecBlockSink::new();
+    let identity = remanence_parity::WriterIdentity::fixed(
+        "remanence-test".into(),
+        std::time::SystemTime::UNIX_EPOCH.into(),
+    );
     let refused = maybe_write_tape_init_bootstrap(
         &mut reinit_sink,
         &decision,
@@ -7586,10 +7792,7 @@ fn retire_then_reinit_same_barcode_round_trips_without_catalog_reset() {
         SECOND_UUID,
         API_SESSION_BLOCK_SIZE,
         ParityConfig::None,
-        &remanence_parity::WriterIdentity::fixed(
-            "remanence-test".into(),
-            std::time::SystemTime::UNIX_EPOCH.into(),
-        ),
+        &identity,
     )
     .expect("unconfirmed init refuses");
     assert_eq!(refused, TapeInitWriteAction::Refused);
@@ -7604,65 +7807,219 @@ fn retire_then_reinit_same_barcode_round_trips_without_catalog_reset() {
         SECOND_UUID,
         API_SESSION_BLOCK_SIZE,
         ParityConfig::None,
-        &remanence_parity::WriterIdentity::fixed(
-            "remanence-test".into(),
-            std::time::SystemTime::UNIX_EPOCH.into(),
-        ),
+        &identity,
     )
     .expect("write fresh bootstrap");
     assert_eq!(action, TapeInitWriteAction::WroteBootstrap);
-    index
-        .provision_tape(ProvisionTapeInput {
-            tape_uuid: SECOND_UUID,
-            voltag: VOLTAG.to_string(),
-            block_size: API_SESSION_BLOCK_SIZE,
-            parity: ParityConfig::None,
-            force: false,
-        })
-        .expect("provision fresh identity for the released barcode");
-    index
-        .project_tape_pool_membership(SECOND_UUID, "scenario-a")
-        .expect("assign fresh identity to pool");
+    let parsed = parse_bootstrap_block(
+        reinit_sink
+            .blocks
+            .first()
+            .expect("successful gate bootstrap"),
+    )
+    .expect("parse successful clobber gate bytes");
+    assert_eq!(parsed.tape_uuid, SECOND_UUID);
 
-    // Write + commit a second object: selection must pick the fresh
-    // identity (the retired one is not `ready`).
-    let mut second_sink = VecBlockSink::new();
-    let second = write_object_to_pool(
-        &mut index,
-        &mut second_sink,
+    let mut second_medium = VirtualTape::empty(3 * 1024 * 1024 * 1024, API_SESSION_BLOCK_SIZE);
+    second_medium.written_bytes = reinit_sink
+        .blocks
+        .iter()
+        .map(|block| block.len() as u64)
+        .sum();
+    second_medium.records = reinit_sink
+        .blocks
+        .into_iter()
+        .map(VirtualRecord::Block)
+        .chain(std::iter::once(VirtualRecord::Filemark))
+        .collect();
+    let mut second_world =
+        VirtualWorld::single_drive("NOT-A-LIBRARY-ENDPOINT", BAY, SERIAL, 0x400, 0);
+    second_world.put_tape_in_drive(BAY, VOLTAG, None, second_medium);
+    let second_world = Arc::new(Mutex::new(second_world));
+    state
+        .provision_replacing_media(
+            ProvisionTapeInput {
+                tape_uuid: SECOND_UUID,
+                voltag: VOLTAG.to_string(),
+                block_size: API_SESSION_BLOCK_SIZE,
+                parity: ParityConfig::None,
+                force: false,
+            },
+            LabelProvenance::Operator,
+            Some(MediaObservation {
+                generation: LtoGen::Lto9,
+                source: GenerationSource::Operator,
+            }),
+            Some(FIRST_UUID),
+            None,
+        )
+        .expect("provision fresh identity for the released barcode");
+    p125_publish_initialized(&state, &paths, SECOND_UUID);
+    let second_tape = state
+        .catalog()
+        .get_tape(&SECOND_UUID)
+        .expect("query fresh assignment")
+        .expect("fresh identity assigned by rule");
+    assert_eq!(second_tape.assignment_generation, 1);
+    assert_eq!(second_tape.pool_id.as_deref(), Some("scenario-a"));
+    let second_selection = select_tape_in_pool(
+        state.catalog(),
         &cfg,
-        WriteObjectToPoolRequest {
-            pool_id: "scenario-a".to_string(),
-            source: crate::WriteObjectSource::Path(second_path),
+        std::fs::metadata(&second_path)
+            .expect("second actual payload size")
+            .len(),
+        &HashSet::new(),
+    )
+    .expect("select second tape for actual payload");
+    assert_eq!(second_selection.tape_uuid, SECOND_UUID);
+    assert_eq!(p125_native_object_count(&paths, SECOND_UUID), 0);
+    let transport = Transport {
+        inner: ModelTransport::new(second_world.clone(), DeviceRole::Drive { bay: BAY }),
+        commands: Default::default(),
+        fault: Default::default(),
+        evidence: None,
+        last_opcode: None,
+        bootstrap_step: 0,
+        empty_prefix_recovery: None,
+    };
+    let mut owner = MountedDrive::with_transport(
+        state,
+        Path::new(DEVICE),
+        &StaticAllowlist::new([SERIAL]),
+        Box::new(transport),
+        root.path(),
+        None,
+    )
+    .expect("discover replacement from successful gate bootstrap");
+    assert_eq!(owner.tape_uuid(), second_selection.tape_uuid);
+    let second = owner
+        .write_checkpointed(WriteObjectToPoolRequest {
+            pool_id: "scenario-a".into(),
+            source: WriteObjectSource::Path(second_path),
             archive_path: "second.bin".into(),
-            caller_object_id: "caller-retire-second".to_string(),
+            caller_object_id: "caller-retire-second".into(),
             expected_content_sha256: None,
             expected_object_id: None,
-            input_kind: crate::WriteObjectInputKind::LogicalFile,
+            input_kind: WriteObjectInputKind::LogicalFile,
             representation: PoolWriteRepresentation::Plaintext,
-        },
-    )
-    .expect("second write succeeds without any catalog reset");
+        })
+        .expect("second write succeeds without any catalog reset");
+    assert_eq!(second.object.copies.len(), 1);
     assert_eq!(second.object.copies[0].tape_uuid, SECOND_UUID);
+    assert_eq!(
+        second.object.copies[0].tape_uuid,
+        second_selection.tape_uuid
+    );
+    let second_committed = owner
+        .catalog_index()
+        .get_native_object(&second.object.object_id_text())
+        .expect("query second object before finish")
+        .expect("second committed object before finish");
+    assert_eq!(second_committed.instances.len(), 1);
+    assert_eq!(
+        second_committed.instances[0].tape_uuid,
+        second_selection.tape_uuid
+    );
+    assert_eq!(second_committed.instances[0].status, "committed");
+    owner.finish().expect("finish second mounted write");
+    drop(owner);
+    assert_eq!(p125_native_object_count(&paths, SECOND_UUID), 1);
 
-    let first_record = index
+    let state = StateHandle::open_with_config(paths.clone(), config.clone())
+        .expect("reopen after second finish");
+    let first_record = state
+        .catalog()
         .get_native_object(first.object.object_id_text().as_str())
         .expect("query first object")
         .expect("first object exists");
     assert_eq!(first_record.instances.len(), 1);
     assert_eq!(first_record.instances[0].status, "missing");
-    let second_record = index
+    let second_record = state
+        .catalog()
         .get_native_object(second.object.object_id_text().as_str())
         .expect("query second object")
         .expect("second object exists");
     assert_eq!(second_record.instances.len(), 1);
     assert_eq!(second_record.instances[0].status, "committed");
+    let degraded = state
+        .catalog()
+        .list_objects_with_no_committed_instances()
+        .expect("degraded objects");
+    assert_eq!(degraded, vec![first.object.object_id_text()]);
+    let first_bytes_after =
+        std::fs::read(&native_path).expect("FIRST native bytes after second write");
+    assert_eq!(first_bytes_after, first_native_bytes);
+    let mut native_uuids = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(paths.journal_dir.join("tapes")).expect("native directory") {
+        let entry = entry.expect("native directory entry");
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("remtape") {
+            continue;
+        }
+        assert!(entry.file_type().expect("native file type").is_file());
+        let stem = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .expect("native UUID stem");
+        let uuid = uuid::Uuid::parse_str(stem).expect("parse native UUID");
+        assert!(path.with_extension("lock").is_file());
+        native_uuids.insert(uuid);
+    }
     assert_eq!(
-        index
-            .list_objects_with_no_committed_instances()
-            .expect("degraded objects"),
-        vec![first.object.object_id_text()]
+        native_uuids,
+        std::collections::BTreeSet::from([
+            uuid::Uuid::from_bytes(FIRST_UUID),
+            uuid::Uuid::from_bytes(SECOND_UUID),
+        ])
     );
+    let runtime = state.library_runtime();
+    let first_runtime = runtime
+        .tape_state(FIRST_UUID)
+        .expect("FIRST runtime state retained");
+    let second_runtime = runtime
+        .tape_state(SECOND_UUID)
+        .expect("SECOND runtime state live");
+    assert!(first_runtime.retired);
+    assert!(!second_runtime.retired);
+    drop(runtime);
+    drop(state);
+
+    // This complete released-stream read keeps all received records/receipts;
+    // the isolated runtime states attribute its sole Retire to FIRST.
+    let received = t1_checked_received(&paths, library_uuid);
+    let retire_count = received
+        .iter()
+        .filter(|(record, _)| record.tag() == remanence_state::library_log::Tag::Retire)
+        .count();
+    assert_eq!(retire_count, 1);
+    let reprovisions = received
+        .iter()
+        .filter_map(|(record, _)| record.reprovision())
+        .filter(|value| value.tape.uuid == SECOND_UUID)
+        .collect::<Vec<_>>();
+    assert_eq!(reprovisions.len(), 1);
+    let reprovision = reprovisions[0];
+    assert_eq!(reprovision.tape.uuid, SECOND_UUID);
+    assert_eq!(
+        reprovision.label.as_ref().map(|label| label.as_str()),
+        Some(VOLTAG)
+    );
+    assert_eq!(
+        reprovision.predecessor,
+        Some(remanence_state::library_log::TapeRef {
+            uuid: FIRST_UUID,
+            incarnation: 1
+        })
+    );
+    assert_eq!(reprovision.tape.incarnation, 1);
+    assert_eq!(
+        reprovision.pool.as_ref().map(|pool| pool.as_str()),
+        Some("scenario-a")
+    );
+    assert!(matches!(
+        reprovision.pool_source,
+        Some(remanence_state::library_log::PoolSource::Rule(_))
+    ));
 }
 
 #[test]
@@ -13292,4 +13649,56 @@ fn t2_warm_automatic_sql_fault(
     let row = t2_raw_terminal(path, plan.tape_uuid);
     assert_eq!(row, expected);
     row
+}
+
+/// Publish P1-25's modeled Bootstrap through production authority, then project it.
+fn p125_publish_initialized(
+    state: &remanence_state::StateHandle,
+    paths: &remanence_state::StatePaths,
+    tape_uuid: [u8; 16],
+) {
+    use remanence_state::authority::TapeAuthorityView;
+    let authority = remanence_state::TapeAuthority::open(
+        paths.journal_dir.join("tapes"),
+        tape_uuid,
+        &paths.sqlite_path,
+    )
+    .expect("open initialized native authority");
+    let mut owner = authority
+        .acquire_exclusive()
+        .expect("own initialized native authority");
+    owner
+        .publish_initialized(
+            API_SESSION_BLOCK_SIZE,
+            None,
+            remanence_parity::CommitCursor {
+                partition: 0,
+                lba: 2,
+            },
+        )
+        .expect("publish Initialized");
+    state
+        .library_runtime()
+        .refresh_native(&owner.freeze().expect("initialized native snapshot"))
+        .expect("refresh Initialized");
+    state
+        .library_runtime()
+        .catch_up()
+        .expect("project Initialized");
+}
+
+/// Read native object count independently, outside either mounted writer's lease.
+fn p125_native_object_count(paths: &remanence_state::StatePaths, tape_uuid: [u8; 16]) -> u64 {
+    use remanence_state::authority::TapeAuthorityView;
+    let authority = remanence_state::TapeAuthority::open(
+        paths.journal_dir.join("tapes"),
+        tape_uuid,
+        &paths.sqlite_path,
+    )
+    .expect("open native authority for count");
+    authority
+        .freeze()
+        .expect("independent native snapshot")
+        .tape_summary()
+        .object_count
 }
