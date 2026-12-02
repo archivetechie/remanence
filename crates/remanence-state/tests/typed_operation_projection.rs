@@ -2,8 +2,10 @@
 //! and after a restart over an empty SQLite projection.
 use remanence_parity::ParityConfig;
 use remanence_state::library_log as lib;
+use remanence_state::library_runtime::{LibraryRuntime, RuntimeError};
 use remanence_state::{DriveKey, ProvisionTapeInput, StateHandle};
 use rusqlite::Connection;
+use std::ops::ControlFlow;
 use uuid::Uuid;
 
 /// A `StateHandle` over a temporary state directory with library `LIB001`.
@@ -76,6 +78,32 @@ fn utc(text: &str) -> time::OffsetDateTime {
     time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).unwrap()
 }
 
+/// Read verified envelope values independently of the SQLite projection.
+fn history(runtime: &LibraryRuntime) -> Vec<lib::HistoryHead> {
+    let mut records = Vec::new();
+    let end = runtime
+        .history(&mut |entry| {
+            records.push(entry.head().clone());
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert_eq!(end, lib::HistoryEnd::Clean);
+    records
+}
+
+/// RFC 3339 storage retains nanoseconds, trimming only trailing zeros.
+fn operation_timestamp(
+    records: &[lib::HistoryHead],
+    operation: lib::Id,
+    event: &str,
+) -> time::OffsetDateTime {
+    let record = records
+        .iter()
+        .find(|head| head.operation_id == Some(operation) && head.event_kind == event)
+        .expect("the minted operation has the requested source event");
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(record.timestamp_unix_ns)).unwrap()
+}
+
 fn accepted(key: Option<Uuid>, fingerprint: u8, subject: Option<&str>) -> lib::Accepted {
     lib::Accepted {
         actor_fingerprint: "user:alice".into(),
@@ -97,6 +125,8 @@ fn request_received_projects_queued_operation() {
             lib::AuditActor::System,
         )
         .unwrap();
+    let accepted_at =
+        operation_timestamp(&history(&runtime), operation, "OperationRecorded.Accepted");
     drop(runtime);
     let operation = Uuid::from_bytes(operation);
     for step in 0..3 {
@@ -109,7 +139,8 @@ fn request_received_projects_queued_operation() {
             .unwrap();
         assert_eq!(row.operation_kind, "clean_drive");
         assert_eq!(row.state, "queued");
-        assert_eq!(row.started_at_utc, row.updated_at_utc);
+        assert_eq!(utc(&row.started_at_utc), accepted_at);
+        assert_eq!(utc(&row.updated_at_utc), accepted_at);
         let open = typed.state().catalog().non_terminal_operations().unwrap();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].operation_id, operation);
@@ -214,6 +245,9 @@ fn typed_rebuild_projects_operations_sessions_and_idempotency() {
             .unwrap();
     }
     observe(lib::SessionEvent::Closed);
+    let records = history(&runtime);
+    let accepted_at = operation_timestamp(&records, operation, "OperationRecorded.Accepted");
+    let finished_at = operation_timestamp(&records, operation, "OperationRecorded.Finished");
     drop(runtime);
     let operation = Uuid::from_bytes(operation).to_string();
     for step in 0..3 {
@@ -228,9 +262,15 @@ fn typed_rebuild_projects_operations_sessions_and_idempotency() {
         // the accepted one.
         assert_eq!(row.session_id, None);
         assert_eq!(row.subject.as_deref(), Some("drive:LIB001:3"));
-        assert!(
-            utc(&row.updated_at_utc) > utc(&row.started_at_utc),
-            "{row:?}"
+        assert_eq!(
+            utc(&row.started_at_utc),
+            accepted_at,
+            "started_at must match the Accepted envelope at step {step}"
+        );
+        assert_eq!(
+            utc(&row.updated_at_utc),
+            finished_at,
+            "updated_at must match the Finished envelope at step {step}"
         );
         assert_eq!(
             typed
@@ -306,6 +346,7 @@ fn idempotency_request_conflict_is_refused() {
         )
         .unwrap();
     // The same key with another request is refused, and nothing is recorded.
+    let before_sequence = history(&runtime).last().unwrap().sequence;
     let refused = runtime
         .accept_operation(
             lib::OperationKind::CleanDrive,
@@ -313,8 +354,18 @@ fn idempotency_request_conflict_is_refused() {
             lib::AuditActor::System,
         )
         .unwrap_err();
+    let after_sequence = history(&runtime).last().unwrap().sequence;
+    assert_eq!(
+        after_sequence, before_sequence,
+        "a refused request must not append a library record"
+    );
     assert!(
-        refused.to_string().contains("ConflictingDuplicate"),
+        matches!(
+            &refused,
+            RuntimeError::Authority(lib::AuthorityError::Store(lib::store::StoreError::Fold(
+                lib::FoldError::ConflictingDuplicate
+            )))
+        ),
         "{refused}"
     );
     // The same key with the same request returns the first operation.
