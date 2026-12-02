@@ -965,6 +965,8 @@ impl Fold {
                     return Err(Fault::Invalid("seal before replica C or plan mismatch"));
                 }
                 self.summary.sealed = true;
+                // A completed seal discharges the seal obligation.
+                self.summary.seal_due = None;
                 self.summary
                     .finalization
                     .as_mut()

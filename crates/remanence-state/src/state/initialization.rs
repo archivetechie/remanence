@@ -358,6 +358,57 @@ mod tests {
         );
     }
     #[test]
+    /// Public retirement admits a completed automatic seal and survives replay.
+    fn completed_seal_discharges_debt_before_retirement_and_replay() {
+        use crate::authority::{AuthorityFinalization, TerminalFinalizationProgress as Progress};
+        use crate::checkpoint::tests::{finalization_intent, record};
+
+        let (root, mut state) = state();
+        let id = [0x94; 16];
+        provision(&mut state, id, None);
+        let native =
+            crate::TapeAuthority::open_fixture(state.paths.journal_dir.join("tapes"), id).unwrap();
+        let mut owner = native.acquire_exclusive().unwrap();
+        let mut report = record(id);
+        report.seal_due = Some(crate::TerminalFinalizationTrigger::HardwareEarlyWarning);
+        owner.publish_report(&(&report).into()).unwrap();
+        let mut plan: AuthorityFinalization = (&finalization_intent(id)).into();
+        plan.trigger = crate::TerminalFinalizationTrigger::HardwareEarlyWarning;
+        plan.manual = None;
+        owner.begin_finalization(&plan).unwrap();
+        let mut progress = Progress::BeforeReplicaA;
+        while let Some(next) = progress.successor() {
+            owner.advance_finalization(progress, next).unwrap();
+            progress = next;
+        }
+        assert_eq!(
+            owner.freeze().unwrap().tape_summary().seal_due,
+            report.seal_due
+        );
+        owner.seal(|| Ok(())).unwrap();
+        assert!(owner.freeze().unwrap().tape_summary().sealed);
+        drop(owner);
+        let outcome = state
+            .retire_tape(crate::RetireTapeInput {
+                tape_uuid: id,
+                reason: "completed automatic seal".into(),
+            })
+            .expect("a completed seal must no longer protect retirement");
+        assert!(outcome.newly_retired);
+        drop(native);
+        drop(state);
+
+        let mut reopened =
+            StateHandle::open_from_config_file(root.path().join("config.toml")).unwrap();
+        reopened.startup_replay().unwrap();
+        assert!(reopened.library.tape_state(id).unwrap().retired);
+        assert_eq!(
+            reopened.catalog().get_tape(&id).unwrap().unwrap().state,
+            "retired"
+        );
+    }
+
+    #[test]
     fn identity_guards_use_native_owner_before_runtime_refresh_for_both_label_holders() {
         for prepared in [false, true] {
             for guard_prior in [false, true] {
