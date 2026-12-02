@@ -5,7 +5,8 @@
 mod stream;
 
 use remanence_parity::ParityConfig;
-use remanence_state::authority::{TapeAuthorityView, TapeAuthorityWriter};
+use remanence_state::authority::{AuthorityFinalization, TapeAuthorityView, TapeAuthorityWriter};
+use remanence_state::tape_log::authority::AuthoritySnapshot;
 use remanence_state::{
     ProvisionTapeInput, RetireTapeInput, StateHandle, TapeAuthority, TapeRecord,
     TerminalFinalizationOutcome, TerminalFinalizationProgress, TerminalFinalizationProjectionInput,
@@ -176,6 +177,65 @@ impl Typed {
             .write_handle()
             .project_tape_log(&owner.freeze().unwrap())
             .unwrap();
+    }
+
+    /// Freeze the configured source, including its already projected groups.
+    fn snapshot(&mut self, id: u8) -> AuthoritySnapshot {
+        TapeAuthority::open_fixture(self.state().paths().journal_dir.join("tapes"), [id; 16])
+            .unwrap()
+            .freeze()
+            .unwrap()
+    }
+
+    /// Seal the parity-off stream commit through the native writer, then apply its actual suffix.
+    fn seal(&mut self, id: u8, reason: TerminalFinalizationTrigger) -> AuthoritySnapshot {
+        let authority =
+            TapeAuthority::open_fixture(self.state().paths().journal_dir.join("tapes"), [id; 16])
+                .unwrap();
+        let mut writer = authority.acquire_exclusive().unwrap();
+        let before = writer.freeze().unwrap();
+        let summary = before.tape_summary();
+        let plan = AuthorityFinalization {
+            tape_uuid: [id; 16],
+            trigger: reason,
+            manual: None,
+            progress: TerminalFinalizationProgress::BeforeReplicaA,
+            recovery_required: false,
+            edition_id: [0x65; 16],
+            edition_sequence: 1,
+            edition_digest: [0x65; 32],
+            writer_version: "typed-projection-test".into(),
+            write_timestamp: "2026-11-02T00:00:00Z".into(),
+            terminal_prefix: None,
+            layout: remanence_parity::TerminalTailLayout::new(
+                summary.cursor.partition,
+                summary.block_size,
+                summary.next_file,
+                summary.cursor.lba,
+                3,
+                remanence_parity::index_separation_records(
+                    summary.block_size,
+                    remanence_parity::DEFAULT_INDEX_SEPARATION_BYTES,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        };
+        writer.begin_finalization(&plan).unwrap();
+        let mut progress = plan.progress;
+        while let Some(next) = progress.successor() {
+            writer.advance_finalization(progress, next).unwrap();
+            progress = next;
+        }
+        writer.seal(|| Ok(())).unwrap();
+        let sealed = writer.freeze().unwrap();
+        self.state()
+            .write_handle()
+            .project_tape_log(&sealed)
+            .unwrap();
+        sealed
     }
 }
 
@@ -373,4 +433,307 @@ fn seal_due_survives_typed_rebuild_and_a_seal_clears_it() {
             }
         }
     }
+}
+
+/// V1: replay of an already consumed commit keeps the reason; no later commit is published.
+#[test]
+fn same_due_snapshot_replay_keeps_the_catalogue_reason() {
+    for reason in [
+        TerminalFinalizationTrigger::HardwareEarlyWarning,
+        TerminalFinalizationTrigger::ReachedLowWatermark,
+    ] {
+        let mut typed = Typed::open();
+        typed.provision(0x64, "PENDINGL9");
+        typed.commit(0x64, Some(reason));
+        let snapshot = typed.snapshot(0x64);
+        let through = snapshot.log_reference().0;
+        assert_eq!(typed.tape(0x64).seal_due.as_deref(), Some(reason.as_str()));
+        assert_eq!(
+            typed
+                .state()
+                .catalog()
+                .projected_through_sequence([0x64; 16])
+                .unwrap(),
+            through
+        );
+        typed
+            .state()
+            .write_handle()
+            .project_tape_log(&snapshot)
+            .unwrap();
+        assert_eq!(
+            typed.tape(0x64).seal_due.as_deref(),
+            Some(reason.as_str()),
+            "V1: same due snapshot replay"
+        );
+        assert_eq!(
+            typed
+                .state()
+                .catalog()
+                .projected_through_sequence([0x64; 16])
+                .unwrap(),
+            through
+        );
+    }
+}
+
+/// V2: a cache-only obligation has no authority; native debt and its seal do, for either trigger.
+#[test]
+fn typed_rebuild_discards_cache_only_debt_and_replays_native_seals() {
+    for reason in [
+        TerminalFinalizationTrigger::HardwareEarlyWarning,
+        TerminalFinalizationTrigger::ReachedLowWatermark,
+    ] {
+        let mut cached = Typed::open();
+        cached.provision(0x64, "PENDINGL9");
+        // Deliberately seed the old cache-only precondition, without any native commit carrying debt.
+        Connection::open(&cached.state().paths().sqlite_path)
+            .unwrap()
+            .execute(
+                "update tapes set seal_due = ?2 where tape_uuid = ?1",
+                rusqlite::params![[0x64u8; 16].as_slice(), reason.as_str()],
+            )
+            .unwrap();
+        assert_eq!(cached.tape(0x64).seal_due.as_deref(), Some(reason.as_str()));
+        cached.step(1);
+        assert_eq!(
+            cached.tape(0x64).seal_due,
+            None,
+            "V2: cache-only debt is discarded"
+        );
+        assert_eq!(cached.tape(0x64).state, "ready");
+
+        let mut native = Typed::open();
+        native.provision(0x64, "PENDINGL9");
+        native.commit(0x64, Some(reason));
+        assert_eq!(native.tape(0x64).seal_due.as_deref(), Some(reason.as_str()));
+        let sealed = native.seal(0x64, reason);
+        assert_eq!(
+            native.tape(0x64).seal_due,
+            None,
+            "V2: native seal clears debt"
+        );
+        assert_eq!(native.tape(0x64).state, "sealed");
+        for step in 1..3 {
+            native.step(step);
+            assert_eq!(
+                native.tape(0x64).seal_due,
+                None,
+                "V2: sealed-history replay, step {step}"
+            );
+            assert_eq!(native.tape(0x64).state, "sealed");
+            native
+                .state()
+                .write_handle()
+                .project_tape_log(&sealed)
+                .unwrap();
+            assert_eq!(native.tape(0x64).seal_due, None);
+        }
+    }
+}
+
+/// V4: consume a new native group live after legal retirement, without a rebuild or startup.
+#[test]
+fn live_typed_apply_consumes_an_unprojected_group_after_retirement() {
+    let mut typed = Typed::open();
+    typed.provision(7, "RMN101L9");
+    typed.commit(7, None);
+    let first = typed.snapshot(7).log_reference().0;
+    let authority =
+        TapeAuthority::open_fixture(typed.state().paths().journal_dir.join("tapes"), [7; 16])
+            .unwrap();
+    let mut report = stream::semantic_report();
+    report.ordinal = 2;
+    report.session_id = Some([7; 16]);
+    report.object_count = 2;
+    report.operation_id = [0x72; 16];
+    report.total = 6;
+    report.next_file = 3;
+    report.cursor.lba = 10;
+    let object = &mut report.payloads[0].projection;
+    object.object.object_id = "second-object".into();
+    object.object.caller_object_id = Some("second-caller".into());
+    object.instance.object_id = "second-object".into();
+    object.instance.tape_file_number = 2;
+    object.fresh_tape = false;
+    object.total_committed_ordinals = 6;
+    object.object_recovery_row.tape_file_number = 2;
+    object.object_recovery_row.object_id = Some(b"second-object".to_vec());
+    let snapshot = {
+        let mut writer = authority.acquire_exclusive().unwrap();
+        writer.publish_report(&report).unwrap();
+        writer.freeze().unwrap()
+    };
+    assert!(snapshot.log_reference().0 > first);
+    assert!(
+        typed
+            .state()
+            .retire_tape(RetireTapeInput {
+                tape_uuid: [7; 16],
+                reason: "retired before live suffix projection".into(),
+            })
+            .unwrap()
+            .newly_retired
+    );
+    assert_eq!(typed.tape(7).state, "retired");
+    assert_eq!(
+        typed
+            .state()
+            .catalog()
+            .projected_through_sequence([7; 16])
+            .unwrap(),
+        first
+    );
+    assert_eq!(typed.contents(7).1, 2);
+    typed
+        .state()
+        .write_handle()
+        .project_tape_log(&snapshot)
+        .unwrap();
+    assert_eq!(
+        typed
+            .state()
+            .catalog()
+            .projected_through_sequence([7; 16])
+            .unwrap(),
+        snapshot.log_reference().0
+    );
+    assert_eq!(typed.contents(7).1, 3, "V4: unprojected group consumed");
+    assert_eq!(
+        typed.tape(7).state,
+        "retired",
+        "V4: live bundle apply preserves retirement"
+    );
+    assert_eq!(
+        typed.contents(7).0,
+        vec![
+            ("o".into(), "missing".into()),
+            ("second-object".into(), "missing".into())
+        ]
+    );
+}
+
+/// V5: direct operator SQL projection is checked after refusal and re-derived from typed authority.
+#[test]
+fn typed_rebuild_rederives_a_direct_operator_finalization_without_a_native_seal() {
+    let mut typed = Typed::open();
+    typed.provision(0x64, "PENDINGL9");
+    typed
+        .state()
+        .assign_tape_pool([0x64; 16], 1, Some("archive"))
+        .unwrap();
+    let mut authoritative = typed.tape(0x64);
+    authoritative.updated_at_utc.clear();
+    assert!(!typed.snapshot(0x64).tape_summary().sealed);
+    let input = |progress, outcome| TerminalFinalizationProjectionInput {
+        tape_uuid: [0x64; 16],
+        trigger: TerminalFinalizationTrigger::OperatorCloseOut,
+        operation_id: Some(Uuid::from_u128(0xFA11)),
+        progress,
+        edition_digest: [0xED; 32],
+        layout_digest: [0x1A; 32],
+        outcome,
+        updated_at_utc: Some("2026-08-09T00:00:00Z".into()),
+    };
+    let mut progress = TerminalFinalizationProgress::BeforeReplicaA;
+    loop {
+        let outcome = if progress == TerminalFinalizationProgress::AfterReplicaC {
+            TerminalFinalizationOutcome::Finalized
+        } else {
+            TerminalFinalizationOutcome::InProgress
+        };
+        typed
+            .state()
+            .write_handle()
+            .project_terminal_finalization(input(progress, outcome))
+            .unwrap();
+        match progress.successor() {
+            Some(next) => progress = next,
+            None => break,
+        }
+    }
+    let sealed = typed.tape(0x64);
+    assert_eq!(sealed.state, "sealed");
+    assert_eq!(
+        sealed.terminal_finalization.as_ref().unwrap().operation_id,
+        Some(Uuid::from_u128(0xFA11))
+    );
+    typed
+        .state()
+        .write_handle()
+        .project_terminal_finalization(input(
+            TerminalFinalizationProgress::AfterReplicaB,
+            TerminalFinalizationOutcome::InProgress,
+        ))
+        .unwrap_err();
+    assert_eq!(
+        typed.tape(0x64),
+        sealed,
+        "V5: refused regression leaves the stored row unchanged"
+    );
+    typed.step(1);
+    let mut rebuilt = typed.tape(0x64);
+    assert_eq!(
+        rebuilt.terminal_finalization, None,
+        "V5: no native seal backs the operator projection"
+    );
+    rebuilt.updated_at_utc.clear();
+    assert_eq!(
+        rebuilt, authoritative,
+        "V5: all fields re-derived from library authority"
+    );
+}
+
+/// The base snapshot's four whole tables, with tape identity and deterministic ordering in every query.
+fn global_catalog_rows(path: &std::path::Path) -> Vec<String> {
+    let connection = Connection::open(path).unwrap();
+    let mut rows = Vec::new();
+    for (table, sql) in [
+        ("tapes", "select tape_uuid, state, last_committed_tape_file from tapes order by tape_uuid"),
+        ("tape_files", "select tape_uuid, tape_file_number, kind, block_count, object_id from tape_files order by tape_uuid, tape_file_number"),
+        ("object_instances", "select object_id, tape_uuid, tape_file_number, status from object_instances order by object_id, tape_uuid, tape_file_number"),
+        ("catalog_units", "select unit_id, tape_uuid, origin_kind, format_id, native_object_id from catalog_units order by unit_id"),
+    ] {
+        let mut statement = connection.prepare(sql).unwrap();
+        let width = statement.column_count();
+        let mut result = statement.query([]).unwrap();
+        while let Some(row) = result.next().unwrap() {
+            let values: Vec<rusqlite::types::Value> = (0..width).map(|i| row.get(i).unwrap()).collect();
+            rows.push(format!("{table}|{values:?}"));
+        }
+    }
+    rows
+}
+
+/// V6: the explicit offline typed rebuild, before startup, reproduces the four global tables after a wipe.
+#[test]
+fn explicit_typed_rebuild_of_wiped_catalogue_matches_all_four_tables() {
+    let mut typed = Typed::open();
+    typed.provision(0xa3, "B1003L9");
+    typed.sealed_log(0xa3);
+    let sqlite = typed.state().paths().sqlite_path.clone();
+    let live = global_catalog_rows(&sqlite);
+    assert_eq!(live.len(), 12);
+    typed.handle = None;
+    // The entire SQLite directory includes the database and any WAL/SHM sidecars.
+    std::fs::remove_dir_all(sqlite.parent().unwrap()).unwrap();
+    assert!(!sqlite.exists());
+    let report = StateHandle::rebuild_projection_from_config_file(&typed.config).unwrap();
+    assert_eq!(
+        (
+            report.tapes_rebuilt,
+            report.tape_files_rebuilt,
+            report.object_instances_rebuilt,
+            report.journal_records_replayed
+        ),
+        (1, 9, 1, 22)
+    );
+    assert_eq!(report.audit_records_replayed, 0);
+    assert!(report.preserved_fallbacks.is_empty());
+    assert!(report.replay_divergences.is_empty());
+    assert_eq!(
+        global_catalog_rows(&sqlite),
+        live,
+        "V6: wiped explicit rebuild matches global tables"
+    );
 }
