@@ -7732,7 +7732,7 @@ fn legacy_encrypted_evidence_rebuilds_unchanged() {
 fn legacy_encrypted_finalization_resumes_to_seal() {
     // D-T1-0-1: match the capture's System actor without changing parallel tests' environment.
     const CHILD: &str = "REM_TEST_LEGACY_ENCRYPTED_FINALIZATION_CHILD";
-    if std::env::var_os(CHILD).is_none() {
+    if std::env::var(CHILD).as_deref() != Ok("1") {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -7746,7 +7746,8 @@ fn legacy_encrypted_finalization_resumes_to_seal() {
             .output()
             .unwrap();
         assert!(
-            result.status.success(),
+            result.status.success()
+                && String::from_utf8_lossy(&result.stdout).contains("test result: ok. 1 passed"),
             "{} {}",
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
