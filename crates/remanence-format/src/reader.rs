@@ -2567,6 +2567,8 @@ mod tests {
                 entry.path
             );
             assert!(kept_pax_bytes(&entry.pax_records) < 1024);
+            assert!(entry.pax_records.contains_key("REMANENCE.file_id"));
+            assert!(entry.pax_records.contains_key("REMANENCE.file_sha256"));
         }
     }
 

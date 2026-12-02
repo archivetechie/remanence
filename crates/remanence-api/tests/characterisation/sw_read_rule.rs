@@ -400,6 +400,8 @@ fn sw_flip_stored_bit(fixture: &Harness, tape_file_number: u64, record: usize, b
 
 const SW_CONTENT_HASH_MISMATCH: &str =
     "read object: the bytes read do not hash to the object's content hash";
+const SW_EMPTY_FILE_ID_READ_REFUSED: &str =
+    "empty file_id read refused: this copy holds no bytes that hash to the object's content hash";
 
 /// The slices T1 asks of a stored object: inside one block, across a block boundary, and to the
 /// last byte.
@@ -576,6 +578,64 @@ async fn sw_t3_ordinary_append_reads_back_its_payload() {
             ranged.bytes() == payload[start..end],
             "parity={parity}: a range"
         );
+        sw_close_reader(&client, session).await;
+        client.state.shutdown_drive_pool().await.unwrap();
+    }
+}
+
+/// PGL-TEST-R T6, case 4: a canonical object's stored digest differs from its planted content
+/// hash, so both RPCs refuse an empty-file-id read without delivering bytes, with and without parity.
+#[tokio::test]
+async fn sw_t6_empty_file_id_case_4_is_refused_on_both_rpcs() {
+    for parity in [false, true] {
+        let fixture = Harness::new(parity);
+        let client = fixture.start().await;
+        let built = sw_build(0x5a, "sw-case-4", sw_two_members());
+        let record = sw_store_canonical(&client, &built).await;
+        let content_hash = [0x11u8; 32];
+        {
+            let connection = rusqlite::Connection::open(&fixture.config.index.sqlite_path).unwrap();
+            connection.busy_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                connection
+                    .execute(
+                        "update objects set content_hash = ?1 where object_id = ?2",
+                        rusqlite::params![content_hash.as_slice(), built.uuid.to_string()],
+                    )
+                    .unwrap(),
+                1,
+                "parity={parity}: plant exactly one object's content hash"
+            );
+        }
+        assert_eq!(
+            sw_catalogued(&client, &record)
+                .await
+                .content_sha256
+                .as_deref(),
+            Some(content_hash.as_slice()),
+            "parity={parity}: the catalogue exposes the planted content hash"
+        );
+
+        let session = sw_open_reader(&client).await;
+        for (rpc, read) in [
+            (
+                "ReadObjectRange (0, 0)",
+                sw_range(&client, &session, &record, "", 0, 0).await,
+            ),
+            ("ReadFile", sw_file(&client, &session, &record, "").await),
+        ] {
+            let what = format!("parity={parity} {rpc}");
+            let error = read
+                .error
+                .unwrap_or_else(|| panic!("{what}: case 4 must refuse the read"));
+            assert_eq!(
+                error.code(),
+                tonic::Code::FailedPrecondition,
+                "{what}: {error}"
+            );
+            assert_eq!(error.message(), SW_EMPTY_FILE_ID_READ_REFUSED, "{what}");
+            assert!(read.data.is_empty(), "{what}: a refusal delivers no bytes");
+        }
         sw_close_reader(&client, session).await;
         client.state.shutdown_drive_pool().await.unwrap();
     }
