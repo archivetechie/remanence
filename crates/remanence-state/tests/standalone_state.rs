@@ -502,6 +502,15 @@ fn assignment_replay_preserves_order_null_intent_and_projection_generation() {
             .unwrap();
         assert_eq!(assigned.pool_id.as_deref(), pool);
         assert_eq!(assigned.assignment_generation, generation + 1);
+        if pool == Some("second") {
+            for _ in 0..2 {
+                typed.reopen(Some("archive"), false);
+                let tape = typed.tape(1);
+                assert_eq!(tape.pool_id.as_deref(), Some("second"));
+                assert_eq!(tape.assignment_generation, 3);
+                assert_eq!(typed.assignment_rows(), 2);
+            }
+        }
     }
     let error = typed
         .state()
@@ -593,6 +602,20 @@ fn provision_rebind_replay_and_rebuild_keep_final_label_binding() {
         assert_eq!(new.voltag.as_deref(), Some("PEN001L9"));
         assert_eq!(new.voltag_source, Some(LabelProvenance::Operator));
     };
+    assert_binding(&typed);
+    // Retrying the original provisioning after a rebind must preserve the new holder.
+    typed
+        .state()
+        .provision_tape_with_media(
+            typed_input(1, "PEN001L9", 262144),
+            LabelProvenance::Operator,
+            Some(MediaObservation {
+                generation: LtoGen::Lto7,
+                source: GenerationSource::Measured,
+            }),
+        )
+        .unwrap();
+    assert_binding(&typed);
     for _ in 0..2 {
         typed.state().rebuild_projection_from_tape_logs().unwrap();
         assert_binding(&typed);
@@ -810,6 +833,9 @@ fn rule_clear_or_change_survives_repeated_replay_and_rebuild() {
         let cleared = typed.state().assign_tape_pool([1; 16], 2, None).unwrap();
         assert_eq!(cleared.pool_id, None);
         assert_eq!(cleared.assignment_generation, 3);
+        let tape = typed.tape(1);
+        assert_eq!(tape.pool_id, None);
+        assert_eq!(tape.assignment_generation, 3);
         assert_eq!(typed.assignment_rows(), 2);
     }
 }

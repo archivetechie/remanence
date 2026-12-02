@@ -4192,3 +4192,48 @@ fn l1b_forced_observation_memory_live_and_replay() {
         live.assert_same_state(&replay.fold);
     }
 }
+
+/// Replay decoding requires both pool-decision source and generation change;
+/// well-formed shorter maps cannot import the legacy missing-field defaults.
+#[test]
+fn assign_pool_decoder_refuses_missing_source_or_change() {
+    use crate::log_frame::Family;
+    use ciborium::value::Value;
+
+    let original = record(pool(1, 1), 3);
+    let tag = original.body.tag() as u16;
+    let mut encoded = Vec::new();
+    wire::encode(&original, &mut encoded).unwrap();
+    assert_eq!(
+        codec::LibraryFamily::decode(tag, &encoded).unwrap(),
+        original
+    );
+    let structural: Value = ciborium::from_reader(encoded.as_slice()).unwrap();
+    let mut reencoded = Vec::new();
+    ciborium::into_writer(&structural, &mut reencoded).unwrap();
+    assert_eq!(reencoded, encoded);
+
+    for (field, key) in [("source", 3), ("change", 2)] {
+        let mut shorter = structural.clone();
+        let Value::Map(record_map) = &mut shorter else {
+            panic!("production encoder must write a record map");
+        };
+        let (_, body) = record_map
+            .iter_mut()
+            .find(|(key, _)| *key == Value::Integer(1.into()))
+            .unwrap();
+        let Value::Map(body_map) = body else {
+            panic!("production encoder must write an AssignPool body map");
+        };
+        let full_length = body_map.len();
+        body_map.retain(|(candidate, _)| *candidate != Value::Integer(key.into()));
+        assert_eq!(body_map.len(), full_length - 1, "remove exactly {field}");
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&shorter, &mut bytes).unwrap();
+        assert_eq!(
+            codec::LibraryFamily::decode(tag, &bytes),
+            Err(codec::Fault::Cbor),
+            "AssignPool without {field} must be refused at decode"
+        );
+    }
+}
