@@ -1,0 +1,10 @@
+{"kind":"map_evicted","tape_uuid_hex":"d8a99f254560485191d0a1dce80d4301","write_epoch":0,"state":"uncalibrated","write_path_trust":"trusted","calibration_generation":1}
+{"kind":"media_write_fenced","tape_uuid_hex":"d8a99f254560485191d0a1dce80d4301","write_epoch":1,"state":"uncalibrated","write_path_trust":"trusted","calibration_generation":2}
+{"kind":"map_evicted","tape_uuid_hex":"d8a99f254560485191d0a1dce80d4301","write_epoch":1,"state":"uncalibrated","write_path_trust":"trusted","calibration_generation":3}
+{"kind":"media_write_fenced","tape_uuid_hex":"d8a99f254560485191d0a1dce80d4301","write_epoch":2,"state":"uncalibrated","write_path_trust":"trusted","calibration_generation":4}
+{"kind":"map_evicted","tape_uuid_hex":"d8a99f254560485191d0a1dce80d4301","write_epoch":2,"state":"uncalibrated","write_path_trust":"trusted","calibration_generation":5}
+{"kind":"media_write_fenced","tape_uuid_hex":"d8a99f254560485191d0a1dce80d4301","write_epoch":3,"state":"uncalibrated","write_path_trust":"trusted","calibration_generation":6}
+{"kind":"map_evicted","tape_uuid_hex":"d8a99f254560485191d0a1dce80d4301","write_epoch":3,"state":"uncalibrated","write_path_trust":"trusted","calibration_generation":7}
+{"kind":"media_write_fenced","tape_uuid_hex":"d8a99f254560485191d0a1dce80d4301","write_epoch":4,"state":"uncalibrated","write_path_trust":"trusted","calibration_generation":8}
+{"kind":"map_evicted","tape_uuid_hex":"d8a99f254560485191d0a1dce80d4301","write_epoch":4,"state":"uncalibrated","write_path_trust":"trusted","calibration_generation":9}
+{"kind":"media_write_fenced","tape_uuid_hex":"d8a99f254560485191d0a1dce80d4301","write_epoch":5,"state":"uncalibrated","write_path_trust":"trusted","calibration_generation":10}

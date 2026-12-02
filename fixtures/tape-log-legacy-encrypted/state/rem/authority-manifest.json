@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "state_root": "@ROOT@/state/rem",
+  "tape_root": "@ROOT@/state/rem/journals/tapes",
+  "library_root": "@ROOT@/state/rem/audit",
+  "tape_format": 2,
+  "library_format": 1,
+  "library_uuid": [
+    149,
+    101,
+    25,
+    250,
+    168,
+    245,
+    77,
+    166,
+    153,
+    96,
+    228,
+    69,
+    249,
+    103,
+    185,
+    196
+  ]
+}

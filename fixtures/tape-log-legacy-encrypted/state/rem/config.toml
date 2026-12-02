@@ -1,0 +1,24 @@
+[audit]
+dir = "@ROOT@/state/rem/audit"
+fsync = true
+
+[cache]
+tape_catalog_dir = "@ROOT@/state/rem/cache/tapes"
+
+[daemon]
+default_idle_timeout_seconds = 1800
+state_dir = "@ROOT@/state/rem"
+
+[index]
+sqlite_path = "@ROOT@/state/rem/index/rem-state.sqlite"
+
+[journal]
+dir = "@ROOT@/state/rem/journals"
+
+[[tape_pools]]
+id = "default"
+scheme = "none"
+
+[[tape_pools]]
+id = "unused"
+scheme = "none"

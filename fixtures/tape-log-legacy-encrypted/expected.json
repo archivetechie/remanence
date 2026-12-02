@@ -1,0 +1,24 @@
+{
+  "tape_uuid": "d8a99f25-4560-4851-91d0-a1dce80d4301",
+  "objects": [
+    {
+      "object_id": "a0006c3f-b8b0-431f-9282-2b7f58db6b2c",
+      "representation": "encrypted"
+    },
+    {
+      "object_id": "e115d584-e3f5-4011-8fe2-a51becfbc3c1",
+      "representation": "encrypted"
+    },
+    {
+      "object_id": "f25914bd-7786-4c82-a029-d22a6b3b59ad",
+      "representation": "plaintext"
+    }
+  ],
+  "intent": {
+    "edition_digest": "833ef032a29c3f662dc98a9f077e4e05cb4b4f0d9a0198ebe874318fe1863cf1",
+    "edition_id": "a5a932bb-335c-4e21-9641-915d445a279c",
+    "edition_sequence": 4,
+    "writer_version": "remanence/0.3.0-dev (v0.1.0-734-gf4940717)"
+  },
+  "operation_id": "31a08058-3b86-4135-9c0e-6345dd38c985"
+}
