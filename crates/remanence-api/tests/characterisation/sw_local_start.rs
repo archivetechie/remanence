@@ -552,6 +552,7 @@ async fn local_close_prefix(client: &Client, fixture: &Harness, session: &pb::Wr
 }
 
 /// T3's observer samples the model only after a single-record WRITE completed.
+/// After mutating Y, count only later blocks containing its distinctive payload.
 fn local_observe(
     fixture: &Harness,
     object: &LocalObject,
@@ -563,7 +564,12 @@ fn local_observe(
     let first = object.bytes[..LOCAL_BLOCK].to_vec();
     fixture.injection.lock().unwrap().post_write = Some(Box::new(move |cdb, bytes| {
         let mut observed = result.lock().unwrap();
-        if observed.0.is_some() {
+        if observed.0.is_some()
+            && mutation.is_some()
+            && bytes
+                .windows(64)
+                .any(|run| run.iter().all(|byte| *byte == 0x6d))
+        {
             observed.1 += 1;
         }
         if bytes == first && observed.0.is_none() {
@@ -620,7 +626,7 @@ async fn local_tail_trial(
         let observed = *observation.lock().unwrap();
         failed_index = observed.0;
         assert!(failed_index.is_some(), "Y had its first data WRITE");
-        assert!(observed.1 > 0, "Y had a WRITE after mutation");
+        assert!(observed.1 > 0, "Y had a later Y data block after mutation");
         let changed = std::fs::read(&yp).unwrap();
         let expected = format!(
             "content SHA-256 mismatch: expected {}, actual {}",
@@ -633,7 +639,7 @@ async fn local_tail_trial(
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
         );
-        println!("T3 parity={parity} mode={mode} Y index={failed_index:?}, after-change WRITEs={}, refusal={error}", observed.1);
+        println!("T3 parity={parity} mode={mode} Y index={failed_index:?}, later Y data blocks after mutation={}, refusal={error}", observed.1);
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
         assert_eq!(error.message(), expected);
         let absent = pb::catalog_client::CatalogClient::new(client.channel.clone())
@@ -1446,4 +1452,306 @@ async fn t4_local_admission_refusal_table_both_tape_kinds() {
             client.state.shutdown_drive_pool().await.unwrap();
         }
     }
+}
+
+/// FR1: a stable skipped-padding mismatch must retain the original owner's batch.
+/// The wrong-declaration control exercises the existing nonparity fallback separately.
+async fn fr1_admission_owner_trial(parity: bool, wrong_declaration: bool) {
+    use pb::append_object_message::Payload;
+    let mut fixture = local_harness(parity);
+    fixture.config.tape_io.write_batch_blocks = 1;
+    fixture.config.tape_io.staging_ring_buffers = 2;
+    let prior = local_object(0xf1, "fr1-prior", 2, 0x41);
+    let current = local_object(0xf2, "fr1-refused", 17, 0x6d);
+    assert!(current.bytes.len() >= 16 * LOCAL_BLOCK);
+    let prior_path = local_materialize(&fixture, &prior);
+    let path = local_materialize(&fixture, &current);
+    let parse = |path: &std::path::Path| {
+        let mut source = remanence_library::FileBlockSource::open(path, LOCAL_BLOCK).unwrap();
+        remanence_format::read_rem_tar_object(
+            &mut source,
+            LOCAL_BLOCK,
+            (current.bytes.len() / LOCAL_BLOCK) as u64,
+        )
+        .unwrap()
+    };
+    let parsed = parse(&path);
+    let entry = parsed.entry(current.members[0].path).unwrap();
+    let padding = (entry.data_offset + entry.size_bytes) as usize;
+    assert_ne!(entry.size_bytes % 512, 0);
+    assert_eq!(current.bytes[padding], 0);
+    let mut changed = current.bytes.clone();
+    if !wrong_declaration {
+        changed[padding] = 0x75;
+        std::fs::write(&path, &changed).unwrap();
+        assert_eq!(
+            parse(&path),
+            parsed,
+            "parser discards only inter-member padding"
+        );
+        let regenerated = local_build(
+            0xf2,
+            current.caller,
+            vec![LocalMember {
+                path: current.members[0].path,
+                file_id: current.members[0].file_id,
+                data: parse(&path)
+                    .entry(current.members[0].path)
+                    .unwrap()
+                    .data
+                    .clone(),
+            }],
+        );
+        assert_eq!(
+            regenerated.bytes, current.bytes,
+            "regenerated domain matches declaration"
+        );
+        assert_ne!(Sha256::digest(&changed), Sha256::digest(&current.bytes));
+    }
+    let client = fixture.start().await;
+    let session = client.open().await;
+    let pending = local_append(&client, &session, &prior, &prior_path)
+        .await
+        .unwrap();
+    let original = pending.append_commit_info.as_ref().unwrap();
+    assert_eq!(original.durability, pb::AppendDurability::Written as i32);
+    let mut messages = local_messages(&session, &current, &path);
+    if wrong_declaration {
+        let Some(Payload::CanonicalLocalStart(start)) = &mut messages[0].payload else {
+            unreachable!()
+        };
+        start.expected_plaintext_digest.as_mut().unwrap().value = vec![0; 32];
+        let Some(Payload::Finish(finish)) = &mut messages[1].payload else {
+            unreachable!()
+        };
+        finish.expected_content_digest.as_mut().unwrap().value = vec![0; 32];
+    }
+    let snapshot = local_snapshot(&path);
+    let before = local_write_count(&fixture);
+    let reply = local_send(&client, messages).await;
+    let delta = local_write_count(&fixture) - before;
+    let after = local_snapshot(&path);
+    let spool_entries = std::fs::read_dir(fixture.root.join("spool"))
+        .unwrap()
+        .count();
+    let observed = client
+        .writer()
+        .get_write_session(pb::GetWriteSessionRequest {
+            session_id: session.session_id.clone(),
+        })
+        .await
+        .map(tonic::Response::into_inner);
+    // Collect both outcomes before asserting: a broken owner must not hide the batch loss.
+    let replay = local_append(&client, &session, &prior, &prior_path).await;
+    let checkpoint = client
+        .writer()
+        .checkpoint_session(pb::CheckpointSessionRequest {
+            session_id: session.session_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .map(tonic::Response::into_inner);
+    let absent = pb::catalog_client::CatalogClient::new(client.channel.clone())
+        .get_object(pb::GetObjectRequest {
+            pool_id: String::new(),
+            key: Some(pb::get_object_request::Key::ObjectId(
+                current.uuid.as_bytes().to_vec(),
+            )),
+        })
+        .await;
+    println!("FR1 OWNER parity={parity} wrong_declaration={wrong_declaration} WRITE_delta={delta} reply={reply:?} session={observed:?} original={original:?} replay={replay:?} checkpoint={checkpoint:?} spool_entries={spool_entries} source_unchanged={} catalog={absent:?}", after == snapshot);
+    // Opt-in baseline/mutation witness still proceeds to the acceptance assertion below.
+    if std::env::var_os("REM_FR1_REQUIRE_WRITE").is_some() {
+        assert!(
+            delta > 0,
+            "FR1 base/mutation must observe a transport WRITE"
+        );
+    }
+    let error = reply.unwrap_err();
+    assert_eq!(
+        delta, 0,
+        "fresh admission refuses before the object's first WRITE"
+    );
+    assert_eq!(after, snapshot);
+    assert_eq!(spool_entries, 0);
+    assert_eq!(absent.unwrap_err().code(), tonic::Code::NotFound);
+    let observed = observed.unwrap();
+    if wrong_declaration {
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert_eq!(error.message(), format!("checkpoint batch {} failed while appending {}; re-send all 1 prior WRITTEN objects and the current object: invalid pool write input: canonical plaintext REM bytes differ from the deterministic writer output", uuid::Uuid::from_slice(&original.batch_id).unwrap(), current.caller));
+        assert_eq!(
+            observed.state,
+            pb::write_session::State::WriteSessionStateAborted as i32
+        );
+        assert!(
+            replay.is_err(),
+            "original session cannot replay a taken batch"
+        );
+        assert!(
+            checkpoint.is_err(),
+            "original session cannot checkpoint a taken batch"
+        );
+    } else {
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            error.message(),
+            format!(
+                "content SHA-256 mismatch: expected {}, actual {}",
+                Sha256::digest(&current.bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+                Sha256::digest(&changed)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            )
+        );
+        assert_eq!(
+            observed.state,
+            pb::write_session::State::WriteSessionStateOpen as i32
+        );
+        let replay = replay.unwrap();
+        let replay_info = replay.append_commit_info.as_ref().unwrap();
+        assert_eq!(replay_info.durability, pb::AppendDurability::Written as i32);
+        assert_eq!(replay_info.batch_id, original.batch_id);
+        assert_eq!(
+            replay_info.provisional_ordinal,
+            original.provisional_ordinal
+        );
+        let checkpoint = checkpoint.unwrap();
+        assert_eq!(checkpoint.committed_objects.len(), 1);
+        let record = &checkpoint.committed_objects[0];
+        assert_eq!(record.object_id, prior.uuid.as_bytes());
+        assert_eq!(
+            record.append_commit_info.as_ref().unwrap().durability,
+            pb::AppendDurability::Checkpointed as i32
+        );
+        client.close(&session).await;
+        local_read_back(&client, &prior, record).await;
+    }
+    client.state.shutdown_drive_pool().await.unwrap();
+}
+
+#[tokio::test]
+async fn t4_fr1_raw_admission_owner_nonparity() {
+    fr1_admission_owner_trial(false, false).await;
+}
+#[tokio::test]
+async fn t4_fr1_raw_admission_owner_parity() {
+    fr1_admission_owner_trial(true, false).await;
+}
+#[tokio::test]
+async fn t4_fr1_wrong_declaration_keeps_legacy_fallback() {
+    fr1_admission_owner_trial(false, true).await;
+}
+
+/// Preserve the literal wire suffix through Finish, before the held-handle open.
+async fn fr1_directory_suffix(suffix: &str) {
+    use pb::append_object_message::Payload;
+    let fixture = local_harness(false);
+    let object = local_object(0xf3, "fr1-suffix", 1, 0x73);
+    let path = local_materialize(&fixture, &object);
+    let client = fixture.start().await;
+    let session = client.open().await;
+    let snapshot = local_snapshot(&path);
+    let spelling = format!("{}{suffix}", path.display());
+    let mut messages = local_messages(&session, &object, &path);
+    let Some(Payload::CanonicalLocalStart(start)) = &mut messages[0].payload else {
+        unreachable!()
+    };
+    start.local_source_path = spelling.clone();
+    let before = local_write_count(&fixture);
+    let reply = local_send(&client, messages).await;
+    let delta = local_write_count(&fixture) - before;
+    println!("FR1 suffix={suffix:?} reply={reply:?} WRITE_delta={delta}");
+    let error = reply.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        error.message(),
+        format!(
+            "cannot open local_source_path {spelling} beneath {} without following links: {}",
+            fixture.config.daemon.local_source_roots[0].display(),
+            std::io::Error::from_raw_os_error(libc::ENOTDIR)
+        )
+    );
+    assert_eq!(delta, 0);
+    assert_eq!(local_snapshot(&path), snapshot);
+    local_assert_source(&fixture, &path, &object.bytes);
+    local_append(&client, &session, &object, &path)
+        .await
+        .unwrap();
+    local_checkpoint(&client, &session, &object).await;
+    client.close(&session).await;
+    client.state.shutdown_drive_pool().await.unwrap();
+}
+#[tokio::test]
+async fn t4_fr1_terminal_slash() {
+    fr1_directory_suffix("/").await;
+}
+#[tokio::test]
+async fn t4_fr1_terminal_slash_dot() {
+    fr1_directory_suffix("/.").await;
+}
+
+/// A test-only observation filter leaves real transport WRITEs untouched.
+/// Structural observations cannot count as a later Y payload observation.
+#[tokio::test]
+async fn t3_fr1_counter_excludes_structural_observations() {
+    let mut fixture = local_harness(false);
+    fixture.config.tape_io.write_batch_blocks = 1;
+    fixture.config.tape_io.staging_ring_buffers = 2;
+    let prefix = local_object(0xf4, "fr1-counter-prefix", 2, 0x61);
+    let y = local_object(0xf5, "fr1-counter-y", 17, 0x6d);
+    let pp = local_materialize(&fixture, &prefix);
+    let yp = local_materialize(&fixture, &y);
+    let structural = Arc::new(Mutex::new(None));
+    let captured = Arc::clone(&structural);
+    fixture.injection.lock().unwrap().post_write = Some(Box::new(move |cdb, bytes| {
+        if !bytes.windows(64).any(|run| run.iter().all(|b| *b == 0x6d)) {
+            *captured.lock().unwrap() = Some((cdb.to_vec(), bytes.to_vec()));
+        }
+    }));
+    let client = fixture.start().await;
+    let session = client.open().await;
+    local_append(&client, &session, &prefix, &pp).await.unwrap();
+    local_checkpoint(&client, &session, &prefix).await;
+    local_close_prefix(&client, &fixture, &session).await;
+    let observation = local_observe(&fixture, &y, Some(yp.clone()));
+    let mut callback = fixture.injection.lock().unwrap().post_write.take().unwrap();
+    let first = y.bytes[..LOCAL_BLOCK].to_vec();
+    let forwarded = Arc::new(Mutex::new(0usize));
+    let count = Arc::clone(&forwarded);
+    fixture.injection.lock().unwrap().post_write = Some(Box::new(move |cdb, bytes| {
+        let is_y = bytes.windows(64).any(|run| run.iter().all(|b| *b == 0x6d));
+        if bytes == first || !is_y {
+            if !is_y {
+                *count.lock().unwrap() += 1;
+            }
+            callback(cdb, bytes);
+        }
+    }));
+    let session = client.open().await;
+    let reply = local_append(&client, &session, &y, &yp).await;
+    // Replay a captured completed non-Y block through the same installed callback.
+    let (cdb, bytes) = structural.lock().unwrap().take().unwrap();
+    fixture
+        .injection
+        .lock()
+        .unwrap()
+        .post_write
+        .as_mut()
+        .unwrap()(&cdb, &bytes);
+    let observed = *observation.lock().unwrap();
+    let forwarded = *forwarded.lock().unwrap();
+    println!("FR1 counter observed={observed:?} non_Y_forwarded={forwarded} reply={reply:?}");
+    assert!(reply.is_err());
+    assert!(observed.0.is_some());
+    assert!(forwarded > 0);
+    assert_eq!(
+        observed.1, 0,
+        "non-Y observations never count as later Y data"
+    );
+    fixture.injection.lock().unwrap().post_write = None;
+    client.state.shutdown_drive_pool().await.unwrap();
 }

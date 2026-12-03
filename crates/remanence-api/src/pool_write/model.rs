@@ -882,6 +882,14 @@ pub enum PoolWriteError {
         /// Actual prepared payload SHA-256 as lowercase hex.
         actual: String,
     },
+    /// Returned only by fresh canonical admission, before any WRITE for the object.
+    #[error("content SHA-256 mismatch: expected {expected}, actual {actual}")]
+    AdmissionContentMismatch {
+        /// Declared SHA-256 as lowercase hex.
+        expected: String,
+        /// Raw admission SHA-256 as lowercase hex, including all padding.
+        actual: String,
+    },
     /// A caller-object replay found the key bound to different content.
     #[error(
         "caller_object_id replay conflict in pool {pool_id}: caller_object_id={caller_object_id:?}, existing content_sha256={existing_content_sha256}, requested content_sha256={requested_content_sha256}"

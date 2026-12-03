@@ -38,16 +38,25 @@ impl LocalSourceRoots {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::MetadataExt;
-            let (spool_path, spool_handle) = resolve_future_spool(spool_dir).map_err(|error| {
-                startup_error(
-                    &roots[0],
-                    spool_dir,
-                    format!("cannot resolve the spool's path: {error}"),
-                )
-            })?;
+            let (spool_path, spool_handle, spool_exists) = resolve_future_spool(spool_dir)
+                .map_err(|error| {
+                    startup_error(
+                        &roots[0],
+                        spool_dir,
+                        format!("cannot resolve the spool's path: {error}"),
+                    )
+                })?;
             let mut checked = Self::default();
+            let mut checked_ancestries: Vec<Vec<(u64, u64)>> = Vec::new();
+            let mut spool_ancestry = None;
             for root in roots {
                 let fail = |reason| startup_error(root, spool_dir, reason);
+                if !root.is_absolute() {
+                    return Err(fail(format!(
+                        "daemon.local_source_roots must be an absolute path: {}",
+                        root.display()
+                    )));
+                }
                 let handle = open_directory(root).map_err(|error| {
                     fail(if error.raw_os_error() == Some(libc::ENOTDIR) {
                         "not a directory".to_owned()
@@ -84,6 +93,31 @@ impl LocalSourceRoots {
                 if !same_mount(identity(&handle)?, identity(&spool_handle)?) {
                     return Err(fail("not on the spool's mount".to_owned()));
                 }
+                // Spellings and mount refusals retain precedence. Identity only
+                // decides overlaps between endpoints admitted on the same mount.
+                let root_ancestry = directory_ancestry(&handle)
+                    .map_err(|error| fail(format!("cannot resolve its path: {error}")))?;
+                if spool_ancestry.is_none() {
+                    spool_ancestry = Some(directory_ancestry(&spool_handle).map_err(|error| {
+                        fail(format!("cannot resolve the spool's path: {error}"))
+                    })?);
+                }
+                if directory_endpoints_overlap(
+                    &root_ancestry,
+                    spool_ancestry.as_ref().expect("spool ancestry resolved"),
+                    spool_exists,
+                ) {
+                    return Err(fail("overlaps the spool".to_owned()));
+                }
+                for (other, ancestry) in checked.roots.iter().zip(&checked_ancestries) {
+                    if directory_endpoints_overlap(&root_ancestry, ancestry, true) {
+                        return Err(fail(format!(
+                            "overlaps the local source root {}",
+                            other.configured.display()
+                        )));
+                    }
+                }
+                checked_ancestries.push(root_ancestry);
                 checked.roots.push(Root {
                     configured: root.clone(),
                     canonical,
@@ -138,10 +172,63 @@ fn mount_id(file: &std::fs::File) -> std::io::Result<u64> {
         .ok_or_else(|| std::io::Error::other("mount id not reported"))
 }
 
+/// Walk handles to the namespace root, retaining only device/inode pairs.
+/// Mount identity participates in termination: a bind endpoint can share its
+/// parent's inode without being the end of the actual traversal context.
+#[cfg(target_os = "linux")]
+fn directory_ancestry(directory: &std::fs::File) -> std::io::Result<Vec<(u64, u64)>> {
+    use std::os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::MetadataExt,
+    };
+    let context = |file: &std::fs::File| -> std::io::Result<_> {
+        let metadata = file.metadata()?;
+        Ok((metadata.dev(), metadata.ino(), mount_id(file)?))
+    };
+    let mut current = directory.try_clone()?;
+    let mut identity = context(&current)?;
+    let mut ancestry = Vec::new();
+    loop {
+        ancestry.push((identity.0, identity.1));
+        // SAFETY: current is held through openat; the static parent path is
+        // NUL-terminated. Success transfers this new descriptor to one File.
+        let fd = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                c"..".as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: successful openat returns an owned descriptor.
+        let parent = unsafe { std::fs::File::from_raw_fd(fd) };
+        let parent_identity = context(&parent)?;
+        if identity == parent_identity {
+            break;
+        }
+        current = parent;
+        identity = parent_identity;
+    }
+    Ok(ancestry)
+}
+
+/// Test endpoints against inclusive ancestry, never all ancestors against each
+/// other: siblings share ancestors. An absent spool cannot contain an existing root.
+#[cfg(target_os = "linux")]
+fn directory_endpoints_overlap(
+    root: &[(u64, u64)],
+    spool: &[(u64, u64)],
+    spool_exists: bool,
+) -> bool {
+    spool.contains(&root[0]) || (spool_exists && root.contains(&spool[0]))
+}
+
 /// Resolve existing components, then retain the directory above an absent suffix.
 /// Resolving each existing symlink matters even when the spool itself is absent.
 #[cfg(target_os = "linux")]
-fn resolve_future_spool(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+fn resolve_future_spool(path: &Path) -> std::io::Result<(PathBuf, std::fs::File, bool)> {
     use std::path::Component;
     if !path.is_absolute() {
         return Err(std::io::Error::new(
@@ -177,11 +264,12 @@ fn resolve_future_spool(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)
             Err(error) => return Err(error),
         }
     }
+    let exists = parent_handle.is_none();
     let handle = match parent_handle {
         Some(handle) => handle,
         None => open_directory(&resolved)?,
     };
-    Ok((resolved, handle))
+    Ok((resolved, handle, exists))
 }
 
 impl LocalSourceRoots {
@@ -326,11 +414,15 @@ fn open_beneath(root: &Root, path: &str) -> Result<std::fs::File, tonic::Status>
             root.configured.display()
         ))
     };
-    let current = std::fs::metadata(&root.configured).map_err(|_| replaced())?;
-    let held = root.handle.metadata().map_err(|_| replaced())?;
-    if (current.dev(), current.ino()) != (held.dev(), held.ino()) {
-        return Err(replaced());
-    }
+    let revalidate = || {
+        let current = std::fs::metadata(&root.configured).map_err(|_| replaced())?;
+        let held = root.handle.metadata().map_err(|_| replaced())?;
+        if (current.dev(), current.ino()) != (held.dev(), held.ino()) {
+            return Err(replaced());
+        }
+        Ok(())
+    };
+    revalidate()?;
     let relative = Path::new(path)
         .strip_prefix(&root.configured)
         .expect("the resolver selected this root by whole components");
@@ -349,26 +441,37 @@ fn open_beneath(root: &Root, path: &str) -> Result<std::fs::File, tonic::Status>
     // SAFETY: all-zero is a valid open_how; set supported fields, leaving mode zero.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
-    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
-    // SAFETY: root fd remains held; the path and initialized how live through the syscall.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            root.handle.as_raw_fd(),
-            relative.as_ptr(),
-            &how,
-            std::mem::size_of::<libc::open_how>(),
-        )
-    };
-    if fd < 0 {
-        return Err(open_error(
-            path,
-            &root.configured,
-            std::io::Error::last_os_error(),
-        ));
+    // Path::components strips these suffixes; retain the wire's directory
+    // requirement in the same constrained open, including repeated slashes.
+    if path.ends_with('/') || path.ends_with("/.") {
+        how.flags |= libc::O_DIRECTORY as u64;
     }
-    // SAFETY: successful openat2 returned a new descriptor owned only by this File.
-    Ok(unsafe { std::fs::File::from_raw_fd(fd as std::os::fd::RawFd) })
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
+    for attempt in 0..4 {
+        if attempt != 0 {
+            revalidate()?;
+        }
+        // SAFETY: root fd remains held; path and initialized how live through
+        // every syscall. Retry arguments are identical after revalidation.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                root.handle.as_raw_fd(),
+                relative.as_ptr(),
+                &how,
+                std::mem::size_of::<libc::open_how>(),
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: successful openat2 returned one newly owned descriptor.
+            return Ok(unsafe { std::fs::File::from_raw_fd(fd as std::os::fd::RawFd) });
+        }
+        let error = std::io::Error::last_os_error();
+        if attempt == 3 || !matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) {
+            return Err(open_error(path, &root.configured, error));
+        }
+    }
+    unreachable!("fourth open either succeeds or returns its error")
 }
 
 /// Own only the daemon's new name, from successful linkat until append_finish takes it.
@@ -520,5 +623,113 @@ mod tests {
         assert!(!same_mount((7, None), (7, Some(11))));
         assert!(!same_mount((7, None), (7, None)));
         assert!(!same_mount((8, Some(11)), (7, Some(11))));
+    }
+    /// FR1 direct callers must receive the configuration validator's absolute-root rule.
+    #[test]
+    fn local_source_fr1_direct_relative_root() {
+        let cwd = std::env::current_dir().unwrap();
+        let temp = tempfile::Builder::new()
+            .prefix("fr1-relative-")
+            .tempdir_in(&cwd)
+            .unwrap();
+        let root = temp.path().join("source");
+        let spool = temp.path().join("spool");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&spool).unwrap();
+        LocalSourceRoots::open_and_check(std::slice::from_ref(&root), &spool).unwrap();
+        let relative = root.strip_prefix(&cwd).unwrap().to_path_buf();
+        assert!(relative.is_dir());
+        let result = LocalSourceRoots::open_and_check(std::slice::from_ref(&relative), &spool);
+        println!("FR1 direct relative root: {result:?}");
+        assert_eq!(
+            result.unwrap_err(),
+            startup_error(
+                &relative,
+                &spool,
+                format!(
+                    "daemon.local_source_roots must be an absolute path: {}",
+                    relative.display()
+                )
+            )
+        );
+    }
+
+    /// FR1's alias row is isolated so spelling predicates can be neutralized alone.
+    #[test]
+    fn local_source_fr1_alias_identity() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source");
+        let alias = temp.path().join("alias");
+        std::fs::create_dir(&root).unwrap();
+        symlink(temp.path(), &alias).unwrap();
+        let spool = alias.join("source");
+        assert!(!paths_overlap(&root, &spool));
+        let a = open_directory(&root).unwrap().metadata().unwrap();
+        let b = open_directory(&spool).unwrap().metadata().unwrap();
+        assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
+        println!("FR1 alias endpoints root=({}, {}) spool=({}, {}); symlink ancestor, resolved spellings normally match", a.dev(), a.ino(), b.dev(), b.ino());
+        let result = LocalSourceRoots::open_and_check(std::slice::from_ref(&root), &spool);
+        println!("FR1 alias decision={result:?}");
+        assert_eq!(
+            result.unwrap_err(),
+            startup_error(&root, &spool, "overlaps the spool")
+        );
+    }
+    /// Actual aliased handles at the private identity boundary, with independent
+    /// disjoint spelling inputs, cover both containment directions and siblings.
+    #[test]
+    fn local_source_fr1_ancestry_decision() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let child = root.join("child");
+        let sibling = temp.path().join("sibling");
+        let alias = temp.path().join("alias");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        symlink(&root, &alias).unwrap();
+        let chain = |path: &Path| directory_ancestry(&open_directory(path).unwrap()).unwrap();
+        let a = chain(&root);
+        let b = chain(&alias);
+        let c = chain(&child);
+        let d = chain(&sibling);
+        assert_eq!(a[0], b[0]);
+        assert!(c.contains(&a[0]));
+        assert!(!paths_overlap(
+            Path::new("/controlled-left"),
+            Path::new("/controlled-right")
+        ));
+        println!("FR1 ancestry root={a:?} alias={b:?} child={c:?} sibling={d:?}");
+        assert!(directory_endpoints_overlap(&a, &b, true), "equal aliases");
+        assert!(
+            directory_endpoints_overlap(&a, &c, true),
+            "root contains spool"
+        );
+        assert!(
+            directory_endpoints_overlap(&c, &a, true),
+            "spool contains root"
+        );
+        assert!(
+            directory_endpoints_overlap(&a, &b, false),
+            "root contains future spool"
+        );
+        assert!(
+            directory_endpoints_overlap(&a, &c, false),
+            "root above existing spool parent"
+        );
+        assert!(
+            !directory_endpoints_overlap(&c, &a, false),
+            "absent spool and existing root siblings"
+        );
+        assert!(
+            !directory_endpoints_overlap(&a, &d, true),
+            "shared ancestors are insufficient"
+        );
+        let (_, future_parent, exists) =
+            resolve_future_spool(&alias.join("missing/spool")).unwrap();
+        assert!(!exists);
+        assert_eq!(directory_ancestry(&future_parent).unwrap(), a);
+        assert!(!root.join("missing").exists());
     }
 }

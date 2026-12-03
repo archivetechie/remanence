@@ -1066,6 +1066,98 @@ mod tests {
             &root,
             &format!("cannot resolve the spool's path: {error}"),
         );
+        // FR1: a symlinked ancestor gives the spool a second spelling. These
+        // production calls preserve full diagnostics and every fixture endpoint.
+        {
+            use std::os::unix::fs::MetadataExt;
+            let tree = base.join("fr1-tree");
+            let nested = tree.join("nested");
+            std::fs::create_dir_all(&nested).unwrap();
+            let alias = base.join("fr1-alias");
+            symlink(&tree, &alias).unwrap();
+            let sentinel = tree.join("spool-11234567-89ab-cdef-0123-456789abcdef.bin");
+            std::fs::write(&sentinel, b"FR1 caller sentinel").unwrap();
+            std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o750)).unwrap();
+            let identity = |path: &Path| {
+                let m = std::fs::metadata(path).unwrap();
+                (m.dev(), m.ino())
+            };
+            let snapshot = || {
+                let m = std::fs::metadata(&tree).unwrap();
+                let mut entries = std::fs::read_dir(&tree)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect::<Vec<_>>();
+                entries.sort();
+                (
+                    identity(&tree),
+                    identity(&sentinel),
+                    m.mode(),
+                    entries,
+                    std::fs::read(&sentinel).unwrap(),
+                )
+            };
+            assert_eq!(identity(&tree), identity(&alias));
+            assert_eq!(identity(&tree), identity(&alias.join("nested/..")));
+            let before = snapshot();
+            for (root, spool) in [
+                (tree.clone(), alias.clone()),
+                (tree.clone(), alias.join("nested")),
+                (nested.clone(), alias.clone()),
+                (tree.clone(), alias.join("missing/spool")),
+            ] {
+                println!(
+                    "FR1 T5 root={} spool={} root_identity={:?} existing_spool_identity={:?}",
+                    root.display(),
+                    spool.display(),
+                    identity(&root),
+                    std::fs::metadata(&spool).ok().map(|m| (m.dev(), m.ino()))
+                );
+                refuse(
+                    std::slice::from_ref(&root),
+                    &spool,
+                    &root,
+                    "overlaps the spool",
+                );
+                assert_eq!(snapshot(), before);
+            }
+            // The held existing spool parent contains the root, but an absent
+            // spool suffix cannot itself contain that existing sibling root.
+            LocalSourceRoots::open_and_check(
+                std::slice::from_ref(&nested),
+                &alias.join("missing/spool"),
+            )
+            .unwrap();
+            assert!(!tree.join("missing").exists());
+            assert_eq!(snapshot(), before);
+            refuse(
+                &[tree.clone(), alias.clone()],
+                &spool,
+                &alias,
+                &format!("overlaps the local source root {}", tree.display()),
+            );
+            assert_eq!(snapshot(), before);
+            let folded = base.join("FR1-CaseFold");
+            let folded_alias = base.join("fr1-casefold");
+            std::fs::create_dir(&folded).unwrap();
+            if folded_alias.is_dir() {
+                assert_eq!(identity(&folded), identity(&folded_alias));
+                let a = std::fs::canonicalize(&folded).unwrap();
+                let b = std::fs::canonicalize(&folded_alias).unwrap();
+                if !a.starts_with(&b) && !b.starts_with(&a) {
+                    refuse(
+                        std::slice::from_ref(&folded),
+                        &folded_alias,
+                        &folded,
+                        "overlaps the spool",
+                    );
+                } else {
+                    println!("SKIP FR1 genuine disjoint resolved alias: filesystem resolves case to the same spelling");
+                }
+            } else {
+                println!("SKIP FR1 genuine case-fold alias: fixture filesystem is case-sensitive; use isolated real-handle controlled-spelling witness");
+            }
+        }
     }
 
     /// T5's real cross-device case is optional when the sandbox cannot create there.

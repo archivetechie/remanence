@@ -2119,8 +2119,10 @@ the `--id` caller id must match the identities embedded in the object. The objec
 the selected tape block size, exactly match the deterministic writer output, contain a valid
 final manifest and regular payload members, and have canonical zero fill after tar EOF. It
 is received into the spool without `--in-place`; with it, the daemon links the local
-file into its spool. For a fresh append, validation precedes the object's first WRITE
-(opening the session may already have loaded and positioned the tape). It is never
+file into its spool. For a fresh append, admission checks the regenerated digest,
+then the raw digest including padding, before the object's first WRITE. The writer
+checks the staged bytes' digest and EOF before commit (opening the session may
+already have loaded and positioned the tape). It is never
 wrapped inside another object. On a retry `rem put` hashes the input again. A streamed
 retry also transfers the bytes and the daemon hashes them on receipt; for a matching
 `--in-place` retry the daemon checks the declarations without reading the file's contents.
@@ -2140,8 +2142,9 @@ directory, without resolving symlinks or `..`, and that spelling is sent. A syml
 to a regular file can pass the CLI's metadata lookup; the daemon's refusal of links
 below a root still applies. A directory is refused even if it holds exactly one
 file, and a path that cannot be represented as UTF-8 is refused before connecting.
-Keep the complete file unchanged and available until the checkpoint or close
-confirms it `CHECKPOINTED`. See the
+Supply a complete file and keep its bytes unchanged until the append reply. Keep
+its name until the checkpoint or close confirms it `CHECKPOINTED`; `WRITTEN` is
+provisional. See the
 [API reference](reference-api.md#appending-an-object-that-is-already-built) for the
 checks, retry behavior and exact refusals.
 

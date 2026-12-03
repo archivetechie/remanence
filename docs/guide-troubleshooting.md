@@ -841,7 +841,7 @@ layers — seeing one does not imply the others tripped too.
 | `error: configure local source root <root> for the spool <spool>: cannot resolve the spool's path: <os error or "parent component">` | Check existing spool ancestors, including symlink targets. They must resolve to directories; an absent suffix cannot contain `..`. |
 | `error: configure local source root <root> for the spool <spool>: cannot resolve its path: <os error>` / `cannot read its mount: <os error or "mount id not reported">` | Check access to the root and to `/proc/self/fd` and `/proc/self/fdinfo` in the daemon's namespace. A device number alone is insufficient to establish the mount. |
 | `error: configure local source root <root> for the spool <spool>: not on the spool's mount` | The root is on another filesystem, a bind mount, or a service's private mount of the same filesystem. Check the mounts as the daemon sees them; root and spool must share both device and mount ID. |
-| `error: configure local source root <root> for the spool <spool>: overlaps the spool` / `overlaps the local source root <other root>` | A configured or resolved path equals, contains or lies inside the spool or another root. Choose disjoint directories, including after resolving links. |
+| `error: configure local source root <root> for the spool <spool>: overlaps the spool` / `overlaps the local source root <other root>` | A configured or resolved path, or directory identity, equals, contains or lies inside the spool or another root. Startup walks directory handles to detect aliases. Choose disjoint directories, including after resolving links. |
 | `error: configure local source root <root> for the spool <spool>: not supported on this operating system` | Non-empty `local_source_roots` requires Linux. Use an empty list and the streamed canonical start elsewhere. |
 | `TLS private key ... has insecure permissions` | The key file is group- or world-accessible. `chmod 600` it. |
 | `drive discovery cannot preserve the required identity alarm; motion is fenced` | Discovery found one serial twice, two active identities for one serial, a changed vendor or product, or a retired drive reappearing; see [Tape-I/O fences](#tape-io-fences). A drive whose host connection is down is not a cause. |
@@ -853,6 +853,10 @@ With enabled roots, a successful writable start prints
 `rem-daemon: local source roots <root>[,<root>…] on the spool filesystem of <spool>`
 after the disk or tmpfs spool line. The checks run once before the state lock,
 spool creation and sweep; a read-only start skips them and holds no roots.
+Startup does not probe `openat2`: it can succeed on a kernel without the syscall
+or under a service filter that denies it. Otherwise valid local requests that
+reach the open then fail with the open text and kernel error, such as `ENOSYS`
+or `EPERM`. Check the running kernel and the service's syscall filter.
 The orphan reconciliation line sums the removed files' sizes; for a hard link
 whose caller's name remains, those bytes are not space freed.
 
@@ -1110,7 +1114,17 @@ Pool writes fail closed on a set of preconditions. The common refusals:
 - `cannot open local_source_path <path> beneath <root> without following links: <os error>`
   is `FAILED_PRECONDITION`. Check existence and directory access; no symlink
   may be followed and no mount may be crossed below the root, even a bind
-  mount of the same filesystem. Name the regular file directly within the root.
+  mount of the same filesystem. A trailing `/` or `/.` requires a directory and
+  gives `ENOTDIR` for a regular file. Name the regular file directly within the
+  root. For `ENOSYS` or a syscall-filter `EPERM`, check kernel support for
+  `openat2` and the service filter; successful startup does not test that open.
+- `content SHA-256 mismatch: expected <hex>, actual <hex>` is
+  `FAILED_PRECONDITION`. Fresh admission compares the raw bytes, including
+  padding, after the regenerated digest matches. That refusal precedes the
+  object's first WRITE and preserves the session and earlier pending batch.
+  The writer also uses this text for a later change after admission; that
+  failure can follow tape motion and can discard a pending batch with an
+  `UNAVAILABLE` wrapper. See [the API reference](reference-api.md#appending-an-object-that-is-already-built).
 - `local_source_path <path> is not a regular file` is `FAILED_PRECONDITION`.
   Supply a regular file, rather than a directory, FIFO or device.
 - `local_source_path <path> is not on the spool filesystem of <spool>` is

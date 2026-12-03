@@ -359,7 +359,8 @@ finalization.
 2. The actor prepares the drive: it rewinds, reads the bootstrap at BOT, and
    verifies that the tape UUID matches what the catalog expects. A tape that
    cannot prove its identity is never written.
-3. `AppendObject` streams chunks of the object to the daemon. The default
+3. The streamed `AppendObject` arms send chunks of the object to the daemon.
+   The local arm sends Start and Finish without a chunk. The default
    staging mode is `[daemon] append_staging_mode = "overlap"`. A logical append
    uses a bounded ring when it supplies a nonempty caller object ID, a binding
    start digest, replay-from-start capability, and a declared size at least
@@ -376,8 +377,8 @@ finalization.
    `CheckpointSession` or close, including earlier objects in the same batch.
 
    Other supported streams and explicit `"serial"` mode receive chunks into a
-   private staging file (mode 0700, named `spool-<uuid>.bin`). Spools that receive
-   chunks hash bytes as they arrive. The daemon checks the caller's digest
+   staging file named `spool-<uuid>.bin` in the private spool directory (mode
+   `0700`). Spools that receive chunks hash bytes as they arrive. The daemon checks the caller's digest
    before writing to tape and verifies that the completed spool size matches the received byte count
    before the object's first WRITE. Preparation reuses the receipt digest;
    the writer also checks the streamed bytes. A spool on tmpfs or ramfs counts every chunk against
@@ -394,15 +395,17 @@ finalization.
 
    A finished plaintext REM-OBJECT reaches the spool in either of two ways:
    `AppendCanonicalPlaintextObjectStart` streams it into a spool file;
-   `AppendCanonicalLocalObjectStart` names a local file the daemon hard-links
-   into the spool beneath a configured local source root. Both use a completed
-   file, never overlap mode. Opening the session may load and position the tape.
+   `AppendCanonicalLocalObjectStart` names a caller file beneath a configured
+   local source root. The daemon hard-links it into the disjoint spool directory.
+   That link shares the caller's inode and file mode; `0700` is the spool
+   directory's mode. Both use a completed file, never overlap mode. Opening the session may load and position the tape.
    For a fresh append, admission checks the embedded object and caller identities,
    fixed-block alignment, member digests, final manifest, deterministic layout,
-   and zero fill after the tar end-of-archive marker, and verifies the regenerated
-   object's digest before the object's first WRITE. The streamed start also
-   hashes received bytes; the local start hashes bytes handed to the drive's
-   staging before the commit. The blocks reach tape unchanged. A streamed retry
+   and zero fill after the tar end-of-archive marker. It verifies the regenerated
+   object's digest, then the raw admission digest including padding, before the
+   object's first WRITE. The streamed start also hashes received bytes. For both
+   starts the writer hashes bytes handed to the drive's staging and checks EOF
+   before the commit. The blocks reach tape unchanged. A streamed retry
    still receives and hashes its chunks; a matching local retry checks the
    declarations without reading the file's contents. The local link takes no
    receive-spool allowance. See [the API reference](reference-api.md#appending-an-object-that-is-already-built)

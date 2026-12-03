@@ -1932,12 +1932,13 @@ message AppendCanonicalPlaintextObjectStart {
 // crossing mounts below it, checks regular-file type, size and spool device,
 // and hard-links the file into its spool without copying or reading at ingress.
 // Configuration and the daemon's own user are trusted. The caller keeps the
-// file complete, unchanged and available until checkpoint or close confirms
-// CHECKPOINTED; WRITTEN is provisional. The daemon never writes the file's
-// bytes, renames it or removes the caller's name; linking changes link count
-// and change time. Fresh admission validates the object and regenerated digest
-// before its first WRITE (session open may already move tape); the writer
-// hashes bytes handed to staging and checks EOF before commit, without tape
+// file complete and its bytes unchanged until the append reply, and keeps its
+// name until checkpoint or close confirms CHECKPOINTED; WRITTEN is provisional.
+// The daemon never writes the file's bytes, renames it or removes the caller's name; linking changes link count
+// and change time. Fresh admission validates the object and regenerated digest,
+// then the raw digest including padding, before its first WRITE (session open
+// may already move tape). A raw admission mismatch preserves the pending batch.
+// The writer hashes bytes handed to staging and checks EOF before commit, without tape
 // readback. A matching stored or same-session pending retry checks declarations
 // without reading contents. The daemon removes its own name as far as removal
 // succeeds; leftovers are swept by the next writable start when that succeeds.

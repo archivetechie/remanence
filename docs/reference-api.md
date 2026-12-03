@@ -124,26 +124,32 @@ budget, I/O memory permit or disk admission allowance for that link.
 
 The daemon never writes the file's bytes, renames it, removes the caller's name,
 or copies it. Linking changes the file's link count and change time. The caller
-must supply a complete file and keep it unchanged and available until a
-checkpoint or close confirms the object `CHECKPOINTED`. A `WRITTEN` reply is
-provisional and a failed checkpoint may require the source again.
+must supply a complete file and keep its bytes unchanged until the append
+reply. It keeps its name until a checkpoint or close confirms the object
+`CHECKPOINTED`. A `WRITTEN` reply is provisional and a failed checkpoint may
+require the source again.
 
 For a fresh append, canonical admission reads the file and checks fixed-block
 alignment, layout, regular payload members, member digests, the final manifest,
 canonical zero fill, and the embedded object and caller identities. The object
-regenerated from those members must hash to the declared digest before the
-object's first WRITE. Opening the session may already have loaded and positioned
-the tape. While writing, the daemon hashes the bytes it hands to the drive's
-staging and checks the file's end before committing. Neither digest check is a
-read back from tape.
+regenerated from those members must hash to the declared digest. After that
+comparison passes, the raw bytes read during admission, including all padding,
+must also hash to the declaration before the object's first WRITE. Opening the
+session may already have loaded and positioned the tape. While writing, the daemon hashes the bytes it hands to the drive's
+staging and checks the file's end before committing. These digest checks do
+not read back from tape.
 
 After admission, growth is `INVALID_ARGUMENT`, a digest mismatch is
 `FAILED_PRECONDITION`, and a read error, such as a shortened file, is `INTERNAL`.
 A read can fail before the object's first WRITE. Nothing of the refused object
 is committed. Whether the session ends follows the actor's tape-started decision
-for that session's kind: a parity session uses its write-attempt flag, while a
-library session without parity treats a refusal below the ingress as tape-started.
-If the actor treats the failure as tape-started and discards a pending batch,
+for that session's kind: a mounted session uses its actual media-write dispatch
+count, and a parity session uses its write-attempt flag. On library nonparity,
+the fresh raw-admission mismatch is typed as before-WRITE and preserves the
+session and earlier pending batch. Other errors reaching that fallback use the
+stream-control evidence, or count as tape-started for a completed spool. A pending
+replay conflict returns its error while the session and earlier batch survive.
+If the actor classifies the failure as tape-started and discards a pending batch,
 the reply is `UNAVAILABLE`; send every earlier `WRITTEN` object in that batch
 and the current object again. For a digest mismatch after a cleanly closed,
 checkpointed prefix, reopening the same tape puts the next object's first data
@@ -156,8 +162,10 @@ succeeds. The caller's name survives every route.
 
 A matching local retry of an object already stored, or pending in the same
 session, checks the declarations and returns that record without reading the
-file's contents. It still validates the stream, opens and checks the file, and
-links it; the file must exist and have the declared size. Retry with the same
+file's contents. A committed replay preserves tape UUID, tape-file number and
+first body LBA; optional global block spans may be absent. A pending replay
+preserves batch ID and provisional ordinal. It still validates the stream, opens
+and checks the file, and links it; the file must exist and have the declared size. Retry with the same
 pool, caller id, object id, input kind, representation, size and digest. A
 streamed retry still receives and hashes its chunks. Before each local open,
 the daemon compares the configured root's device and inode with its held handle.
@@ -181,6 +189,8 @@ commands can precede the reply.
 | Zero size | `INVALID_ARGUMENT` | `canonical REM object declared_size_bytes must be nonzero` |
 | Missing digest | `INVALID_ARGUMENT` | `canonical REM object expected_plaintext_digest is required` |
 | Digest algorithm or length invalid | `INVALID_ARGUMENT` | `expected_content_digest.algorithm must be sha256`; `expected_content_digest.value must be 32 bytes` |
+| Released session | `NOT_FOUND` | `session not found` |
+| Malformed UUID bytes | `INVALID_ARGUMENT` | `<field> must be a 16-byte UUID byte string` |
 | Nil object id | `INVALID_ARGUMENT` | `canonical REM object expected_object_id must not be nil` |
 | Empty or whitespace-only caller id | `INVALID_ARGUMENT` | `canonical REM object expected_caller_object_id must not be empty` |
 | Path empty or not absolute | `INVALID_ARGUMENT` | `canonical local start local_source_path must be an absolute path` |
@@ -204,9 +214,10 @@ commands can precede the reply.
 | Admission: non-regular member | `INVALID_ARGUMENT` | `invalid pool write input: canonical daemon ingest currently requires regular payload members; <debug path> is <type>` |
 | Admission: layout differs | `INVALID_ARGUMENT` | `invalid pool write input: canonical plaintext REM bytes do not match the deterministic layout plan` |
 | Admission: regenerated digest differs | `INVALID_ARGUMENT` | `invalid pool write input: canonical plaintext REM bytes differ from the deterministic writer output` |
+| Admission: raw digest differs after regeneration matches | `FAILED_PRECONDITION`, before the object's first WRITE; session and pending batch survive | `content SHA-256 mismatch: expected <hex>, actual <hex>` |
 | Other identity, layout or member admission errors | As for the streamed canonical start | The same canonical admission diagnostic, with `invalid pool write input: ` for invalid input. |
 | File grew after admission | `INVALID_ARGUMENT` | `invalid pool write input: canonical plaintext REM object grew after admission` |
-| Bytes handed to staging hash differently | `FAILED_PRECONDITION` | `content SHA-256 mismatch: expected <hex>, actual <hex>` |
+| After admission: bytes handed to staging hash differently | `FAILED_PRECONDITION` | `content SHA-256 mismatch: expected <hex>, actual <hex>` |
 | Read error after admission | `INTERNAL` | `<context> at <spool file>: <os error>` |
 
 A successful whole read with an empty `file_id` of a committed plaintext
