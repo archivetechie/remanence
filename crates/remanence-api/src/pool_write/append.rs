@@ -149,16 +149,25 @@ pub(crate) fn write_batched_parity_to_selected_tape_after_replay_check(
         Some(
             io_memory
                 .try_reserve_with_available(ring_bytes)
-                .map_err(|available| PoolWriteError::ParitySpoolRefused {
-                    active_parity_operations: io_memory.active_parity_diagnostics(),
-                    cause: Box::new(remanence_parity::ParityError::CapacityReserveExceeded {
-                        cause: remanence_parity::CapacityReserveCause::ParitySpoolCapacity,
-                        projected_object_blocks,
-                        remaining_blocks: None,
-                        reserve_blocks: None,
-                        remaining_spool_bytes: Some(available),
-                        required_spool_bytes: Some(ring_bytes),
-                    }),
+                .map_err(|available| {
+                    let active_parity_operations = io_memory.active_parity_diagnostics();
+                    tracing::warn!(
+                        required_spool_bytes = ring_bytes,
+                        available,
+                        %active_parity_operations,
+                        "parity staging ring reservation exceeds available memory"
+                    );
+                    PoolWriteError::ParitySpoolRefused {
+                        active_parity_operations,
+                        cause: Box::new(remanence_parity::ParityError::CapacityReserveExceeded {
+                            cause: remanence_parity::CapacityReserveCause::ParitySpoolCapacity,
+                            projected_object_blocks,
+                            remaining_blocks: None,
+                            reserve_blocks: None,
+                            remaining_spool_bytes: Some(available),
+                            required_spool_bytes: Some(ring_bytes),
+                        }),
+                    }
                 })?,
         )
     } else {

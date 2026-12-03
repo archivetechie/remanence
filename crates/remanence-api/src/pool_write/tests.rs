@@ -4248,6 +4248,18 @@ impl Pw1ParityHarness {
         memory: u64,
         fail_write: Option<usize>,
     ) -> Result<PoolWriteResult, PoolWriteError> {
+        let memory = crate::io_memory::IoMemoryReservation::new(memory).unwrap();
+        self.append_with_memory_and_gate(request, &memory, fail_write, None)
+    }
+
+    /// Share the actual append memory manager and optionally gate its first WRITE.
+    fn append_with_memory_and_gate(
+        &mut self,
+        request: &WriteObjectToPoolRequest,
+        memory: &Arc<crate::io_memory::IoMemoryReservation>,
+        fail_write: Option<usize>,
+        first_write_gate: Option<Fr1WriteGate>,
+    ) -> Result<PoolWriteResult, PoolWriteError> {
         let WriteObjectSource::Path(path) = &request.source else {
             panic!("canonical path")
         };
@@ -4264,13 +4276,13 @@ impl Pw1ParityHarness {
         self.attempted = false;
         self.calls.clear();
         self.adapter_errors = 0;
-        let memory = crate::io_memory::IoMemoryReservation::new(memory).unwrap();
         let mut raw = Pw1Raw {
             inner: BlockSinkRawTapeSink::new(&mut self.backing),
             calls: &mut self.calls,
             adapter_errors: &mut self.adapter_errors,
             fail_write,
             writes: 0,
+            first_write_gate,
         };
         write_batched_parity_to_selected_tape_after_replay_check(
             &self.state,
@@ -4280,7 +4292,7 @@ impl Pw1ParityHarness {
             &self.pool,
             request,
             self.selected.clone(),
-            &memory,
+            memory,
             &mut self.attempted,
             None,
         )
@@ -4294,6 +4306,7 @@ struct Pw1Raw<'a> {
     adapter_errors: &'a mut usize,
     fail_write: Option<usize>,
     writes: usize,
+    first_write_gate: Option<Fr1WriteGate>,
 }
 
 impl RawTapeSink for Pw1Raw<'_> {
@@ -4314,6 +4327,12 @@ impl RawTapeSink for Pw1Raw<'_> {
         let index = self.writes;
         self.writes += 1;
         self.calls.push(format!("write:{index}"));
+        if let Some(gate) = self.first_write_gate.take() {
+            if gate.release.recv_timeout(Duration::from_secs(30)).is_err() {
+                gate.timed_out
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         if self.fail_write == Some(index) {
             return Err(ParityError::TapeIo(TapeIoError::new(
                 remanence_library::TapeIoErrorKind::PartialBatchUncommittable {
@@ -4652,4 +4671,395 @@ fn pw1_canonical_transfer_records_staging_diagnostics() {
     );
     println!("PW1 T9 {event}");
     remove_canonical_block_fault(Uuid::from_bytes([0x96; 16]));
+}
+
+/// Restore the calling thread's prior refusal state even when a test unwinds.
+struct Fr1RefuseStart(bool);
+impl Fr1RefuseStart {
+    fn arm() -> Self {
+        Self(REFUSE_STAGING_PRODUCER.with(|flag| flag.replace(true)))
+    }
+}
+impl Drop for Fr1RefuseStart {
+    fn drop(&mut self) {
+        REFUSE_STAGING_PRODUCER.with(|flag| flag.set(self.0));
+    }
+}
+
+/// Measure the exact builder used by the ring: the OS must refuse, without unwinding.
+#[test]
+fn fr1_s0_real_builder_refusal() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let entries = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        staging_producer_builder()
+            .spawn_scoped(scope, || {
+                entries.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+    assert_eq!(entries.swap(0, Ordering::SeqCst), 1);
+    let _guard = Fr1RefuseStart::arm();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        std::thread::scope(|scope| {
+            staging_producer_builder()
+                .spawn_scoped(scope, || {
+                    entries.fetch_add(1, Ordering::SeqCst);
+                })
+                .map(|handle| handle.join().unwrap())
+        })
+    }));
+    let error = result
+        .expect("zero caller unwinds")
+        .expect_err("one real OS refusal");
+    assert_eq!(entries.load(Ordering::SeqCst), 0);
+    assert!(!REFUSE_STAGING_PRODUCER.with(|flag| flag.get()));
+    println!("FR1 S0 stack={} word_bits={} kind={:?} os={:?} text={error}; normal entries=1 joins=1; refusal errors=1 entries=0 unwinds=0 consumed=true",
+        1usize << (usize::BITS - 2), usize::BITS, error.kind(), error.raw_os_error());
+}
+
+/// Isolate tracing's callsite registry exactly as T9 does and inspect one append interval.
+fn fr1_capture(test_name: &str, run: impl FnOnce(&mut File)) {
+    const CHILD: &str = "REMANENCE_PW1_FR1_CAPTURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains("1 passed"));
+        println!("{stdout}");
+        return;
+    }
+    let diagnostic_file = tempfile::tempfile().unwrap();
+    let mut reader = diagnostic_file.try_clone().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_writer(move || diagnostic_file.try_clone().unwrap())
+        .finish();
+    crate::tests::ensure_log_capture_anchor();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    run(&mut reader);
+}
+
+/// Read events written since the boundary immediately before the tested append.
+fn fr1_events(reader: &mut File, start: u64) -> Vec<serde_json::Value> {
+    use std::io::{Seek, SeekFrom};
+    reader.seek(SeekFrom::Start(start)).unwrap();
+    let mut text = String::new();
+    reader.read_to_string(&mut text).unwrap();
+    text.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// Demand exactly one error transfer for this append, with its published diagnostics.
+fn fr1_error_transfer(
+    events: &[serde_json::Value],
+    request: &WriteObjectToPoolRequest,
+) -> serde_json::Value {
+    let uuid = Uuid::from_bytes(request.expected_object_id.unwrap()).to_string();
+    let matching: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event["phase"] == "transfer" && event["object_id"] == uuid && event["status"] == "error"
+        })
+        .collect();
+    assert_eq!(matching.len(), 1, "error transfer interval: {events:?}");
+    println!("FR1 transfer {}", matching[0]);
+    matching[0].clone()
+}
+
+/// A refused start must return setup diagnostics, restore runtime, and allow a fresh retry.
+#[test]
+fn fr1_start_refusal_keeps_session() {
+    fr1_capture(
+        "pool_write::tests::fr1_start_refusal_keeps_session",
+        |reader| {
+            use std::io::Seek;
+            let mut h = Pw1ParityHarness::new();
+            let request = h.request(0xa1, 24);
+            let before = h.backing.blocks.len();
+            let runtime_before = h
+                .session
+                .as_ref()
+                .unwrap()
+                .terminal_triple_capacity_runtime_state()
+                .unwrap();
+            // Obtain the OS detail from the very same builder, then arm the actual append.
+            let os_detail = {
+                let _guard = Fr1RefuseStart::arm();
+                std::thread::scope(|scope| {
+                    staging_producer_builder()
+                        .spawn_scoped(scope, || ())
+                        .map(|handle| handle.join().unwrap())
+                })
+                .unwrap_err()
+                .to_string()
+            };
+            let start = reader.stream_position().unwrap();
+            let error = {
+                let _guard = Fr1RefuseStart::arm();
+                h.append(&request, 64 * 1024 * 1024, None)
+                    .expect_err("A: refused producer start must return an error")
+            };
+            assert!(
+                matches!(&error, PoolWriteError::InvalidInput(message)
+            if message == &format!("failed to spawn pipelined staging producer thread: {os_detail}")),
+                "{error:?}"
+            );
+            let event = fr1_error_transfer(&fr1_events(reader, start), &request);
+            assert_eq!(event["staging_ring_buffers"], 0);
+            assert_eq!(event["staging_wait_samples"], 0);
+            assert_eq!(h.backing.blocks.len(), before);
+            assert!(!h.attempted);
+            assert!(
+                h.calls.iter().all(|call| call == "position"),
+                "zero data/filemark dispatches: {:?}",
+                h.calls
+            );
+            let runtime = h
+                .session
+                .as_ref()
+                .expect("session restored")
+                .terminal_triple_capacity_runtime_state()
+                .unwrap();
+            assert_eq!(runtime.used_tape_blocks, runtime_before.used_tape_blocks);
+            assert_eq!(
+                runtime.object_rows_before_object,
+                runtime_before.object_rows_before_object
+            );
+            assert!(!h
+                .append(&request, 64 * 1024 * 1024, None)
+                .unwrap()
+                .is_replay());
+            println!("FR1 A error={error:?} blocks=0 attempted=false kept=true runtime unchanged depth=0 waits=0 retry=fresh");
+        },
+    );
+}
+
+/// One successful first WRITE waits for payload disposal or producer thread exit.
+struct Fr1WriteGate {
+    release: std_mpsc::Receiver<()>,
+    timed_out: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Both notifications tolerate the receiver going away after the first notification.
+struct Fr1PanicNotify {
+    sender: std_mpsc::Sender<()>,
+    panic_on_drop: bool,
+}
+impl Drop for Fr1PanicNotify {
+    fn drop(&mut self) {
+        let _ = self.sender.send(());
+        assert!(!self.panic_on_drop, "FR1 payload disposal sentinel");
+    }
+}
+thread_local! {
+    static FR1_PRODUCER_EXIT: std::cell::RefCell<Option<Fr1PanicNotify>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test the submitted-window unwind with the same gate for normal and panicking payload Drop.
+fn fr1_unwind_case(reader: &mut File, panic_on_drop: bool) {
+    use std::io::Seek;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut h = Pw1ParityHarness::new();
+    let id = if panic_on_drop { 0xa5 } else { 0xa3 };
+    let request = h.request(id, 24);
+    let (sender, release) = std_mpsc::channel();
+    let timed_out = Arc::new(AtomicBool::new(false));
+    set_canonical_block_panic(Uuid::from_bytes([id; 16]), 16, move || {
+        FR1_PRODUCER_EXIT.with(|exit| {
+            *exit.borrow_mut() = Some(Fr1PanicNotify {
+                sender: sender.clone(),
+                panic_on_drop: false,
+            })
+        });
+        std::panic::panic_any(Fr1PanicNotify {
+            sender,
+            panic_on_drop,
+        });
+    });
+    let _fault = Pw1Fault(Uuid::from_bytes([id; 16]));
+    let memory = crate::io_memory::IoMemoryReservation::new(64 * 1024 * 1024).unwrap();
+    let before = h.backing.blocks.len();
+    let start = reader.stream_position().unwrap();
+    let error = h
+        .append_with_memory_and_gate(
+            &request,
+            &memory,
+            None,
+            Some(Fr1WriteGate {
+                release,
+                timed_out: Arc::clone(&timed_out),
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        !timed_out.load(Ordering::SeqCst),
+        "gate timeout is never evidence"
+    );
+    let event = fr1_error_transfer(&fr1_events(reader, start), &request);
+    if panic_on_drop {
+        assert_eq!(
+            event["staging_wait_samples"], 16,
+            "B2 must return through abort, preserving all acquired-buffer samples"
+        );
+    }
+    assert!(
+        matches!(&error, PoolWriteError::InvalidInput(message)
+        if message == "pipelined staging producer thread panicked"),
+        "B typed panic: {error:?}"
+    );
+    let blocks = h.backing.blocks.len() - before;
+    assert_eq!(h.attempted, blocks > 0);
+    assert_eq!(h.session.is_some(), !h.attempted);
+    assert_eq!(h.adapter_errors, 0);
+    assert!(
+        blocks == 0 || blocks == 16,
+        "whole submitted window: {blocks}"
+    );
+    println!("FR1 B disposal_panics={panic_on_drop} error={error:?} blocks={blocks} attempted={} kept={} raw_adapter_errors=0", h.attempted, h.session.is_some());
+    if h.session.is_some() {
+        assert!(!h
+            .append(&request, 64 * 1024 * 1024, None)
+            .unwrap()
+            .is_replay());
+        println!("FR1 B kept-session retry=fresh");
+    }
+}
+
+/// B: the original panic must win over the disconnected-buffer consequence.
+#[test]
+fn fr1_producer_unwind_aborts_window() {
+    fr1_capture(
+        "pool_write::tests::fr1_producer_unwind_aborts_window",
+        |reader| fr1_unwind_case(reader, false),
+    );
+}
+
+/// B2: even a panicking payload destructor must preserve abort's sixteen samples.
+#[test]
+fn fr1_panicking_payload_still_aborts() {
+    fr1_capture(
+        "pool_write::tests::fr1_panicking_payload_still_aborts",
+        |reader| fr1_unwind_case(reader, true),
+    );
+}
+
+/// D: reach the private adapter's checked arithmetic through its pipelined delegation.
+#[test]
+fn fr1_parity_position_boundary() {
+    let mut h = Pw1ParityHarness::new();
+    let mut raw = BlockSinkRawTapeSink::new(&mut h.backing);
+    let mut parity =
+        ParitySink::from_session_state(&mut raw, &mut h.journal, h.session.take().unwrap())
+            .unwrap();
+    let position = parity_staging_position_probe(&mut parity, u64::MAX - 1, 1).unwrap();
+    assert_eq!(position.partition, 0);
+    assert_eq!(position.lba, u64::MAX);
+    assert!(!position.beginning_of_partition);
+    assert!(!position.end_of_partition);
+    assert!(!position.block_position_end_of_warning);
+    let error = parity_staging_position_probe(&mut parity, u64::MAX - 1, 2).unwrap_err();
+    assert!(
+        matches!(&error.kind, remanence_library::TapeIoErrorKind::OperationFailed(message)
+        if message == "batch position overflow"),
+        "{error:?}"
+    );
+    println!("FR1 D start=MAX-1 forwarded=1 partition=0 lba=MAX flags=false,false,false; forwarded=2 error={error:?}");
+}
+
+/// F: distinguish the ring reservation warning from the earlier spool refusal.
+#[test]
+fn fr1_ring_refusal_warns_once() {
+    fr1_capture("pool_write::tests::fr1_ring_refusal_warns_once", |reader| {
+        use std::io::Seek;
+        let mut h = Pw1ParityHarness::new();
+        let request = h.request(0xa7, 4);
+        let before = h.backing.blocks.clone();
+        let error = h.append(&request, 1, None).unwrap_err();
+        let required_spool = match error {
+            PoolWriteError::ParitySpoolRefused { cause, .. } => match *cause {
+                ParityError::CapacityReserveExceeded {
+                    cause: CapacityReserveCause::ParitySpoolCapacity,
+                    required_spool_bytes: Some(required),
+                    ..
+                } => required,
+                other => panic!("spool refusal: {other:?}"),
+            },
+            other => panic!("spool refusal: {other:?}"),
+        };
+        let ring_bytes = parity_staging_ring_bytes(h.selected.block_size);
+        let permit_bytes = 32;
+        let memory =
+            crate::io_memory::IoMemoryReservation::new(required_spool + permit_bytes).unwrap();
+        let permit_name = "FR1 held epoch permit";
+        let permit = memory
+            .try_reserve_epoch(permit_bytes, permit_name.into())
+            .unwrap();
+        let start = reader.stream_position().unwrap();
+        let error = h
+            .append_with_memory_and_gate(&request, &memory, None, None)
+            .unwrap_err();
+        let events = fr1_events(reader, start);
+        let (active, cause) = match &error {
+            PoolWriteError::ParitySpoolRefused {
+                active_parity_operations,
+                cause,
+            } => (active_parity_operations, cause),
+            other => panic!("ring refusal: {other:?}"),
+        };
+        assert!(
+            matches!(cause.as_ref(), ParityError::CapacityReserveExceeded {
+            cause: CapacityReserveCause::ParitySpoolCapacity,
+            projected_object_blocks: 4, remaining_blocks: None, reserve_blocks: None,
+            remaining_spool_bytes: Some(0), required_spool_bytes: Some(required),
+        } if *required == ring_bytes),
+            "{error:?}"
+        );
+        assert!(!h.attempted);
+        assert!(h.session.is_some());
+        assert_eq!(h.backing.blocks, before);
+        assert!(
+            h.calls.is_empty(),
+            "refusal before reattachment and any raw call"
+        );
+        let warnings: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event["level"] == "WARN"
+                    && event["message"]
+                        == "parity staging ring reservation exceeds available memory"
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "F ring warning count: {events:?}");
+        let warning = warnings[0];
+        assert_eq!(warning["required_spool_bytes"], ring_bytes);
+        assert_eq!(warning["available"], 0);
+        assert_eq!(warning["active_parity_operations"], active.as_str());
+        assert!(active.contains(permit_name), "{active}");
+        assert!(warning["active_parity_operations"]
+            .as_str()
+            .unwrap()
+            .contains(permit_name));
+        println!("FR1 F spool={required_spool} ring={ring_bytes} permit={permit_bytes} event={warning} returned_active={active}; no raw calls kept=true");
+        drop(permit);
+        assert!(!h
+            .append(&request, required_spool + ring_bytes, None)
+            .unwrap()
+            .is_replay());
+        assert!(h.attempted);
+        assert!(h.session.is_some());
+        println!("FR1 F combined-ceiling retry=fresh");
+    });
 }

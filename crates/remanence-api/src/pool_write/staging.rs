@@ -966,7 +966,11 @@ impl BlockSink for ParityStagingSink<'_, '_> {
     }
 
     fn position(&mut self) -> Result<TapePosition, TapeIoError> {
-        let lba = self.start_lba + self.forwarded;
+        let lba = self.start_lba.checked_add(self.forwarded).ok_or_else(|| {
+            TapeIoError::new(remanence_library::TapeIoErrorKind::OperationFailed(
+                "batch position overflow".into(),
+            ))
+        })?;
         Ok(TapePosition {
             partition: 0,
             lba,
@@ -1007,7 +1011,64 @@ pub(crate) fn run_parity_staged_transfer<R: Send>(
         start_lba,
         forwarded: 0,
     };
-    run_ring_staged_transfer(&mut adapter, block_size, producer, None, |_| Ok(()))
+    run_ring_staged_transfer(
+        &mut adapter,
+        block_size,
+        |staged| match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| producer(staged))) {
+            Ok(result) => result,
+            Err(payload) => {
+                // Dispose while staging is live, even if the payload's destructor panics.
+                if let Err(second_payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+                {
+                    std::mem::forget(second_payload);
+                }
+                Err(PoolWriteError::InvalidInput(
+                    "pipelined staging producer thread panicked".into(),
+                ))
+            }
+        },
+        None,
+        |_| Ok(()),
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Refuse just the next producer start on the calling test thread.
+    pub(super) static REFUSE_STAGING_PRODUCER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Production workers use the ordinary fallible scoped-thread builder.
+#[cfg(not(test))]
+fn staging_producer_builder() -> std::thread::Builder {
+    std::thread::Builder::new()
+}
+
+/// Use a real OS spawn failure rather than substituting an error for the builder.
+#[cfg(test)]
+pub(super) fn staging_producer_builder() -> std::thread::Builder {
+    let builder = std::thread::Builder::new();
+    if REFUSE_STAGING_PRODUCER.with(|flag| flag.replace(false)) {
+        builder.stack_size(1usize << (usize::BITS - 2))
+    } else {
+        builder
+    }
+}
+
+/// Exercise the private adapter's pipelined position through a real parity sink.
+#[cfg(test)]
+pub(super) fn parity_staging_position_probe(
+    inner: &mut remanence_parity::ParitySink<'_>,
+    start_lba: u64,
+    forwarded: u64,
+) -> Result<TapePosition, TapeIoError> {
+    ParityStagingSink {
+        inner,
+        start_lba,
+        forwarded,
+    }
+    .position_pipelined()
 }
 
 pub(crate) fn run_ring_staged_transfer<S, R>(
@@ -1063,32 +1124,38 @@ where
     let (submitter_done_tx, submitter_done_rx) = std_mpsc::channel();
     let poison = Arc::new(Mutex::new(None::<String>));
     inner.reset_pipelined_write_diagnostics();
-    let result = std::thread::scope(|scope| {
+    let result = std::thread::scope(|scope| -> Result<_, PoolWriteError> {
         let producer_poison = Arc::clone(&poison);
-        let producer_handle = scope.spawn(move || {
-            let mut staged = StagedBlockSink::new(
-                submit_tx,
-                free_rx,
-                submitter_done_rx,
-                producer_poison,
-                caps,
-                ring_buffers,
-            );
-            let result = producer(&mut staged);
-            match result {
-                Ok(value) => {
-                    let (finish_result, diagnostics) = staged.finish();
-                    (
-                        finish_result.map(|()| value).map_err(PoolWriteError::from),
-                        diagnostics,
-                    )
+        let producer_handle = staging_producer_builder()
+            .spawn_scoped(scope, move || {
+                let mut staged = StagedBlockSink::new(
+                    submit_tx,
+                    free_rx,
+                    submitter_done_rx,
+                    producer_poison,
+                    caps,
+                    ring_buffers,
+                );
+                let result = producer(&mut staged);
+                match result {
+                    Ok(value) => {
+                        let (finish_result, diagnostics) = staged.finish();
+                        (
+                            finish_result.map(|()| value).map_err(PoolWriteError::from),
+                            diagnostics,
+                        )
+                    }
+                    Err(err) => {
+                        let diagnostics = staged.abort(err.to_string());
+                        (Err(err), diagnostics)
+                    }
                 }
-                Err(err) => {
-                    let diagnostics = staged.abort(err.to_string());
-                    (Err(err), diagnostics)
-                }
-            }
-        });
+            })
+            .map_err(|source| {
+                PoolWriteError::InvalidInput(format!(
+                    "failed to spawn pipelined staging producer thread: {source}"
+                ))
+            })?;
 
         let submitter_result = drain_pipelined_transfer(
             inner,
@@ -1128,8 +1195,8 @@ where
             },
             Err(err) => Err(err),
         };
-        (result, staging_diagnostics)
-    });
+        Ok((result, staging_diagnostics))
+    })?;
     let (mut result, staging_diagnostics) = result;
     inner.publish_pipelined_write_diagnostics();
     let allocated = accounting.allocated.load(Ordering::Relaxed);

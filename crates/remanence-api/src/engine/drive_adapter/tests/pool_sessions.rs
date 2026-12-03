@@ -1802,13 +1802,15 @@ fn pw1_canonical_failures_keep_fence_and_recovery_outcomes() {
         let (path, uuid, caller, bytes) = pw1_canonical_object(&f, id, 24);
         let mut owner = f.owner(state);
         owner.open_session("default").unwrap();
-        if producer_fault {
-            set_canonical_block_fault(uuid, 20, false);
-        } else {
-            *f.fault.lock().unwrap() = Some(0x0a);
-        }
-        let error = pw1_append_canonical(&owner, &path, uuid, &caller).unwrap_err();
-        remove_canonical_block_fault(uuid);
+        let error = {
+            let _fault = if producer_fault {
+                Some(Fr1CanonicalReadFault::new(uuid))
+            } else {
+                *f.fault.lock().unwrap() = Some(0x0a);
+                None
+            };
+            pw1_append_canonical(&owner, &path, uuid, &caller).unwrap_err()
+        };
         let cause = error
             .pool_write_error
             .as_deref()
@@ -1844,7 +1846,121 @@ fn pw1_canonical_failures_keep_fence_and_recovery_outcomes() {
         let receipt = appended.durable_receipt.lock().unwrap().clone().unwrap();
         pw1_assert_receipt(&f, &receipt, &bytes);
         retry.finish().unwrap();
-        remove_canonical_block_fault(uuid);
         println!("PW1 T5 producer={producer_fault} reopened fresh retry succeeded");
     }
+}
+
+/// Keep T5's UUID-scoped read fault registered only for the guarded append.
+struct Fr1CanonicalReadFault(Uuid);
+impl Fr1CanonicalReadFault {
+    fn new(uuid: Uuid) -> Self {
+        set_canonical_block_fault(uuid, 20, false);
+        Self(uuid)
+    }
+}
+impl Drop for Fr1CanonicalReadFault {
+    fn drop(&mut self) {
+        remove_canonical_block_fault(self.0);
+    }
+}
+
+/// C: create a valid ordinal archive before admission and decode the fixture's media.
+#[test]
+fn fr1_canonical_payload_order_on_media() {
+    let (f, state) = Fixture::with_parity(scheme(2));
+    let uuid = Uuid::from_bytes([0xf1; 16]);
+    let caller = "fr1-ordered-canonical";
+    let path = f.root.path().join("fr1-ordered.rem-object");
+    let mut options = remanence_format::RemTarObjectOptions::new(
+        uuid.to_string(),
+        caller,
+        "2026-08-11T09:30:00Z",
+        Uuid::from_bytes([0xf2; 16]).to_string(),
+    );
+    options.chunk_size = BLOCK as usize;
+    let mut payload = vec![0x95; 31 * BLOCK as usize];
+    for (ordinal, block) in payload.chunks_exact_mut(BLOCK as usize).enumerate() {
+        block[..8].copy_from_slice(&(ordinal as u64).to_le_bytes());
+    }
+    let file_id = Uuid::from_bytes([0xf3; 16]).to_string();
+    let files = [remanence_format::RemTarFile {
+        path: "fr1/payload.bin",
+        file_id: &file_id,
+        data: &payload,
+        mtime: None,
+        executable: Some(false),
+    }];
+    let mut sink = remanence_library::FileBlockSink::create(&path, BLOCK as usize).unwrap();
+    let layout = remanence_format::write_rem_tar_object(&mut sink, &options, &files).unwrap();
+    sink.sync_all().unwrap();
+    assert_eq!(layout.projected_size_blocks, 34);
+    let first = &layout.files[0];
+    assert_eq!(first.data_offset % u64::from(BLOCK), 0);
+    assert_eq!(first.size_bytes, 31 * u64::from(BLOCK));
+    let payload_record = first.data_offset / u64::from(BLOCK);
+    assert!(
+        payload_record <= 8 && 9 < payload_record + 31,
+        "mutation slots 8,9 must be payload"
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes.len(), 34 * BLOCK as usize);
+    let mut owner = f.owner(state);
+    owner.open_session("default").unwrap();
+    let appended = pw1_append_canonical(&owner, &path, uuid, caller).unwrap();
+    owner.checkpoint().unwrap();
+    let receipt = appended.durable_receipt.lock().unwrap().clone().unwrap();
+    let copy = &receipt.copies[0];
+    let start = copy.global_start_block.unwrap();
+    let end = copy.global_end_block.unwrap();
+    assert_eq!(end - start, 34);
+    assert!(start + payload_record + 31 <= end);
+    let ordinals: Vec<_> = {
+        let world = f.world.lock().unwrap();
+        let records = &world.tapes["HAND"].records;
+        let first = (start + payload_record) as usize;
+        records[first..first + 31]
+            .iter()
+            .map(|record| match record {
+                Record::Block(block) => {
+                    assert_eq!(block.len(), BLOCK as usize);
+                    u64::from_le_bytes(block[..8].try_into().unwrap())
+                }
+                _ => panic!("ordinal payload must be a physical data block"),
+            })
+            .collect()
+    };
+    println!("FR1 C start={start} end={end} data_offset={} payload_record={payload_record} ordinals={ordinals:?}", first.data_offset);
+    assert_eq!(
+        ordinals,
+        (0..31).collect::<Vec<u64>>(),
+        "C media payload ordinals in input order"
+    );
+    pw1_assert_receipt(&f, &receipt, &bytes);
+    owner.finish().unwrap();
+}
+
+/// E: an unwind before submission must remove the unconsumed T5 read fault.
+#[test]
+fn fr1_read_fault_guard_cleans_early_unwind() {
+    let (f, state) = Fixture::with_parity(scheme(2));
+    let (path, uuid, caller, bytes) = pw1_canonical_object(&f, 0xf5, 24);
+    let mut owner = f.owner(state);
+    owner.open_session("default").unwrap();
+    let unwind = std::panic::catch_unwind(|| {
+        let _fault = Fr1CanonicalReadFault::new(uuid);
+        panic!("FR1 registration unwind sentinel");
+    })
+    .expect_err("deliberate pre-submission unwind");
+    assert_eq!(
+        unwind.downcast_ref::<&str>(),
+        Some(&"FR1 registration unwind sentinel")
+    );
+    // Do not remove or overwrite the registration: the fresh append proves cleanup.
+    let appended = pw1_append_canonical(&owner, &path, uuid, &caller)
+        .expect("E stale read-20 fault must be gone after early unwind");
+    owner.checkpoint().unwrap();
+    let receipt = appended.durable_receipt.lock().unwrap().clone().unwrap();
+    pw1_assert_receipt(&f, &receipt, &bytes);
+    owner.finish().unwrap();
+    println!("FR1 E pre-submission unwind caught; same UUID fresh append, checkpoint and receipt succeeded");
 }
