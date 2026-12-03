@@ -15,7 +15,7 @@ use remanence_parity::{FileRowsKind, FileRowsReport, ParityConfig, TapeFileEntry
 use remanence_state::{
     NativeObjectFileProjectionInput, NativeObjectInstanceProjectionInput,
     NativeObjectProjectionInput, ProvisionTapeInput, TapeJournalIndexInput,
-    OBJECT_INSTANCE_REPRESENTATION_ENCRYPTED,
+    OBJECT_INSTANCE_REPRESENTATION_ENCRYPTED, OBJECT_INSTANCE_REPRESENTATION_UNKNOWN,
 };
 use tonic::Code;
 
@@ -121,8 +121,13 @@ impl Catalogued {
     }
 }
 
-/// Catalog the object as tape file 1 of a provisioned no-parity tape.
-fn project_object(index: &mut CatalogIndex, layout: &RemTarObjectLayout, catalogued: &Catalogued) {
+/// Catalog the object as tape file 1 of the given provisioned no-parity tape.
+fn project_object(
+    index: &mut CatalogIndex,
+    layout: &RemTarObjectLayout,
+    catalogued: &Catalogued,
+    tape_uuid: [u8; 16],
+) {
     let encrypted = catalogued.representation == OBJECT_INSTANCE_REPRESENTATION_ENCRYPTED;
     let files = layout
         .files
@@ -156,7 +161,7 @@ fn project_object(index: &mut CatalogIndex, layout: &RemTarObjectLayout, catalog
             &files,
             &[NativeObjectInstanceProjectionInput {
                 object_id: OBJECT_ID.to_string(),
-                tape_uuid: TAPE_UUID,
+                tape_uuid,
                 tape_file_number: 1,
                 first_body_lba: 0,
                 first_parity_data_ordinal: None,
@@ -170,7 +175,7 @@ fn project_object(index: &mut CatalogIndex, layout: &RemTarObjectLayout, catalog
                 stored_digest: catalogued.stored_digest.map(|digest| digest.to_vec()),
             }],
             TapeJournalIndexInput {
-                tape_uuid: TAPE_UUID,
+                tape_uuid,
                 block_size: BLOCK as u32,
                 scheme: None,
                 journal_offset_bytes: 0,
@@ -309,22 +314,50 @@ fn read_object_through_model_drive(
     catalogued: &Catalogued,
     read_batch_blocks: u32,
 ) -> ModelObjectRead {
-    let root = crate::tests::TypedRoot::open_with_tape_inputs([(
-        ProvisionTapeInput {
-            tape_uuid: TAPE_UUID,
-            voltag: VOLTAG.into(),
-            block_size: BLOCK as u32,
-            parity: ParityConfig::None,
-            force: false,
-        },
-        remanence_state::LabelProvenance::Operator,
-        Some(remanence_state::MediaObservation {
-            generation: remanence_state::LtoGen::Lto9,
-            source: remanence_state::GenerationSource::Operator,
-        }),
-    )]);
+    read_object_through_model_drive_with_setup(
+        blocks,
+        layout,
+        catalogued,
+        read_batch_blocks,
+        &[],
+        None,
+        |_, _| {},
+    )
+}
+
+/// Provision additional tapes and finish catalogue setup after projection, before either read
+/// or the model command-log measurement. The session always stays on `TAPE_UUID`.
+/// Refusal tests check the ranged route immediately, so a mutation that admits that route
+/// cannot hide its failure behind a whole read that should never have been attempted.
+fn read_object_through_model_drive_with_setup(
+    blocks: Vec<Vec<u8>>,
+    layout: &RemTarObjectLayout,
+    catalogued: &Catalogued,
+    read_batch_blocks: u32,
+    additional_tapes: &[([u8; 16], &str)],
+    ranged_refusal_test: Option<&str>,
+    setup: impl FnOnce(&crate::tests::TypedRoot, &mut CatalogIndex),
+) -> ModelObjectRead {
+    let tapes = std::iter::once((TAPE_UUID, VOLTAG)).chain(additional_tapes.iter().copied());
+    let root = crate::tests::TypedRoot::open_with_tape_inputs(tapes.map(|(tape_uuid, voltag)| {
+        (
+            ProvisionTapeInput {
+                tape_uuid,
+                voltag: voltag.into(),
+                block_size: BLOCK as u32,
+                parity: ParityConfig::None,
+                force: false,
+            },
+            remanence_state::LabelProvenance::Operator,
+            Some(remanence_state::MediaObservation {
+                generation: remanence_state::LtoGen::Lto9,
+                source: remanence_state::GenerationSource::Operator,
+            }),
+        )
+    }));
     let mut index = root.catalog().write_handle();
-    project_object(&mut index, layout, catalogued);
+    project_object(&mut index, layout, catalogued, TAPE_UUID);
+    setup(&root, &mut index);
 
     let mut tape = VirtualTape::empty(64 * 1024 * 1024, BLOCK as u32);
     tape.records = std::iter::once(Record::Block(vec![0; BLOCK]))
@@ -379,6 +412,9 @@ fn read_object_through_model_drive(
     world.lock().expect("world lock").command_log.clear();
 
     let ranged = file_range_read_request(&index, &TAPE_UUID, OBJECT_ID, "", 0, 0);
+    if let Some(test) = ranged_refusal_test {
+        assert_case_4_refusal(test, ranged.as_ref().map(|_| ()).map_err(Clone::clone));
+    }
     let (chunk_tx, _chunk_rx) = crate::read_core::read_stream_channel(0);
     let result = stream_one_object(
         &mut index,
@@ -572,6 +608,147 @@ fn empty_file_id_read_is_refused_for_an_encrypted_copy() {
     assert_case_4_refusal("T5 (iii) ranged", read.ranged.map(|_| ()));
     assert_case_4_refusal("T5 (iii) whole", read.result);
     assert_eq!(read.commands, 0, "T5 (iii): a refusal issues no command");
+}
+
+/// PGL-TEST-R T2: an unknown representation cannot use either matching digest to answer a read.
+#[test]
+fn empty_file_id_read_is_refused_for_an_unknown_copy() {
+    let (blocks, layout) = one_member_object(b"one member of an unknown copy");
+    let member_sha256 = layout.files[0].file_sha256.expect("regular member hash");
+    let read = read_object_through_model_drive_with_setup(
+        blocks,
+        &layout,
+        &Catalogued {
+            content_hash: Some(member_sha256),
+            representation: OBJECT_INSTANCE_REPRESENTATION_UNKNOWN,
+            stored_digest: Some(member_sha256),
+            row_sha256: Some(member_sha256),
+        },
+        64,
+        &[],
+        Some("T2 ranged"),
+        |_, _| {},
+    );
+    assert_case_4_refusal("T2 ranged", read.ranged.map(|_| ()));
+    assert_case_4_refusal("T2 whole", read.result);
+    assert_eq!(read.commands, 0, "T2: a refusal issues no command");
+}
+
+/// PGL-TEST-R T3: the stored digest's bytes match, but its recorded algorithm is not SHA-256.
+/// Read the SQL plant through the catalogue before either route can use it.
+#[test]
+fn empty_file_id_read_is_refused_for_another_stored_digest_algorithm() {
+    let (blocks, layout) = two_member_object_with_flipped_member_1();
+    let read = read_object_through_model_drive_with_setup(
+        blocks,
+        &layout,
+        &Catalogued {
+            content_hash: Some([0x11; 32]),
+            stored_digest: Some([0x11; 32]),
+            ..Catalogued::without_content_hash()
+        },
+        64,
+        &[],
+        Some("T3 ranged"),
+        |root, index| {
+            let connection = rusqlite::Connection::open(&root.paths().sqlite_path).unwrap();
+            assert_eq!(
+                connection
+                    .execute(
+                        "update object_instances set stored_digest_algorithm = 'blake3' where object_id = ?1",
+                        [OBJECT_ID],
+                    )
+                    .unwrap(),
+                1,
+                "T3: plant exactly one copy"
+            );
+            let object = index.get_native_object(OBJECT_ID).unwrap().unwrap();
+            assert_eq!(object.instances.len(), 1);
+            let copy = &object.instances[0];
+            assert_eq!(copy.stored_digest_algorithm.as_deref(), Some("blake3"));
+            assert_eq!(copy.stored_digest.as_deref(), Some([0x11; 32].as_slice()));
+            assert_eq!(object.content_hash.as_deref(), Some([0x11; 32].as_slice()));
+        },
+    );
+    assert_case_4_refusal("T3 ranged", read.ranged.map(|_| ()));
+    assert_case_4_refusal("T3 whole", read.result);
+    assert_eq!(read.commands, 0, "T3: a refusal issues no command");
+}
+
+/// PGL-TEST-R T4: a sole file row and a plaintext copy both have digests other than the content
+/// hash, so neither the sole-member nor the stored-object branch may answer the read.
+#[test]
+fn empty_file_id_read_is_refused_when_neither_sole_member_nor_stored_digest_matches() {
+    let (blocks, layout) = one_member_object(b"one member with other catalogued digests");
+    let read = read_object_through_model_drive_with_setup(
+        blocks,
+        &layout,
+        &Catalogued {
+            content_hash: Some([0x11; 32]),
+            row_sha256: Some([0x22; 32]),
+            stored_digest: Some([0x33; 32]),
+            ..Catalogued::without_content_hash()
+        },
+        64,
+        &[],
+        Some("T4 ranged"),
+        |_, _| {},
+    );
+    assert_case_4_refusal("T4 ranged", read.ranged.map(|_| ()));
+    assert_case_4_refusal("T4 whole", read.result);
+    assert_eq!(read.commands, 0, "T4: a refusal issues no command");
+}
+
+/// PGL-TEST-R T5: another tape's matching copy cannot authorize a read on the session's tape.
+/// Both copies use tape file 1, so choosing the other copy would resolve a real session file.
+#[test]
+fn empty_file_id_read_is_refused_when_only_another_tapes_copy_matches() {
+    const OTHER_TAPE_UUID: [u8; 16] = [0xd6; 16];
+    let (blocks, layout) = two_member_object_with_flipped_member_1();
+    let read = read_object_through_model_drive_with_setup(
+        blocks,
+        &layout,
+        &Catalogued {
+            content_hash: Some([0x11; 32]),
+            stored_digest: Some([0x22; 32]),
+            ..Catalogued::without_content_hash()
+        },
+        64,
+        &[(OTHER_TAPE_UUID, "DRCORR02")],
+        Some("T5 ranged"),
+        |_, index| {
+            project_object(
+                index,
+                &layout,
+                &Catalogued {
+                    content_hash: Some([0x11; 32]),
+                    stored_digest: Some([0x11; 32]),
+                    ..Catalogued::without_content_hash()
+                },
+                OTHER_TAPE_UUID,
+            );
+            let object = index.get_native_object(OBJECT_ID).unwrap().unwrap();
+            assert_eq!(object.content_hash.as_deref(), Some([0x11; 32].as_slice()));
+            assert_eq!(object.instances.len(), 2, "T5: both copies are catalogued");
+            for (tape_uuid, digest) in [(TAPE_UUID, [0x22; 32]), (OTHER_TAPE_UUID, [0x11; 32])] {
+                let copy = object
+                    .instances
+                    .iter()
+                    .find(|copy| copy.tape_uuid.as_slice() == tape_uuid)
+                    .expect("the copy is on the expected tape");
+                assert_eq!(copy.tape_file_number, 1);
+                assert_eq!(
+                    copy.representation,
+                    OBJECT_INSTANCE_REPRESENTATION_PLAINTEXT
+                );
+                assert_eq!(copy.stored_digest_algorithm.as_deref(), Some("sha256"));
+                assert_eq!(copy.stored_digest.as_deref(), Some(digest.as_slice()));
+            }
+        },
+    );
+    assert_case_4_refusal("T5 ranged", read.ranged.map(|_| ()));
+    assert_case_4_refusal("T5 whole", read.result);
+    assert_eq!(read.commands, 0, "T5: a refusal issues no command");
 }
 
 /// SW-R1 T5 (iv), case 2: the catalogue's one file row has the content hash as its digest, and
