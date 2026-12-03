@@ -2,7 +2,6 @@
 //! public state facade; only the disposable database, WAL and SHM are removed.
 //! Reopening and startup_replay exercise today's actual restart/rebuild path.
 
-use ciborium::value::Value;
 use remanence_library::{
     motion::{LoadConfirmation, MotionAuthority, MotionCommand, MotionContext},
     outcome::CompletionEvidence,
@@ -10,7 +9,6 @@ use remanence_library::{
 use remanence_parity::ParityConfig;
 use remanence_state::library_log as lib;
 use remanence_state::*;
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -93,49 +91,6 @@ tape_catalog_dir = "{0}/cache/tapes"
             })
             .unwrap();
     }
-    fn audit(
-        &mut self,
-        event: AuditEvent,
-        subject: &str,
-        id: Option<String>,
-        detail: BTreeMap<String, Value>,
-    ) {
-        FileAuditLog::open(&self.state().paths().audit_dir, true)
-            .unwrap()
-            .append(AuditEventRecord {
-                actor: AuditActor::System,
-                source_layer: SourceLayer::Layer4,
-                operation_id: None,
-                session_id: None,
-                idempotency_key: None,
-                event,
-                subject: AuditSubject {
-                    kind: subject.into(),
-                    id,
-                },
-                detail,
-            })
-            .unwrap();
-        self.state().replay_audit_projection().unwrap();
-    }
-    // Minimal projector fixture, deliberately independent of the CLI crate to
-    // avoid a state -> CLI -> state dependency cycle. The real wire detail is
-    // covered by remanence-cli's
-    // current_empty_rebuild_cli_logless_provision_geometry_pool_kept, which runs
-    // `rem tape init` dispatch with fixture transports before deleting SQLite.
-    fn audited_provision(&mut self, id: u8, label: &str) {
-        self.provision(id, label);
-        self.audit(
-            AuditEvent::TapeProvisioned,
-            "tape",
-            Some(Uuid::from_bytes([id; 16]).to_string()),
-            BTreeMap::from([
-                ("voltag".into(), Value::Text(label.into())),
-                ("block_size".into(), Value::Integer(262144.into())),
-                ("pool_id".into(), Value::Text("archive".into())),
-            ]),
-        );
-    }
     fn drive(&mut self) -> Vec<u8> {
         self.index()
             .observe_drive(DriveObservationInput {
@@ -157,8 +112,8 @@ tape_catalog_dir = "{0}/cache/tapes"
 #[test]
 fn current_empty_rebuild_label_after_rebind_kept() {
     let mut s = State::new();
-    s.audited_provision(1, "B1001L9");
-    s.audited_provision(2, "B1002L9");
+    s.provision(1, "B1001L9");
+    s.provision(2, "B1002L9");
     s.state()
         .rebind_tape_label([2; 16], "B1001L9", [1; 16])
         .unwrap();
@@ -201,23 +156,6 @@ fn current_empty_rebuild_logless_provision_geometry_pool_kept() {
     s.empty_rebuild();
     let tape = s.index().get_tape(&[1; 16]).unwrap().unwrap();
     assert_eq!((tape.block_size, tape.pool_id, tape.voltag), before);
-}
-
-#[test]
-fn current_empty_rebuild_audited_logless_provision_geometry_pool_kept() {
-    let mut s = State::new();
-    s.audited_provision(1, "B1001L9");
-    let read = |s: &mut State| {
-        let tape = s.index().get_tape(&[1; 16]).unwrap().unwrap();
-        (tape.block_size, tape.pool_id, tape.voltag)
-    };
-    let before = read(&mut s);
-    assert_eq!(
-        before,
-        (Some(262144), Some("archive".into()), Some("B1001L9".into()))
-    );
-    s.empty_rebuild();
-    assert_eq!(read(&mut s), before);
 }
 
 /// The first landing keeps the readiness owner and LOAD budget from typed observations and intents.
@@ -391,7 +329,7 @@ fn current_empty_rebuild_retired_sealed_identity_kept() {
 #[test]
 fn current_empty_rebuild_cached_wrap_map_evicted_not_servable() {
     let mut s = State::new();
-    s.audited_provision(1, "B1001L9");
+    s.provision(1, "B1001L9");
     let control = s.state().calibration_control();
     let epoch = control.row([1; 16]).write_epoch;
     control.record_harvest_success([1; 16], epoch).unwrap();

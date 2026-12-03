@@ -2273,6 +2273,17 @@ mod tests {
     use crate::config::parse_config_toml;
     use crate::index::{StoredWrapDescriptor, TapeKindFilter, WrapMapCacheRecord};
 
+    /// The audit directory exists and holds no legacy segment (`*.remaudit`, the only files the old log
+    /// reads). Reads the directory itself, not the old log's reader.
+    fn assert_no_legacy_audit_segments(dir: &Path) {
+        let segments: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap_or_else(|error| panic!("read audit directory {}: {error}", dir.display()))
+            .map(|entry| entry.expect("read audit directory entry").path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "remaudit"))
+            .collect();
+        assert!(segments.is_empty(), "legacy audit segments: {segments:?}");
+    }
+
     pub(super) fn config_text(root: &Path) -> String {
         format!(
             r#"
@@ -3707,7 +3718,7 @@ pool_id = "camera.copy-a"
         );
     }
 
-    /// Persist recorded library geometry through live adoption, reopen and audit rebuild.
+    /// Persist recorded library geometry through live adoption, reopen and typed rebuild.
     #[test]
     fn bootstrap_adoption_preserves_recorded_library_geometry() {
         let mut custom = remanence_parity::default_scheme_for_block_size(512 * 1024);
@@ -3763,13 +3774,11 @@ pool_id = "camera.copy-a"
                     );
                 }
             }
-            let records = FileAuditLog::replay(&handle.paths.audit_dir).expect("read audit");
             drop(handle);
             let mut reopened = StateHandle::open_from_config_file(&config_path).expect("reopen");
             reopened
-                .index
-                .rebuild_from_authoritative_sources(&records, &[])
-                .expect("rebuild adoption from audit");
+                .rebuild_projection_from_tape_logs()
+                .expect("rebuild adoption from typed sources");
             let rebuilt = reopened.index.get_tape(&input.tape_uuid).unwrap().unwrap();
             assert_eq!(rebuilt, tape);
         }
@@ -3799,9 +3808,7 @@ pool_id = "camera.copy-a"
             );
             assert!(handle.index.get_tape(&input.tape_uuid).unwrap().is_none());
         }
-        assert!(FileAuditLog::replay(&handle.paths.audit_dir)
-            .unwrap()
-            .is_empty());
+        assert_no_legacy_audit_segments(&handle.paths.audit_dir);
     }
 
     /// D-C3a-S-1: typed records pin identity-only, idempotent adoption; with the bay's drive
@@ -3899,9 +3906,7 @@ pool_id = "camera.copy-a"
             adoption_records[0].envelope.idempotency_key,
             Some(*operation_id.as_bytes())
         );
-        assert!(FileAuditLog::replay(&handle.paths.audit_dir)
-            .unwrap()
-            .is_empty());
+        assert_no_legacy_audit_segments(&handle.paths.audit_dir);
 
         handle
             .write_handle()
