@@ -374,11 +374,13 @@ pub(crate) fn write_parity_object_to_selected_tape<S: BlockSink + ?Sized>(
                                 &io_memory,
                             )?;
                             let (capacity, _spool_permit) = capacity.into_parts();
+                            let mut staging_diagnostics = None;
                             write_canonical_plaintext_object_to_parity(
                                 &mut parity,
                                 tape_uuid,
                                 &prepared,
                                 capacity,
+                                &mut staging_diagnostics,
                             )
                         }
                         PreparedStoredObject::Encrypted(encrypted) => {

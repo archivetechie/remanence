@@ -143,6 +143,36 @@ pub(crate) fn write_batched_parity_to_selected_tape_after_replay_check(
         io_memory,
     )?;
     let (capacity, _spool_permit) = capacity.into_parts();
+    // Hold the ring's backing allocations alongside the spool permit, before taking the session.
+    let _ring_permit = if matches!(&stored, PreparedStoredObject::CanonicalPlaintext) {
+        let ring_bytes = super::staging::parity_staging_ring_bytes(selected.block_size);
+        Some(
+            io_memory
+                .try_reserve_with_available(ring_bytes)
+                .map_err(|available| {
+                    let active_parity_operations = io_memory.active_parity_diagnostics();
+                    tracing::warn!(
+                        required_spool_bytes = ring_bytes,
+                        available,
+                        %active_parity_operations,
+                        "parity staging ring reservation exceeds available memory"
+                    );
+                    PoolWriteError::ParitySpoolRefused {
+                        active_parity_operations,
+                        cause: Box::new(remanence_parity::ParityError::CapacityReserveExceeded {
+                            cause: remanence_parity::CapacityReserveCause::ParitySpoolCapacity,
+                            projected_object_blocks,
+                            remaining_blocks: None,
+                            reserve_blocks: None,
+                            remaining_spool_bytes: Some(available),
+                            required_spool_bytes: Some(ring_bytes),
+                        }),
+                    }
+                })?,
+        )
+    } else {
+        None
+    };
     let detached = session_state.take().ok_or_else(|| {
         PoolWriteError::InvalidInput("parity sink session state is unavailable".to_string())
     })?;
@@ -172,6 +202,7 @@ pub(crate) fn write_batched_parity_to_selected_tape_after_replay_check(
             return Err(error.into());
         }
     };
+    let mut staging_diagnostics = None;
     let write_report: Result<StreamingObjectWriteReport, PoolWriteError> = match &stored {
         PreparedStoredObject::Plaintext => {
             let readers = plaintext_readers.as_mut().ok_or_else(|| {
@@ -194,6 +225,7 @@ pub(crate) fn write_batched_parity_to_selected_tape_after_replay_check(
             selected.tape_uuid,
             &prepared,
             capacity,
+            &mut staging_diagnostics,
         ),
         PreparedStoredObject::Encrypted(encrypted) => write_encrypted_object_to_parity(
             &mut parity,
@@ -205,6 +237,12 @@ pub(crate) fn write_batched_parity_to_selected_tape_after_replay_check(
     };
     let transfer_elapsed = transfer_started.elapsed();
     let error_text = write_report.as_ref().err().map(ToString::to_string);
+    if let Some(diagnostics) = &staging_diagnostics {
+        let mut recorded = stats.get();
+        recorded.record_staging(diagnostics);
+        recorded.staging_ring_buffers = super::staging::PARITY_STAGING_RING_BUFFERS;
+        stats.set(recorded);
+    }
     super::prepare::log_transfer_diagnostics(
         &request,
         &selected,

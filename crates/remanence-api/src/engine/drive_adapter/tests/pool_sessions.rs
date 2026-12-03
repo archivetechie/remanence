@@ -1602,3 +1602,365 @@ fn assert_fresh_native_prefix(config: &remanence_state::RemConfig) {
         }
     }
 }
+
+/// Construct fixed canonical bytes with exactly the requested REM object geometry.
+fn pw1_canonical_object(f: &Fixture, id: u8, blocks: usize) -> (PathBuf, Uuid, String, Vec<u8>) {
+    let object_uuid = Uuid::from_bytes([id; 16]);
+    let caller = format!("pw1-canonical-{id}");
+    let path = f.root.path().join(format!("{caller}.rem-object"));
+    let mut options = remanence_format::RemTarObjectOptions::new(
+        object_uuid.to_string(),
+        &caller,
+        "2026-08-11T09:30:00Z",
+        Uuid::from_bytes([id.wrapping_add(1); 16]).to_string(),
+    );
+    options.chunk_size = BLOCK as usize;
+    let payload = vec![id; (blocks - 3) * BLOCK as usize];
+    let file_id = Uuid::from_bytes([id.wrapping_add(2); 16]).to_string();
+    let files = [remanence_format::RemTarFile {
+        path: "pw1/payload.bin",
+        file_id: &file_id,
+        data: &payload,
+        mtime: None,
+        executable: Some(false),
+    }];
+    let mut sink = remanence_library::FileBlockSink::create(&path, BLOCK as usize).unwrap();
+    let layout = remanence_format::write_rem_tar_object(&mut sink, &options, &files).unwrap();
+    sink.sync_all().unwrap();
+    assert_eq!(layout.projected_size_blocks, blocks as u64);
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes.len(), blocks * BLOCK as usize);
+    (path, object_uuid, caller, bytes)
+}
+
+/// Compare each durable locator with the catalog and the actual filemark-delimited media bytes.
+fn pw1_assert_receipt(f: &Fixture, receipt: &pb::ObjectRecord, bytes: &[u8]) {
+    let copy = &receipt.copies[0];
+    let start = copy.global_start_block.unwrap();
+    let end = copy.global_end_block.unwrap();
+    assert_eq!(end - start, (bytes.len() / BLOCK as usize) as u64);
+    let instances = f
+        .index()
+        .find_native_object_instances(&Uuid::from_slice(&receipt.object_id).unwrap().to_string())
+        .unwrap();
+    assert_eq!(instances.len(), 1);
+    assert_eq!(instances[0].tape_file_number, copy.tape_file_number);
+    assert_eq!(instances[0].global_start_block, Some(start));
+    assert_eq!(instances[0].global_end_block, Some(end));
+    let world = f.world.lock().unwrap();
+    let records = &world.tapes["HAND"].records;
+    let file_number = records[..start as usize]
+        .iter()
+        .filter(|record| matches!(record, Record::Filemark))
+        .count() as u64;
+    assert_eq!(file_number, copy.tape_file_number);
+    for (record, expected) in records[start as usize..end as usize]
+        .iter()
+        .zip(bytes.chunks_exact(BLOCK as usize))
+    {
+        match record {
+            Record::Block(actual) => assert_eq!(actual, expected),
+            Record::ZeroBlock(len) => {
+                assert_eq!(*len, BLOCK);
+                assert!(expected.iter().all(|byte| *byte == 0));
+            }
+            Record::Filemark => panic!("filemark inside canonical object"),
+        }
+    }
+    assert!(matches!(records[end as usize], Record::Filemark));
+}
+
+/// T1/T2: freeze every command and tape byte through checkpoint and odd-epoch closeout.
+#[test]
+fn pw1_canonical_parity_golden_and_command_counts() {
+    use remanence_state::tape_log::Record as Native;
+    use sha2::{Digest, Sha256};
+    let (f, state) = Fixture::with_parity(scheme(2));
+    let a = pw1_canonical_object(&f, 0xd1, 5);
+    let b = pw1_canonical_object(&f, 0xd4, 34);
+    let mut owner = f.owner(state);
+    owner.open_session("default").unwrap();
+    let command_start = command_count(&f);
+    let record_start = f.world.lock().unwrap().tapes["HAND"].records.len();
+    let native_start = native_records(&f.config).len();
+    let mut counts = Vec::new();
+    for (path, uuid, caller, bytes) in [&a, &b] {
+        let before = command_count(&f);
+        let appended = pw1_append_canonical(&owner, path, *uuid, caller).unwrap();
+        {
+            let commands = f.commands.lock().unwrap();
+            let interval = &commands[before..];
+            counts.push((
+                interval.iter().filter(|c| c[0] == 0x34).count(),
+                interval
+                    .iter()
+                    .filter(|c| matches!(c[0], 0x2b | 0x92))
+                    .count(),
+            ));
+        }
+        owner.checkpoint().unwrap();
+        let receipt = appended.durable_receipt.lock().unwrap().clone().unwrap();
+        pw1_assert_receipt(&f, &receipt, bytes);
+    }
+    let before_finish = native_records(&f.config);
+    let committed = before_finish
+        .iter()
+        .rev()
+        .find_map(|r| match r {
+            Native::Committed(c) => Some(c),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        committed.total - committed.protected,
+        1,
+        "odd A plus even B requires closeout"
+    );
+    assert!(!before_finish[native_start..]
+        .iter()
+        .any(|r| matches!(r, Native::ClosedOut(_))));
+    owner.finish().unwrap();
+    let natives = native_records(&f.config);
+    let closeouts: Vec<_> = natives[native_start..]
+        .iter()
+        .filter_map(|r| match r {
+            Native::ClosedOut(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(closeouts.len(), 1);
+    assert_eq!(closeouts[0].to_t - closeouts[0].from_w, 1);
+    let mut hash = Sha256::new();
+    let commands = f.commands.lock().unwrap();
+    for cdb in &commands[command_start..] {
+        hash.update(b"C");
+        hash.update((cdb.len() as u64).to_le_bytes());
+        hash.update(cdb);
+    }
+    let world = f.world.lock().unwrap();
+    let records = &world.tapes["HAND"].records[record_start..];
+    for (index, record) in records.iter().enumerate() {
+        match record {
+            Record::Block(bytes) => {
+                hash.update(b"B");
+                hash.update((bytes.len() as u64).to_le_bytes());
+                hash.update(bytes);
+                println!(
+                    "PW1 record {index}: block {} sha256={}",
+                    bytes.len(),
+                    crate::bytes_to_hex(&Sha256::digest(bytes))
+                );
+            }
+            Record::ZeroBlock(len) => {
+                hash.update(b"Z");
+                hash.update(u64::from(*len).to_le_bytes());
+                println!("PW1 record {index}: zero {len}");
+            }
+            Record::Filemark => {
+                hash.update(b"F");
+                println!("PW1 record {index}: filemark");
+            }
+        }
+    }
+    for native in &natives[native_start..] {
+        if let Native::Committed(c) = native {
+            hash.update(b"N");
+            hash.update(c.check.0.to_le_bytes());
+            hash.update([match c.provenance {
+                remanence_parity::CheckProvenance::Empty => 0,
+                remanence_parity::CheckProvenance::OriginalWrite => 1,
+            }]);
+            println!(
+                "PW1 committed check={} provenance={:?}",
+                c.check.0, c.provenance
+            );
+        }
+    }
+    let digest = crate::bytes_to_hex(&hash.finalize());
+    println!(
+        "PW1 T1 digest={digest} objects=5,34 commands={} records={}",
+        commands.len() - command_start,
+        records.len()
+    );
+    println!("PW1 T2 counts={counts:?}");
+    // Filled from the first G1 invocation, then held unchanged through G2.
+    const GOLDEN: &str = "2751ee9a2925abf716aaaba19ec924120f3436bfedba8964d1420986c0539026";
+    assert_eq!(
+        (counts, digest.as_str()),
+        (vec![(1, 0), (1, 0)], GOLDEN),
+        "T2 command counts and T1 full-interval digest"
+    );
+    remove_canonical_block_fault(a.1);
+    remove_canonical_block_fault(b.1);
+}
+
+/// T5: both producer and device failures keep their cause and allow a fresh owner retry.
+#[test]
+fn pw1_canonical_failures_keep_fence_and_recovery_outcomes() {
+    for (id, producer_fault) in [(0xe1, true), (0xe4, false)] {
+        let (f, state) = Fixture::with_parity(scheme(2));
+        let (path, uuid, caller, bytes) = pw1_canonical_object(&f, id, 24);
+        let mut owner = f.owner(state);
+        owner.open_session("default").unwrap();
+        let error = {
+            let _fault = if producer_fault {
+                Some(Fr1CanonicalReadFault::new(uuid))
+            } else {
+                *f.fault.lock().unwrap() = Some(0x0a);
+                None
+            };
+            pw1_append_canonical(&owner, &path, uuid, &caller).unwrap_err()
+        };
+        let cause = error
+            .pool_write_error
+            .as_deref()
+            .expect("original typed write error");
+        if producer_fault {
+            assert!(
+                matches!(cause, PoolWriteError::Io {
+                context: "read canonical plaintext REM object block", source, ..
+            } if source.to_string() == "PW-1 injected canonical block read failure"),
+                "{cause:?}"
+            );
+        } else {
+            assert!(
+                matches!(cause, PoolWriteError::TapeIo(remanence_library::TapeIoError {
+                kind: remanence_library::TapeIoErrorKind::Transport(ScsiError::TransportError {
+                    status: 0, host_status: 3, driver_status: 0, info: 1, sense,
+                }), ..
+            }) if sense.is_empty()),
+                "{cause:?}"
+            );
+        }
+        let _ = owner.finish();
+        let fences = f
+            .index()
+            .tape_io_admission_conflicts(&UUID, Some("HAND"))
+            .unwrap();
+        println!("PW1 T5 producer={producer_fault} cause={cause:?} conflicts={fences:?}");
+        assert!(fences.is_empty());
+        let mut retry = f.owner(f.reopen().unwrap());
+        retry.open_session("default").unwrap();
+        let appended = pw1_append_canonical(&retry, &path, uuid, &caller).unwrap();
+        retry.checkpoint().unwrap();
+        let receipt = appended.durable_receipt.lock().unwrap().clone().unwrap();
+        pw1_assert_receipt(&f, &receipt, &bytes);
+        retry.finish().unwrap();
+        println!("PW1 T5 producer={producer_fault} reopened fresh retry succeeded");
+    }
+}
+
+/// Keep T5's UUID-scoped read fault registered only for the guarded append.
+struct Fr1CanonicalReadFault(Uuid);
+impl Fr1CanonicalReadFault {
+    fn new(uuid: Uuid) -> Self {
+        set_canonical_block_fault(uuid, 20, false);
+        Self(uuid)
+    }
+}
+impl Drop for Fr1CanonicalReadFault {
+    fn drop(&mut self) {
+        remove_canonical_block_fault(self.0);
+    }
+}
+
+/// C: create a valid ordinal archive before admission and decode the fixture's media.
+#[test]
+fn fr1_canonical_payload_order_on_media() {
+    let (f, state) = Fixture::with_parity(scheme(2));
+    let uuid = Uuid::from_bytes([0xf1; 16]);
+    let caller = "fr1-ordered-canonical";
+    let path = f.root.path().join("fr1-ordered.rem-object");
+    let mut options = remanence_format::RemTarObjectOptions::new(
+        uuid.to_string(),
+        caller,
+        "2026-08-11T09:30:00Z",
+        Uuid::from_bytes([0xf2; 16]).to_string(),
+    );
+    options.chunk_size = BLOCK as usize;
+    let mut payload = vec![0x95; 31 * BLOCK as usize];
+    for (ordinal, block) in payload.chunks_exact_mut(BLOCK as usize).enumerate() {
+        block[..8].copy_from_slice(&(ordinal as u64).to_le_bytes());
+    }
+    let file_id = Uuid::from_bytes([0xf3; 16]).to_string();
+    let files = [remanence_format::RemTarFile {
+        path: "fr1/payload.bin",
+        file_id: &file_id,
+        data: &payload,
+        mtime: None,
+        executable: Some(false),
+    }];
+    let mut sink = remanence_library::FileBlockSink::create(&path, BLOCK as usize).unwrap();
+    let layout = remanence_format::write_rem_tar_object(&mut sink, &options, &files).unwrap();
+    sink.sync_all().unwrap();
+    assert_eq!(layout.projected_size_blocks, 34);
+    let first = &layout.files[0];
+    assert_eq!(first.data_offset % u64::from(BLOCK), 0);
+    assert_eq!(first.size_bytes, 31 * u64::from(BLOCK));
+    let payload_record = first.data_offset / u64::from(BLOCK);
+    assert!(
+        payload_record <= 8 && 9 < payload_record + 31,
+        "mutation slots 8,9 must be payload"
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes.len(), 34 * BLOCK as usize);
+    let mut owner = f.owner(state);
+    owner.open_session("default").unwrap();
+    let appended = pw1_append_canonical(&owner, &path, uuid, caller).unwrap();
+    owner.checkpoint().unwrap();
+    let receipt = appended.durable_receipt.lock().unwrap().clone().unwrap();
+    let copy = &receipt.copies[0];
+    let start = copy.global_start_block.unwrap();
+    let end = copy.global_end_block.unwrap();
+    assert_eq!(end - start, 34);
+    assert!(start + payload_record + 31 <= end);
+    let ordinals: Vec<_> = {
+        let world = f.world.lock().unwrap();
+        let records = &world.tapes["HAND"].records;
+        let first = (start + payload_record) as usize;
+        records[first..first + 31]
+            .iter()
+            .map(|record| match record {
+                Record::Block(block) => {
+                    assert_eq!(block.len(), BLOCK as usize);
+                    u64::from_le_bytes(block[..8].try_into().unwrap())
+                }
+                _ => panic!("ordinal payload must be a physical data block"),
+            })
+            .collect()
+    };
+    println!("FR1 C start={start} end={end} data_offset={} payload_record={payload_record} ordinals={ordinals:?}", first.data_offset);
+    assert_eq!(
+        ordinals,
+        (0..31).collect::<Vec<u64>>(),
+        "C media payload ordinals in input order"
+    );
+    pw1_assert_receipt(&f, &receipt, &bytes);
+    owner.finish().unwrap();
+}
+
+/// E: an unwind before submission must remove the unconsumed T5 read fault.
+#[test]
+fn fr1_read_fault_guard_cleans_early_unwind() {
+    let (f, state) = Fixture::with_parity(scheme(2));
+    let (path, uuid, caller, bytes) = pw1_canonical_object(&f, 0xf5, 24);
+    let mut owner = f.owner(state);
+    owner.open_session("default").unwrap();
+    let unwind = std::panic::catch_unwind(|| {
+        let _fault = Fr1CanonicalReadFault::new(uuid);
+        panic!("FR1 registration unwind sentinel");
+    })
+    .expect_err("deliberate pre-submission unwind");
+    assert_eq!(
+        unwind.downcast_ref::<&str>(),
+        Some(&"FR1 registration unwind sentinel")
+    );
+    // Do not remove or overwrite the registration: the fresh append proves cleanup.
+    let appended = pw1_append_canonical(&owner, &path, uuid, &caller)
+        .expect("E stale read-20 fault must be gone after early unwind");
+    owner.checkpoint().unwrap();
+    let receipt = appended.durable_receipt.lock().unwrap().clone().unwrap();
+    pw1_assert_receipt(&f, &receipt, &bytes);
+    owner.finish().unwrap();
+    println!("FR1 E pre-submission unwind caught; same UUID fresh append, checkpoint and receipt succeeded");
+}

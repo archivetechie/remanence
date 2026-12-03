@@ -1125,6 +1125,85 @@ pub(crate) fn open_prepared_readers(
     }
 }
 
+/// One object's read/flip fault, optionally carrying a producer-thread panic action.
+struct CanonicalBlockFault {
+    block_index: u64,
+    flip_byte: bool,
+    #[cfg(test)]
+    panic: Option<Box<dyn FnOnce() + Send>>,
+}
+
+/// Object-scoped, one-shot producer faults shared by test and actor threads.
+#[cfg(test)]
+static CANONICAL_BLOCK_FAULTS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<Uuid, CanonicalBlockFault>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Fail the read at `block_index`, or flip its first byte when `flip_byte` is true.
+#[cfg(test)]
+pub(crate) fn set_canonical_block_fault(object_uuid: Uuid, block_index: u64, flip_byte: bool) {
+    CANONICAL_BLOCK_FAULTS.lock().unwrap().insert(
+        object_uuid,
+        CanonicalBlockFault {
+            block_index,
+            flip_byte,
+            panic: None,
+        },
+    );
+}
+
+/// Run this UUID's action before the selected read, outside the fault-table lock.
+#[cfg(test)]
+pub(super) fn set_canonical_block_panic(
+    object_uuid: Uuid,
+    block_index: u64,
+    action: impl FnOnce() + Send + 'static,
+) {
+    CANONICAL_BLOCK_FAULTS.lock().unwrap().insert(
+        object_uuid,
+        CanonicalBlockFault {
+            block_index,
+            flip_byte: false,
+            panic: Some(Box::new(action)),
+        },
+    );
+}
+
+/// Fire only the selected object's test action, after releasing the table mutex.
+#[cfg(test)]
+fn fire_canonical_block_panic(fault: &mut Option<CanonicalBlockFault>, block_index: u64) {
+    if let Some(fault) = fault
+        .as_mut()
+        .filter(|fault| fault.block_index == block_index)
+    {
+        if let Some(action) = fault.panic.take() {
+            action();
+        }
+    }
+}
+
+/// Production canonical producers have no panic injection.
+#[cfg(not(test))]
+fn fire_canonical_block_panic(_fault: &mut Option<CanonicalBlockFault>, _block_index: u64) {}
+
+/// Remove a test's fault even when admission prevented its producer from starting.
+#[cfg(test)]
+pub(crate) fn remove_canonical_block_fault(object_uuid: Uuid) {
+    CANONICAL_BLOCK_FAULTS.lock().unwrap().remove(&object_uuid);
+}
+
+/// Consume this object's test fault once on the thread running its producer.
+#[cfg(test)]
+fn take_canonical_block_fault(object_uuid: Uuid) -> Option<CanonicalBlockFault> {
+    CANONICAL_BLOCK_FAULTS.lock().unwrap().remove(&object_uuid)
+}
+
+/// Production canonical producers have no injected faults.
+#[cfg(not(test))]
+fn take_canonical_block_fault(_object_uuid: Uuid) -> Option<CanonicalBlockFault> {
+    None
+}
+
 pub(crate) fn write_canonical_plaintext_blocks(
     sink: &mut dyn BlockSink,
     prepared: &PreparedPoolObject,
@@ -1144,7 +1223,19 @@ pub(crate) fn write_canonical_plaintext_blocks(
     })?);
     let mut hashing = ObjectDigestBlockSink::new(sink);
     let mut block = vec![0u8; prepared.options.chunk_size];
-    for _ in 0..prepared.plan.layout.projected_size_blocks {
+    let mut fault = take_canonical_block_fault(prepared.object_uuid);
+    for block_index in 0..prepared.plan.layout.projected_size_blocks {
+        fire_canonical_block_panic(&mut fault, block_index);
+        if fault
+            .as_ref()
+            .is_some_and(|fault| fault.block_index == block_index && !fault.flip_byte)
+        {
+            return Err(PoolWriteError::Io {
+                context: "read canonical plaintext REM object block",
+                path: path.clone(),
+                source: io::Error::other("PW-1 injected canonical block read failure"),
+            });
+        }
         reader
             .read_exact(&mut block)
             .map_err(|source| PoolWriteError::Io {
@@ -1152,6 +1243,12 @@ pub(crate) fn write_canonical_plaintext_blocks(
                 path: path.clone(),
                 source,
             })?;
+        if fault
+            .as_ref()
+            .is_some_and(|fault| fault.block_index == block_index && fault.flip_byte)
+        {
+            block[0] ^= 1;
+        }
         let outcome = hashing.write_block(&block)?;
         if usize::try_from(outcome.bytes_written).ok() != Some(block.len()) || outcome.end_of_medium
         {
@@ -1314,9 +1411,17 @@ pub(crate) fn write_canonical_plaintext_object_to_parity(
     tape_uuid: TapeUuid,
     prepared: &PreparedPoolObject,
     capacity: TerminalTripleObjectReservation,
+    staging_diagnostics: &mut Option<super::staging::StagingPhaseDiagnostics>,
 ) -> Result<StreamingObjectWriteReport, PoolWriteError> {
+    *staging_diagnostics = None;
     let opened = parity.begin_object_with_terminal_triple_reservation(capacity)?;
-    let object_digest = write_canonical_plaintext_blocks(parity, prepared)?;
+    let outcome = super::staging::run_parity_staged_transfer(
+        parity,
+        prepared.options.chunk_size,
+        |staged| write_canonical_plaintext_blocks(staged, prepared),
+    )?;
+    *staging_diagnostics = Some(outcome.staging_diagnostics);
+    let object_digest = outcome.result?;
     let object_close = parity.finish_object()?;
     if opened.0 != object_close.tape_file_number
         || object_close.data_block_count != prepared.plan.layout.projected_size_blocks
