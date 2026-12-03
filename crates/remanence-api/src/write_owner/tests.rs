@@ -4621,6 +4621,72 @@ fn session_open_immediate_load_begins_its_owner_under_the_typed_runtime() {
     );
 }
 
+/// Session open re-sends an immediate LOAD rejected by a notice and completes readiness.
+#[cfg(target_os = "linux")]
+#[test]
+fn session_open_load_ua_is_resent_under_typed_runtime() {
+    let root = tempfile::tempdir().unwrap();
+    let (_runtime, catalog) = runtime_backed_catalog(root.path());
+    let mut index = catalog.write_handle();
+    // The drive's source identity, as discovery records it before any session opens.
+    index
+        .observe_drive(remanence_state::DriveObservationInput {
+            serial: "DRV_MOVE_OBS".to_string(),
+            identity_source: "DvcidAndInquiry".to_string(),
+            vendor: Some("HPE".to_string()),
+            product: Some("Ultrium 9-SCSI".to_string()),
+            firmware_rev: Some("R1.0".to_string()),
+            managed: "rem".to_string(),
+            library_serial: Some("DEC418146K_LL02".to_string()),
+            element_address: Some(0x0100),
+            observed_at_utc: None,
+        })
+        .expect("discovery records the drive");
+    let (mut drive, log) = open_test_drive_with_load_script(
+        "DEC418146K_LL02",
+        vec![Some(readiness_fixed_sense(0x02, 0x04, 0x02)), None],
+        None,
+        vec![readiness_fixed_sense(0x06, 0x28, 0x00)],
+    );
+    let ctx = SessionOpenReadinessContext {
+        action: "open write session",
+        bay: 0x0100,
+        library_serial: "DEC418146K_LL02",
+        barcode: Some("AOX030L9"),
+        source_slot: Some(0x03eb),
+        drive_serial: Some("DRV_MOVE_OBS"),
+        needs_drive_load: true,
+        load_continues_move: true,
+        lifecycle: None,
+    };
+
+    session_open_short_probe_or_load(&mut index, &mut drive, ctx)
+        .expect("the typed runtime accepts the session-open readiness owner");
+
+    let control_cdbs = log
+        .borrow()
+        .iter()
+        .filter(|cdb| matches!(cdb.first(), Some(0x00 | 0x1b)))
+        .map(|cdb| (cdb[0], cdb[1], cdb[4]))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        control_cdbs,
+        vec![
+            (0x00, 0x00, 0x00),
+            (0x1b, 0x01, 0x01),
+            (0x1b, 0x01, 0x01),
+            (0x00, 0x00, 0x00)
+        ]
+    );
+    assert!(
+        index
+            .list_active_media_readiness_operations(Some("DEC418146K_LL02"))
+            .expect("active fences")
+            .is_empty(),
+        "a ready session-open probe leaves no active fence"
+    );
+}
+
 /// The session-open fence for a drive that is not ready (the other of the two paths that begin
 /// their own readiness owner): on a runtime-backed state the owner is accepted and the fence is
 /// recorded and returned, not a recording-failure status.
@@ -5434,6 +5500,17 @@ fn open_test_drive_with_scripts(
     tur_senses: Vec<Option<Vec<u8>>>,
     load_sense: Option<Vec<u8>>,
 ) -> (DriveHandle, RecordingLog) {
+    open_test_drive_with_load_script(library_serial, tur_senses, load_sense, Vec::new())
+}
+
+/// One-shot LOAD answers precede the persistent failure, sharing the existing transport.
+#[cfg(target_os = "linux")]
+fn open_test_drive_with_load_script(
+    library_serial: &str,
+    tur_senses: Vec<Option<Vec<u8>>>,
+    load_sense: Option<Vec<u8>>,
+    load_senses: Vec<Vec<u8>>,
+) -> (DriveHandle, RecordingLog) {
     let library = test_changer_library(library_serial);
     let policy = remanence_library::StaticAllowlist::new([library.serial.as_str()]);
     let log = RecordingLog::new();
@@ -5449,6 +5526,7 @@ fn open_test_drive_with_scripts(
     ]);
     let mut tur_senses = Some(tur_senses);
     let mut load_sense = Some(load_sense);
+    let mut load_senses = Some(load_senses);
     let mut handle = library
         .open_with(&policy, move |path| {
             if path == Path::new("/dev/sg-mock") {
@@ -5467,6 +5545,7 @@ fn open_test_drive_with_scripts(
                     tur_senses.take().expect("TUR script consumed once"),
                 );
                 script.load_sense = load_sense.take().expect("load script consumed once");
+                script.load_senses = load_senses.take().expect("load queue consumed once").into();
                 Ok::<_, remanence_library::IoErrorKind>(Box::new(RecordingTransport::with_log(
                     script,
                     log_for_factory.clone(),
@@ -5492,6 +5571,8 @@ struct TurScriptTransport<T> {
     tur_senses: std::collections::VecDeque<Option<Vec<u8>>>,
     /// The sense an SSC LOAD ends in, when it is to fail.
     load_sense: Option<Vec<u8>>,
+    /// One-shot LOAD senses, consumed before the persistent answer; empty by default.
+    load_senses: std::collections::VecDeque<Vec<u8>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -5501,6 +5582,7 @@ impl<T> TurScriptTransport<T> {
             inner,
             tur_senses: tur_senses.into(),
             load_sense: None,
+            load_senses: Default::default(),
         }
     }
 }
@@ -5526,7 +5608,11 @@ impl<T: SgTransport> SgTransport for TurScriptTransport<T> {
             }
         }
         if cdb.first() == Some(&0x1b) {
-            if let Some(sense) = self.load_sense.clone() {
+            if let Some(sense) = self
+                .load_senses
+                .pop_front()
+                .or_else(|| self.load_sense.clone())
+            {
                 return Err(remanence_library::ScsiError::CheckCondition {
                     sense,
                     bytes_transferred: 0,

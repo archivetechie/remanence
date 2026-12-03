@@ -338,7 +338,7 @@ fn not_ready_condition(key: u8, asc: u8, ascq: u8) -> bool {
     key == 0x02 && matches!((asc, ascq), (0x3b, 0x12) | (0x04, 0x01) | (0x04, 0x18))
 }
 
-fn ready_transition(key: u8, asc: u8, ascq: u8) -> bool {
+pub(crate) fn ready_transition(key: u8, asc: u8, ascq: u8) -> bool {
     key == 0x06 && matches!((asc, ascq), (0x28, 0x00) | (0x29, _) | (0x3b, 0x12 | 0x13))
 }
 

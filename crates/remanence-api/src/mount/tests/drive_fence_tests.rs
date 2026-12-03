@@ -740,3 +740,38 @@ async fn x22_inventory_slot_error_invalidates_calibration() {
         state.begin_shutdown();
     }
 }
+
+/// The standalone export loader closes a refused LOAD intent before re-sending.
+#[tokio::test]
+async fn load_ua_standalone_loader_retries_under_runtime_authority() {
+    for armed in [false, true] {
+        let root = crate::tests::TypedRoot::open_with_tapes(&[(TAPE, LABEL)]);
+        let world = world(false, false);
+        let mut library = open_library(&world);
+        let index = root.catalog().write_handle();
+        {
+            let mut world = world.lock().unwrap();
+            if armed {
+                world.drive_states.get_mut(&BAY).unwrap().load_senses = [(6, 0x28, 0)].into();
+            }
+            world.command_log.clear();
+        }
+        let result = load_tape_by_uuid(
+            &index,
+            &mut library,
+            &remanence_library::StaticAllowlist::new([SERIAL]),
+            &TAPE,
+        );
+        assert!(result.is_ok(), "armed={armed}: {:?}", result.err());
+        let world = world.lock().unwrap();
+        assert_eq!(
+            world
+                .command_log
+                .iter()
+                .filter(|c| { c.role == DeviceRole::Drive { bay: BAY } && c.opcode == 0x1b })
+                .count(),
+            if armed { 2 } else { 1 },
+        );
+        assert_eq!(world.loaded_barcode(BAY), Some(LABEL));
+    }
+}
