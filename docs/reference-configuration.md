@@ -398,8 +398,8 @@ Serves `rem top` and the live-status RPC. Optional.
 Tape I/O batching and staging-ring settings. Optional. Fixed-block pipelined
 submission is the only path for streaming restores and staged nonparity writes,
 and a key for any other mode is rejected. Full verification uses its own strict
-batch reader, which issues fixed-block commands of the same size but does
-not use these settings.
+batch reader. Its fixed-block commands also use the configured read count and
+sg grant.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
