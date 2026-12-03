@@ -81,6 +81,7 @@ pub struct ApiState {
     pub(crate) managed_library_serials: Arc<HashSet<String>>,
     pub(crate) drive_pool: Option<crate::write_owner::DrivePool>,
     pub(crate) spool_dir: Option<Arc<PathBuf>>,
+    pub(crate) local_source_roots: Arc<crate::LocalSourceRoots>,
     pub(crate) spool_budget_bytes: Option<u64>,
     pub(crate) spool_limit: SpoolLimit,
     /// Bytes that disk-spool appends were admitted for and have not yet written, daemon-wide.
@@ -308,6 +309,7 @@ impl ApiState {
             managed_library_serials: Arc::new(managed_library_serials),
             drive_pool: None,
             spool_dir: None,
+            local_source_roots: Arc::default(),
             spool_budget_bytes: None,
             spool_limit: SpoolLimit::default(),
             spool_arriving_bytes: Arc::default(),
@@ -368,6 +370,12 @@ impl ApiState {
             reserve_bytes,
             free_bytes: Arc::new(free_bytes),
         };
+        self
+    }
+
+    /// Install the exact directory handles checked before writable startup.
+    pub fn with_local_source_roots(mut self, roots: crate::LocalSourceRoots) -> Self {
+        self.local_source_roots = Arc::new(roots);
         self
     }
 

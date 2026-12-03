@@ -1336,10 +1336,13 @@ impl WriteSessionState<'_> {
                 } else if self.parity_session.is_some() {
                     parity_raw_write_attempted
                 } else {
-                    stream_control
-                        .as_ref()
-                        .map(|control| control.tape_started())
-                        .unwrap_or(true)
+                    // This one typed refusal is proved to precede every object
+                    // WRITE. Other library nonparity errors retain the fallback.
+                    !matches!(err, PoolWriteError::AdmissionContentMismatch { .. })
+                        && stream_control
+                            .as_ref()
+                            .map(|control| control.tape_started())
+                            .unwrap_or(true)
                 };
                 if tape_started {
                     self.append_gate.record_failure();

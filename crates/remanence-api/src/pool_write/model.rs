@@ -219,9 +219,12 @@ pub enum WriteObjectSource {
         path: PathBuf,
         /// Optional validated decimal PAX timestamp supplied by the caller.
         mtime: Option<String>,
-        /// SHA-256 computed by the daemon while receiving the spool.
+        /// SHA-256 measured during receive, or the local start's declared digest.
+        /// Fresh admission and the writer check it; replay compares it with the
+        /// stored or same-session pending record's digest.
         content_sha256: [u8; 32],
-        /// Byte count measured alongside the receipt digest.
+        /// Byte count measured during receive, or the local start's declared size,
+        /// checked against the opened file.
         received_bytes: u64,
         /// Configured serial mode or the overlap admission condition that fails.
         staging_reason: &'static str,
@@ -877,6 +880,14 @@ pub enum PoolWriteError {
         /// Expected SHA-256 as lowercase hex.
         expected: String,
         /// Actual prepared payload SHA-256 as lowercase hex.
+        actual: String,
+    },
+    /// Returned only by fresh canonical admission, before any WRITE for the object.
+    #[error("content SHA-256 mismatch: expected {expected}, actual {actual}")]
+    AdmissionContentMismatch {
+        /// Declared SHA-256 as lowercase hex.
+        expected: String,
+        /// Raw admission SHA-256 as lowercase hex, including all padding.
         actual: String,
     },
     /// A caller-object replay found the key bound to different content.

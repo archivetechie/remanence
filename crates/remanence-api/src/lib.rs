@@ -81,6 +81,7 @@ mod audit_query_service;
 mod auth;
 mod calibration;
 mod catalog_conversion;
+mod local_source;
 pub use append_admission::{
     admit_checkpointed_tape, admit_initialized_tape, status_marks_torn_tail, AppendAdmission,
 };
@@ -151,6 +152,7 @@ pub use drive_collection::observe_configured_library_drives;
 pub(crate) use hex_encoding::bytes_to_hex;
 pub use library::LibraryServiceApi;
 pub(crate) use live_status::{DriveByteCounters, LibrarySnapshot};
+pub use local_source::LocalSourceRoots;
 pub use mount::{load_tape_by_uuid, LoadByUuidError};
 pub use pool_write::{
     can_read, can_write, check_writability_preconditions, lto_generation_from_density,

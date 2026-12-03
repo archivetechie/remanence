@@ -1333,6 +1333,7 @@ pub(crate) fn status_from_pool_write_error(
         }
         PoolWriteError::TerminalCloseRequired { .. } => Status::resource_exhausted(message),
         PoolWriteError::ContentHashMismatch { .. } => Status::failed_precondition(message),
+        PoolWriteError::AdmissionContentMismatch { .. } => Status::failed_precondition(message),
         PoolWriteError::WriteAdmissionConflict(_) => Status::aborted(message),
         PoolWriteError::ObjectWriteMedia(_) => Status::failed_precondition(message),
         PoolWriteError::TapeIdentity(crate::pool_write::TapeIdentityError::Io(error)) => {

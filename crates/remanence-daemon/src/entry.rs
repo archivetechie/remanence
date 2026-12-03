@@ -108,6 +108,21 @@ pub async fn main_entry_with_registry(
             return ExitCode::from(1);
         }
     };
+    // Check before the state lock or any directory creation changes the filesystem.
+    let local_source_roots = if config.daemon.read_only {
+        None
+    } else {
+        match remanence_api::LocalSourceRoots::open_and_check(
+            &config.daemon.local_source_roots,
+            &config.daemon.spool_dir_or_default(),
+        ) {
+            Ok(roots) => Some(roots),
+            Err(error) => {
+                stderr_message!("{error}");
+                return ExitCode::from(1);
+            }
+        }
+    };
     warn_io_memory_sanity(config.daemon.io_memory_ceiling);
 
     // The state lock is a process-lifetime ownership boundary, not merely an
@@ -266,7 +281,17 @@ pub async fn main_entry_with_registry(
                 return ExitCode::from(1);
             }
         };
-        apply_spool_kind(state, spool_kind, &spool_dir, spool_budget.available_bytes)
+        let state = state.with_local_source_roots(
+            local_source_roots.expect("writable startup checked the roots"),
+        );
+        let state = apply_spool_kind(state, spool_kind, &spool_dir, spool_budget.available_bytes);
+        if !config.daemon.local_source_roots.is_empty() {
+            stderr_message!(
+                "{}",
+                local_source_success_line(&config.daemon.local_source_roots, &spool_dir)
+            );
+        }
+        state
     };
 
     let state = state.with_foreign_formats(foreign_formats);
@@ -874,9 +899,304 @@ fn warn_io_memory_sanity(ceiling: u64) {
     }
 }
 
+/// Describe the configured roots only after the spool kind has been applied.
+fn local_source_success_line(roots: &[std::path::PathBuf], spool: &Path) -> String {
+    format!(
+        "rem-daemon: local source roots {} on the spool filesystem of {}",
+        roots
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+        spool.display(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T5 checks whole startup messages without invoking any mutating startup step.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_source_startup_refusals_preserve_the_filesystem() {
+        use remanence_api::LocalSourceRoots;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let spool = base.join("spool");
+        let root = base.join("source");
+        std::fs::create_dir(&spool).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let refuse = |roots: &[std::path::PathBuf], spool: &Path, blamed: &Path, reason: &str| {
+            let error = LocalSourceRoots::open_and_check(roots, spool).unwrap_err();
+            assert_eq!(
+                error,
+                format!(
+                    "error: configure local source root {} for the spool {}: {reason}",
+                    blamed.display(),
+                    spool.display()
+                )
+            );
+            println!("T5 {error}");
+        };
+        let regular = base.join("regular");
+        std::fs::write(&regular, b"unchanged").unwrap();
+        LocalSourceRoots::open_and_check(&[], &regular.join("unresolvable")).unwrap();
+        refuse(
+            std::slice::from_ref(&regular),
+            &spool,
+            &regular,
+            "not a directory",
+        );
+        let absent = base.join("absent");
+        let missing_error = std::fs::metadata(&absent).unwrap_err();
+        refuse(
+            std::slice::from_ref(&absent),
+            &spool,
+            &absent,
+            &format!("not an existing directory: {missing_error}"),
+        );
+        refuse(
+            std::slice::from_ref(&spool),
+            &spool,
+            &spool,
+            "overlaps the spool",
+        );
+        refuse(&[base.to_path_buf()], &spool, base, "overlaps the spool");
+        let inside = spool.join("inside");
+        std::fs::create_dir(&inside).unwrap();
+        refuse(
+            std::slice::from_ref(&inside),
+            &spool,
+            &inside,
+            "overlaps the spool",
+        );
+
+        let other = base.join("other");
+        std::fs::create_dir(&other).unwrap();
+        let lexical_other = root.join("../other");
+        refuse(
+            &[root.clone(), lexical_other.clone()],
+            &spool,
+            &lexical_other,
+            &format!("overlaps the local source root {}", root.display()),
+        );
+        let alias = base.join("alias");
+        symlink(&root, &alias).unwrap();
+        refuse(
+            &[root.clone(), alias.clone()],
+            &spool,
+            &alias,
+            &format!("overlaps the local source root {}", root.display()),
+        );
+
+        // The configured spool path is disjoint; its existing symlink ancestor
+        // resolves beneath the root, and the still absent suffix must stay absent.
+        let sentinel = root.join("sentinel");
+        std::fs::write(&sentinel, b"root content").unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let before_mode = std::fs::metadata(&root).unwrap().permissions().mode();
+        let before_entries = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        let future_spool = alias.join("absent/spool");
+        refuse(
+            std::slice::from_ref(&root),
+            &future_spool,
+            &root,
+            "overlaps the spool",
+        );
+        assert!(!root.join("absent").exists());
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().permissions().mode(),
+            before_mode
+        );
+        assert_eq!(
+            std::fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>(),
+            before_entries
+        );
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"root content");
+
+        let owned = spool.join("spool-01234567-89ab-cdef-0123-456789abcdef.bin");
+        std::fs::write(&owned, b"caller content").unwrap();
+        std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let before_mode = std::fs::metadata(&spool).unwrap().permissions().mode();
+        refuse(
+            std::slice::from_ref(&spool),
+            &spool,
+            &spool,
+            "overlaps the spool",
+        );
+        assert_eq!(
+            std::fs::metadata(&spool).unwrap().permissions().mode(),
+            before_mode
+        );
+        assert_eq!(std::fs::read(&owned).unwrap(), b"caller content");
+
+        LocalSourceRoots::open_and_check(std::slice::from_ref(&root), &spool).unwrap();
+        LocalSourceRoots::open_and_check(std::slice::from_ref(&root), &base.join("new/spool"))
+            .unwrap();
+        assert!(!base.join("new").exists());
+        assert_eq!(
+            local_source_success_line(&[root.clone(), other.clone()], &spool),
+            format!(
+                "rem-daemon: local source roots {},{} on the spool filesystem of {}",
+                root.display(),
+                other.display(),
+                spool.display()
+            )
+        );
+        refuse(
+            std::slice::from_ref(&root),
+            &base.join("missing/../spool"),
+            &root,
+            "cannot resolve the spool's path: parent component",
+        );
+        let dangling = base.join("dangling");
+        symlink(base.join("nowhere"), &dangling).unwrap();
+        let error = std::fs::canonicalize(&dangling).unwrap_err();
+        refuse(
+            std::slice::from_ref(&root),
+            &dangling,
+            &root,
+            &format!("cannot resolve the spool's path: {error}"),
+        );
+        // FR1: a symlinked ancestor gives the spool a second spelling. These
+        // production calls preserve full diagnostics and every fixture endpoint.
+        {
+            use std::os::unix::fs::MetadataExt;
+            let tree = base.join("fr1-tree");
+            let nested = tree.join("nested");
+            std::fs::create_dir_all(&nested).unwrap();
+            let alias = base.join("fr1-alias");
+            symlink(&tree, &alias).unwrap();
+            let sentinel = tree.join("spool-11234567-89ab-cdef-0123-456789abcdef.bin");
+            std::fs::write(&sentinel, b"FR1 caller sentinel").unwrap();
+            std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o750)).unwrap();
+            let identity = |path: &Path| {
+                let m = std::fs::metadata(path).unwrap();
+                (m.dev(), m.ino())
+            };
+            let snapshot = || {
+                let m = std::fs::metadata(&tree).unwrap();
+                let mut entries = std::fs::read_dir(&tree)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect::<Vec<_>>();
+                entries.sort();
+                (
+                    identity(&tree),
+                    identity(&sentinel),
+                    m.mode(),
+                    entries,
+                    std::fs::read(&sentinel).unwrap(),
+                )
+            };
+            assert_eq!(identity(&tree), identity(&alias));
+            assert_eq!(identity(&tree), identity(&alias.join("nested/..")));
+            let before = snapshot();
+            for (root, spool) in [
+                (tree.clone(), alias.clone()),
+                (tree.clone(), alias.join("nested")),
+                (nested.clone(), alias.clone()),
+                (tree.clone(), alias.join("missing/spool")),
+            ] {
+                println!(
+                    "FR1 T5 root={} spool={} root_identity={:?} existing_spool_identity={:?}",
+                    root.display(),
+                    spool.display(),
+                    identity(&root),
+                    std::fs::metadata(&spool).ok().map(|m| (m.dev(), m.ino()))
+                );
+                refuse(
+                    std::slice::from_ref(&root),
+                    &spool,
+                    &root,
+                    "overlaps the spool",
+                );
+                assert_eq!(snapshot(), before);
+            }
+            // The held existing spool parent contains the root, but an absent
+            // spool suffix cannot itself contain that existing sibling root.
+            LocalSourceRoots::open_and_check(
+                std::slice::from_ref(&nested),
+                &alias.join("missing/spool"),
+            )
+            .unwrap();
+            assert!(!tree.join("missing").exists());
+            assert_eq!(snapshot(), before);
+            refuse(
+                &[tree.clone(), alias.clone()],
+                &spool,
+                &alias,
+                &format!("overlaps the local source root {}", tree.display()),
+            );
+            assert_eq!(snapshot(), before);
+            let folded = base.join("FR1-CaseFold");
+            let folded_alias = base.join("fr1-casefold");
+            std::fs::create_dir(&folded).unwrap();
+            if folded_alias.is_dir() {
+                assert_eq!(identity(&folded), identity(&folded_alias));
+                let a = std::fs::canonicalize(&folded).unwrap();
+                let b = std::fs::canonicalize(&folded_alias).unwrap();
+                if !a.starts_with(&b) && !b.starts_with(&a) {
+                    refuse(
+                        std::slice::from_ref(&folded),
+                        &folded_alias,
+                        &folded,
+                        "overlaps the spool",
+                    );
+                } else {
+                    println!("SKIP FR1 genuine disjoint resolved alias: filesystem resolves case to the same spelling");
+                }
+            } else {
+                println!("SKIP FR1 genuine case-fold alias: fixture filesystem is case-sensitive; use isolated real-handle controlled-spelling witness");
+            }
+        }
+    }
+
+    /// T5's real cross-device case is optional when the sandbox cannot create there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_source_startup_refuses_another_filesystem() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let spool = temp.path().join("spool");
+        std::fs::create_dir(&spool).unwrap();
+        let other = match tempfile::Builder::new()
+            .prefix("swr2ip-t5-")
+            .tempdir_in("/dev/shm")
+        {
+            Ok(other) => other,
+            Err(error) => {
+                println!("SKIP T5 /dev/shm: absent or not writable: {error}");
+                return;
+            }
+        };
+        if std::fs::metadata(other.path()).unwrap().dev()
+            == std::fs::metadata(&spool).unwrap().dev()
+        {
+            println!("SKIP T5 /dev/shm: on the spool's device");
+            return;
+        }
+        let error =
+            remanence_api::LocalSourceRoots::open_and_check(&[other.path().to_path_buf()], &spool)
+                .unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "error: configure local source root {} for the spool {}: not on the spool's mount",
+                other.path().display(),
+                spool.display()
+            )
+        );
+        println!("T5 {error}");
+    }
 
     #[test]
     fn startup_reconciliation_removes_owned_orphans_and_preserves_foreign_files() {

@@ -289,6 +289,7 @@ impl WriteSessionApi {
             expected_object_id,
             input_kind,
             logical_start,
+            local_path,
         ) = match first.payload {
             Some(pb::append_object_message::Payload::Start(start)) => {
                 if let Some(mtime) = &start.mtime {
@@ -316,6 +317,7 @@ impl WriteSessionApi {
                     None,
                     WriteObjectInputKind::LogicalFile,
                     Some(start),
+                    None,
                 )
             }
             Some(pb::append_object_message::Payload::CanonicalStart(start)) => {
@@ -362,6 +364,54 @@ impl WriteSessionApi {
                     Some(expected_object_id),
                     WriteObjectInputKind::CanonicalPlaintextRemObject,
                     None,
+                    None,
+                )
+            }
+            Some(pb::append_object_message::Payload::CanonicalLocalStart(start)) => {
+                if self.state.local_source_roots.is_empty() {
+                    return Err(Status::failed_precondition(
+                        "canonical local start is not enabled: daemon.local_source_roots is empty",
+                    ));
+                }
+                let session_id =
+                    Uuid::from_bytes(decode_uuid_bytes(&start.session_id, "session_id")?);
+                if start.declared_size_bytes == 0 {
+                    return Err(Status::invalid_argument(
+                        "canonical REM object declared_size_bytes must be nonzero",
+                    ));
+                }
+                let start_digest =
+                    expected_content_digest(None, start.expected_plaintext_digest.as_ref())?
+                        .ok_or_else(|| {
+                            Status::invalid_argument(
+                                "canonical REM object expected_plaintext_digest is required",
+                            )
+                        })?;
+                let expected_object_id =
+                    decode_uuid_bytes(&start.expected_object_id, "expected_object_id")?;
+                if Uuid::from_bytes(expected_object_id).is_nil() {
+                    return Err(Status::invalid_argument(
+                        "canonical REM object expected_object_id must not be nil",
+                    ));
+                }
+                if start.expected_caller_object_id.trim().is_empty() {
+                    return Err(Status::invalid_argument(
+                        "canonical REM object expected_caller_object_id must not be empty",
+                    ));
+                }
+                self.state
+                    .local_source_roots
+                    .validate_path(&start.local_source_path)?;
+                (
+                    session_id,
+                    start.expected_caller_object_id,
+                    Some(start.declared_size_bytes),
+                    Some(start_digest),
+                    PathBuf::new(),
+                    Some(expected_object_id),
+                    WriteObjectInputKind::CanonicalPlaintextRemObject,
+                    None,
+                    Some(start.local_source_path),
                 )
             }
             _ => {
@@ -410,6 +460,17 @@ impl WriteSessionApi {
                     .await;
             }
         }
+        let (spool_path, content_sha256, spool_bytes, expected_content_sha256,
+             _spool_permits, _disk_hold, mut local_link) = if let Some(path) = local_path {
+            let digest = start_digest.expect("local start requires a digest");
+            receive_local_finish(&mut stream, &mut ingress, session_id, digest).await?;
+            let spool_dir = self.state.spool_dir()?.to_path_buf();
+            let roots = Arc::clone(&self.state.local_source_roots);
+            let declared = declared_size_bytes.expect("local start requires a size");
+            let link = tokio::task::spawn_blocking(move || roots.link_source(&path, declared, &spool_dir))
+                .await.map_err(|error| Status::internal(format!("open and link canonical local source: {error}")))??;
+            (link.path().to_path_buf(), digest, declared, Some(digest), Vec::new(), None, Some(link))
+        } else {
         // A spool on a disk is limited by the free space of its filesystem and takes no
         // I/O memory. Every other spool keeps the budget and the per-chunk permits.
         let cap = match self.state.spool_limit {
@@ -485,7 +546,8 @@ impl WriteSessionApi {
                         "append stream has more than one start message",
                     ));
                 }
-                pb::append_object_message::Payload::CanonicalStart(_) => {
+                pb::append_object_message::Payload::CanonicalStart(_)
+                | pb::append_object_message::Payload::CanonicalLocalStart(_) => {
                     let _ = fs::remove_file(spool.path());
                     return Err(Status::invalid_argument(
                         "append stream has more than one start message",
@@ -540,7 +602,12 @@ impl WriteSessionApi {
             throughput_mib_s = crate::diagnostics::mib_per_s(spool_bytes, spool_elapsed),
             "remanence_write_diag",
         );
+        (spool_path, content_sha256, spool_bytes, expected_content_sha256,
+         spool_permits, disk_hold, None)
+        };
         let append_finish_started = Instant::now();
+        // Ownership passes at this call; an armed guard must not race the actor's opens.
+        if let Some(link) = local_link.as_mut() { link.disarm(); }
         let record = match crate::mount::append_finish(
             &self.state,
             session_id,
@@ -561,7 +628,11 @@ impl WriteSessionApi {
         {
             Ok(record) => record,
             Err(err) => {
-                let _ = fs::remove_file(spool_path);
+                if let Some(link) = &local_link {
+                    link.remove();
+                } else {
+                    let _ = fs::remove_file(spool_path);
+                }
                 return Err(err);
             }
         };
@@ -863,6 +934,7 @@ where
                 &message.payload,
                 Some(pb::append_object_message::Payload::Start(_))
                     | Some(pb::append_object_message::Payload::CanonicalStart(_))
+                    | Some(pb::append_object_message::Payload::CanonicalLocalStart(_))
                     | Some(pb::append_object_message::Payload::Finish(_))
             ) || matches!(
                 &message.payload,
@@ -957,7 +1029,8 @@ where
                         "append stream has more than one start message",
                     ));
                 }
-                pb::append_object_message::Payload::CanonicalStart(_) => {
+                pb::append_object_message::Payload::CanonicalStart(_)
+                | pb::append_object_message::Payload::CanonicalLocalStart(_) => {
                     return Err(Status::invalid_argument(
                         "append stream has more than one start message",
                     ));
@@ -1040,4 +1113,56 @@ pub(crate) fn log_append_object_failure(spool_dir: &str, status: &Status) {
             message,
         );
     }
+}
+
+/// A local start has no receive spool: validate all messages before opening any file.
+async fn receive_local_finish<S>(
+    stream: &mut S,
+    ingress: &mut AppendIngressDeadline,
+    session_id: Uuid,
+    start_digest: [u8; 32],
+) -> Result<(), Status>
+where
+    S: Stream<Item = Result<pb::AppendObjectMessage, Status>> + Unpin,
+{
+    use pb::append_object_message::Payload;
+    let mut finish = None;
+    while let Some(message) = next_append_message(stream, ingress, Some(session_id)).await? {
+        match message
+            .payload
+            .ok_or_else(|| Status::invalid_argument("append stream message is missing payload"))?
+        {
+            Payload::Chunk(_) => {
+                return Err(Status::invalid_argument(
+                    "canonical local start takes no chunks",
+                ))
+            }
+            Payload::Start(_) | Payload::CanonicalStart(_) | Payload::CanonicalLocalStart(_) => {
+                return Err(Status::invalid_argument(
+                    "append stream has more than one start message",
+                ));
+            }
+            Payload::Finish(next_finish) => {
+                if finish.is_some() {
+                    return Err(Status::invalid_argument(
+                        "append stream has more than one finish message",
+                    ));
+                }
+                ensure_same_session(&next_finish.session_id, session_id)?;
+                finish = Some(next_finish);
+            }
+        }
+    }
+    let finish =
+        finish.ok_or_else(|| Status::invalid_argument("append stream must end with Finish"))?;
+    let digest = expected_content_digest(
+        finish.expected_content_sha256.as_deref(),
+        finish.expected_content_digest.as_ref(),
+    )?;
+    if digest.is_some_and(|digest| digest != start_digest) {
+        return Err(Status::invalid_argument(
+            "Start and Finish expected_content_sha256 values disagree",
+        ));
+    }
+    Ok(())
 }

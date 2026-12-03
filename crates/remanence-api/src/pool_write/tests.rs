@@ -4121,3 +4121,76 @@ fn l1b_pool_skips_unrecorded_and_pinned_refusals() {
     assert_code(&records[0], T, 1);
     assert_code(&records[1], B, 2);
 }
+
+/// FR1 admission-only measurement with a local-style completed Spool declaration.
+/// Same fixture, warm page cache (one warm-up), then three measured calls; no tape writes.
+#[test]
+#[ignore = "FR1 timing probe: run alone with --ignored --nocapture"]
+fn canonical_fr1_admission_timing_probe() {
+    const B: usize = 262144;
+    const PAYLOAD: usize = 64 * 1024 * 1024;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("timing.rem");
+    let object_uuid = Uuid::from_bytes([0xf6; 16]);
+    let caller = "fr1-timing";
+    let mut options = RemTarObjectOptions::new(
+        object_uuid.to_string(),
+        caller,
+        "2026-12-01T00:00:00Z",
+        Uuid::from_bytes([0xf7; 16]).to_string(),
+    );
+    options.chunk_size = B;
+    let payload = vec![0x65; PAYLOAD];
+    let files = [remanence_format::RemTarFile {
+        path: "timing/member",
+        file_id: "fr1-timing-member",
+        data: &payload,
+        mtime: None,
+        executable: Some(false),
+    }];
+    let mut sink = remanence_library::FileBlockSink::create(&path, B).unwrap();
+    remanence_format::write_rem_tar_object(&mut sink, &options, &files).unwrap();
+    sink.sync_all().unwrap();
+    drop(sink);
+    let size = std::fs::metadata(&path).unwrap().len();
+    let digest = sha256_file(&path).unwrap();
+    drop(payload);
+    let filesystem = std::process::Command::new("stat")
+        .args(["-f", "-c", "%T"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    println!("FR1 TIMING payload={PAYLOAD} padded_size={size} block_size={B} digest={} filesystem={} profile=debug cache=one-warmup-no-eviction", crate::bytes_to_hex(&digest), String::from_utf8_lossy(&filesystem.stdout).trim());
+    let request = WriteObjectToPoolRequest {
+        pool_id: "fr1-timing-pool".into(),
+        source: WriteObjectSource::Spool {
+            path,
+            mtime: None,
+            content_sha256: digest,
+            received_bytes: size,
+            staging_reason: "fr1_probe",
+        },
+        archive_path: PathBuf::new(),
+        caller_object_id: caller.into(),
+        expected_content_sha256: Some(digest),
+        expected_object_id: Some(*object_uuid.as_bytes()),
+        input_kind: WriteObjectInputKind::CanonicalPlaintextRemObject,
+        representation: PoolWriteRepresentation::Plaintext,
+    };
+    let mut measured = Vec::new();
+    for i in 0..4 {
+        let start = std::time::Instant::now();
+        let prepared = prepare_pool_object(&request, B as u32).unwrap();
+        let millis = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(prepared.content_sha256, digest);
+        println!(
+            "FR1 TIMING iteration={i} warmup={} milliseconds={millis:.3}",
+            i == 0
+        );
+        if i > 0 {
+            measured.push(millis);
+        }
+    }
+    measured.sort_by(f64::total_cmp);
+    println!("FR1 TIMING median_ms={:.3}", measured[1]);
+}

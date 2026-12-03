@@ -13,6 +13,10 @@
 //! orchestrator uses). Directories are walked like `tar`: `rem put photos/`
 //! archives `photos/<...>` members, one object each.
 //!
+//! With `--stored-object --in-place`, one finished object on the daemon's
+//! host is hashed once and named in a local start, followed only by Finish.
+//! The daemon links it into its spool and applies canonical admission.
+//!
 //! The receipt printed at the end comes from the daemon's checkpoint response
 //! (with a catalog lookup as fallback), never from the append acknowledgement
 //! alone: an object is only reported with a tape position once the daemon has
@@ -90,6 +94,11 @@ pub(crate) struct PutArgs {
     /// write its validated bytes verbatim instead of wrapping it again.
     #[arg(long, requires_all = ["id", "stored_object_id"])]
     stored_object: bool,
+
+    /// Name the finished file on the daemon's host instead of transferring it.
+    /// Requires a configured local source root on the spool's filesystem.
+    #[arg(long, requires = "stored_object")]
+    in_place: bool,
 
     /// Embedded REM-OBJECT UUID guard for --stored-object.
     #[arg(long, value_name = "UUID", requires = "stored_object")]
@@ -205,8 +214,17 @@ async fn put(
         )));
     }
 
+    if args.in_place && !args.stored_object {
+        return Err(DaemonClientError::client(
+            "--in-place requires --stored-object",
+        ));
+    }
     let mut warnings = Vec::new();
-    let inputs = collect_inputs(&args.paths, &mut warnings).map_err(DaemonClientError::client)?;
+    let inputs = if args.in_place {
+        vec![in_place_input(&args.paths).map_err(DaemonClientError::client)?]
+    } else {
+        collect_inputs(&args.paths, &mut warnings).map_err(DaemonClientError::client)?
+    };
     for warning in &warnings {
         let _ = writeln!(err, "warning: {warning}");
     }
@@ -299,7 +317,7 @@ async fn put(
             &input,
             &caller_object_id,
             &extra_meta,
-            args.chunk_bytes,
+            args,
             stored_object_id,
         )
         .await
@@ -446,6 +464,43 @@ async fn put(
 
 // ---------------------------------------------------------------------------
 // Input collection
+
+/// Select one regular local source before directory walking or archive-path
+/// normalization. Keep links and parent components in the absolute wire spelling;
+/// the daemon, in its own mount namespace, enforces the local-source boundary.
+fn in_place_input(paths: &[PathBuf]) -> Result<PutInput, String> {
+    if paths.len() != 1 {
+        return Err(format!(
+            "--stored-object needs exactly one regular input file; got {}",
+            paths.len()
+        ));
+    }
+    let path = &paths[0];
+    let refuse = || {
+        format!(
+            "--in-place takes exactly one regular file: {}",
+            path.display()
+        )
+    };
+    let metadata =
+        std::fs::metadata(path).map_err(|error| format!("stat {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(refuse());
+    }
+    let absolute = if path.is_absolute() {
+        path.clone()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("current directory: {error}"))?
+            .join(path)
+    };
+    let spelling = absolute.to_str().ok_or_else(refuse)?.to_owned();
+    Ok(PutInput {
+        fs_path: absolute,
+        archive_path: spelling,
+        size_bytes: metadata.len(),
+    })
+}
 
 /// Walk the CLI paths into a deterministic, collision-checked input list.
 /// Directories are walked recursively in sorted order; non-regular directory
@@ -763,17 +818,20 @@ async fn append_one(
     input: &PutInput,
     caller_object_id: &str,
     extra_meta: &HashMap<String, String>,
-    chunk_bytes: usize,
+    args: &PutArgs,
     stored_object_id: Option<[u8; 16]>,
 ) -> Result<pb::ObjectRecord, DaemonClientError> {
     // Pre-hash so the daemon can admit the append in overlap mode and verify
     // the spooled bytes against a digest it received before the first chunk.
-    // One extra local read per file is the documented price.
+    // Streamed inputs need another read for chunks; a local start sends only
+    // the already-validated absolute spelling after this one hashing read.
     let content_sha256 = hash_file(&input.fs_path).await?;
     let mtime = remanence_stream::metadata_mtime(
         &std::fs::metadata(&input.fs_path).map_err(|e| DaemonClientError::client(e.to_string()))?,
     );
 
+    let in_place = args.in_place;
+    let chunk_bytes = args.chunk_bytes;
     let (tx, rx) = tokio::sync::mpsc::channel::<pb::AppendObjectMessage>(8);
     let session_id_owned = session_id.to_vec();
     let fs_path = input.fs_path.clone();
@@ -789,6 +847,19 @@ async fn append_one(
             value: content_sha256.to_vec(),
         };
         let start_payload = match stored_object_id {
+            Some(object_id) if in_place => pb::append_object_message::Payload::CanonicalLocalStart(
+                pb::AppendCanonicalLocalObjectStart {
+                    session_id: session_id_owned.clone(),
+                    declared_size_bytes,
+                    expected_plaintext_digest: Some(digest.clone()),
+                    expected_object_id: object_id.to_vec(),
+                    expected_caller_object_id: caller_object_id,
+                    local_source_path: fs_path
+                        .to_str()
+                        .expect("in-place input was checked as absolute UTF-8 before connecting")
+                        .to_owned(),
+                },
+            ),
             Some(object_id) => pb::append_object_message::Payload::CanonicalStart(
                 pb::AppendCanonicalPlaintextObjectStart {
                     session_id: session_id_owned.clone(),
@@ -820,28 +891,30 @@ async fn append_one(
         .await
         .map_err(|_| "append stream closed before Start".to_string())?;
 
-        let mut file = tokio::fs::File::open(&fs_path)
-            .await
-            .map_err(|error| format!("open {}: {error}", fs_path.display()))?;
-        let mut buffer = vec![0_u8; chunk_bytes];
-        loop {
-            let read = file
-                .read(&mut buffer)
+        if !in_place {
+            let mut file = tokio::fs::File::open(&fs_path)
                 .await
-                .map_err(|error| format!("read {}: {error}", fs_path.display()))?;
-            if read == 0 {
-                break;
+                .map_err(|error| format!("open {}: {error}", fs_path.display()))?;
+            let mut buffer = vec![0_u8; chunk_bytes];
+            loop {
+                let read = file
+                    .read(&mut buffer)
+                    .await
+                    .map_err(|error| format!("read {}: {error}", fs_path.display()))?;
+                if read == 0 {
+                    break;
+                }
+                tx.send(pb::AppendObjectMessage {
+                    payload: Some(pb::append_object_message::Payload::Chunk(
+                        pb::AppendObjectChunk {
+                            session_id: session_id_owned.clone(),
+                            data: buffer[..read].to_vec(),
+                        },
+                    )),
+                })
+                .await
+                .map_err(|_| "append stream closed mid-transfer".to_string())?;
             }
-            tx.send(pb::AppendObjectMessage {
-                payload: Some(pb::append_object_message::Payload::Chunk(
-                    pb::AppendObjectChunk {
-                        session_id: session_id_owned.clone(),
-                        data: buffer[..read].to_vec(),
-                    },
-                )),
-            })
-            .await
-            .map_err(|_| "append stream closed mid-transfer".to_string())?;
         }
 
         tx.send(pb::AppendObjectMessage {
@@ -1190,6 +1263,9 @@ mod tests {
     struct FakeState {
         open_statuses: Mutex<std::collections::VecDeque<Status>>,
         records: Mutex<Vec<pb::ObjectRecord>>,
+        /// Independently computed local wire facts; absent for streamed tests.
+        expected_local_start: Option<pb::AppendCanonicalLocalObjectStart>,
+        local_starts: Mutex<Vec<pb::AppendCanonicalLocalObjectStart>>,
         aborted: AtomicBool,
         fail_appends_containing: Option<String>,
         fail_abort: bool,
@@ -1250,12 +1326,19 @@ mod tests {
             let mut size = 0_u64;
             let mut canonical_object_id = None;
             let mut declared_size = None;
+            let mut local_start = None;
+            let mut starts = 0;
+            let mut messages = 0;
+            let mut chunks = 0;
+            let mut finishes = Vec::new();
             // `rem put` always hashes before it sends, so the fake holds it to
             // a digest actually being present rather than to an empty vec.
             let mut expected = None;
             while let Some(message) = stream.message().await? {
+                messages += 1;
                 match message.payload.unwrap() {
                     pb::append_object_message::Payload::Start(start) => {
+                        starts += 1;
                         assert_eq!(start.session_id, FAKE_SESSION.to_vec());
                         caller_object_id = start.caller_object_id;
                         caller_metadata = start.caller_metadata;
@@ -1263,6 +1346,7 @@ mod tests {
                         expected = start.expected_content_sha256;
                     }
                     pb::append_object_message::Payload::CanonicalStart(start) => {
+                        starts += 1;
                         assert_eq!(start.session_id, FAKE_SESSION.to_vec());
                         assert_eq!(
                             start.source_replay_capability,
@@ -1278,10 +1362,29 @@ mod tests {
                         expected = Some(digest.value);
                     }
                     pb::append_object_message::Payload::Chunk(chunk) => {
+                        chunks += 1;
                         size += chunk.data.len() as u64;
                         hasher.update(&chunk.data);
                     }
-                    pb::append_object_message::Payload::Finish(_) => {}
+                    pb::append_object_message::Payload::CanonicalLocalStart(start) => {
+                        starts += 1;
+                        assert_eq!(messages, 1, "local start must be first");
+                        assert_eq!(
+                            &start,
+                            self.0
+                                .expected_local_start
+                                .as_ref()
+                                .expect("expected local start"),
+                            "local path, identities, size and digest"
+                        );
+                        self.0.local_starts.lock().unwrap().push(start.clone());
+                        caller_object_id = start.expected_caller_object_id.clone();
+                        canonical_object_id = Some(start.expected_object_id.clone());
+                        local_start = Some(start);
+                    }
+                    pb::append_object_message::Payload::Finish(finish) => {
+                        finishes.push(finish);
+                    }
                 }
             }
             if let Some(marker) = &self.0.fail_appends_containing {
@@ -1289,13 +1392,38 @@ mod tests {
                     return Err(Status::data_loss("injected append failure"));
                 }
             }
-            let digest: [u8; 32] = hasher.finalize().into();
-            assert_eq!(declared_size, Some(size), "client-declared size mismatch");
-            assert_eq!(
-                expected,
-                Some(digest.to_vec()),
-                "client-declared digest mismatch"
-            );
+            let (size, digest) = if let Some(start) = local_start {
+                assert_eq!(starts, 1, "exactly one local start");
+                assert_eq!(chunks, 0, "local start takes no chunks, even empty ones");
+                assert_eq!(finishes.len(), 1, "exactly one local Finish");
+                let digest = start.expected_plaintext_digest.expect("local digest");
+                assert_eq!(
+                    finishes[0],
+                    pb::AppendObjectFinish {
+                        session_id: start.session_id,
+                        expected_content_sha256: Some(digest.value.clone()),
+                        expected_content_digest: Some(digest.clone()),
+                    },
+                    "Finish must match local start"
+                );
+                (
+                    start.declared_size_bytes,
+                    digest.value.try_into().expect("SHA-256"),
+                )
+            } else {
+                assert!(
+                    self.0.expected_local_start.is_none(),
+                    "expected a local start"
+                );
+                let digest: [u8; 32] = hasher.finalize().into();
+                assert_eq!(declared_size, Some(size), "client-declared size mismatch");
+                assert_eq!(
+                    expected,
+                    Some(digest.to_vec()),
+                    "client-declared digest mismatch"
+                );
+                (size, digest)
+            };
             let record = pb::ObjectRecord {
                 object_id: canonical_object_id
                     .unwrap_or_else(|| Uuid::new_v4().as_bytes().to_vec()),
@@ -1435,6 +1563,7 @@ mod tests {
             library: None,
             id: None,
             stored_object: false,
+            in_place: false,
             stored_object_id: None,
             meta: Vec::new(),
             chunk_bytes: 8, // several chunks even for tiny test files
@@ -1512,6 +1641,212 @@ mod tests {
             records[0].caller_object_id.as_deref(),
             Some("stored-bundle-53")
         );
+    }
+
+    /// T8 pins parser and direct-construction guards before any daemon RPC.
+    #[test]
+    fn in_place_requires_stored_object_in_argv_and_at_runtime() {
+        #[derive(clap::Parser, Debug)]
+        struct Harness {
+            #[command(flatten)]
+            args: PutArgs,
+        }
+        let error = <Harness as clap::Parser>::try_parse_from(["put", "--in-place", "some-file"])
+            .unwrap_err();
+        assert!(error.to_string().contains("--stored-object"), "{error}");
+        let uuid = Uuid::from_bytes([0x61; 16]).to_string();
+        let parsed = <Harness as clap::Parser>::try_parse_from([
+            "put",
+            "--stored-object",
+            "--in-place",
+            "--id",
+            "t8-local",
+            "--stored-object-id",
+            &uuid,
+            "some-file",
+        ])
+        .unwrap();
+        assert!(parsed.args.in_place);
+        assert!(parsed.args.stored_object);
+
+        let mut args = put_args(vec![PathBuf::from("unopened")], "invalid endpoint".into());
+        args.in_place = true;
+        let (result, _, _) = run_put_blocking(&args);
+        assert_eq!(
+            result.unwrap_err().message,
+            "--in-place requires --stored-object"
+        );
+    }
+
+    #[test]
+    fn in_place_refuses_multiple_arguments_and_a_directory_before_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("only-file");
+        touch(&file, b"single member");
+        for (paths, expected) in [
+            (
+                vec![file.clone(), file],
+                "--stored-object needs exactly one regular input file; got 2".to_owned(),
+            ),
+            (
+                vec![dir.path().to_path_buf()],
+                format!(
+                    "--in-place takes exactly one regular file: {}",
+                    dir.path().display()
+                ),
+            ),
+            (
+                vec![],
+                "--stored-object needs exactly one regular input file; got 0".to_owned(),
+            ),
+        ] {
+            let mut args = put_args(paths, "invalid endpoint".into());
+            args.stored_object = true;
+            args.in_place = true;
+            let (result, _, _) = run_put_blocking(&args);
+            assert_eq!(result.unwrap_err().message, expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_refuses_non_utf8_before_connection() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join(std::ffi::OsString::from_vec(vec![b'x', 0xff]));
+        touch(&path, b"not a UTF-8 path");
+        let mut args = put_args(vec![path.clone()], "invalid endpoint".into());
+        args.stored_object = true;
+        args.in_place = true;
+        let (result, _, _) = run_put_blocking(&args);
+        assert_eq!(
+            result.unwrap_err().message,
+            format!(
+                "--in-place takes exactly one regular file: {}",
+                path.display()
+            )
+        );
+    }
+
+    #[test]
+    fn in_place_keeps_stored_object_guards_before_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("object");
+        touch(&path, b"guard checks");
+        for case in ["id", "object-id", "nil", "noncanonical", "meta"] {
+            let mut args = put_args(vec![path.clone()], "invalid endpoint".into());
+            args.stored_object = true;
+            args.in_place = true;
+            args.id = Some("t8-local".into());
+            args.stored_object_id = Some(Uuid::from_bytes([0xab; 16]).to_string());
+            let expected = match case {
+                "id" => {
+                    args.id = None;
+                    "--stored-object requires an explicit --id matching the embedded caller id"
+                }
+                "object-id" => {
+                    args.stored_object_id = None;
+                    "--stored-object requires --stored-object-id"
+                }
+                "nil" => {
+                    args.stored_object_id = Some(Uuid::nil().to_string());
+                    "--stored-object-id must be a non-nil canonical lowercase UUID"
+                }
+                "noncanonical" => {
+                    args.stored_object_id = args.stored_object_id.map(|id| id.to_uppercase());
+                    "--stored-object-id must be a non-nil canonical lowercase UUID"
+                }
+                "meta" => {
+                    args.meta.push("key=value".into());
+                    "--meta cannot alter an already-built --stored-object"
+                }
+                _ => unreachable!(),
+            };
+            let (result, _, _) = run_put_blocking(&args);
+            assert_eq!(result.unwrap_err().message, expected, "{case}");
+        }
+    }
+
+    /// Compute expected wire facts directly from the test's bytes and spelling,
+    /// then require the local Start and one matching Finish with zero chunks.
+    fn assert_in_place_send(path: PathBuf, expected_path: PathBuf, bytes: &[u8]) {
+        let object_id = Uuid::from_bytes([0x61; 16]);
+        let digest = Sha256::digest(bytes).to_vec();
+        let expected = pb::AppendCanonicalLocalObjectStart {
+            session_id: FAKE_SESSION.to_vec(),
+            declared_size_bytes: bytes.len() as u64,
+            expected_plaintext_digest: Some(pb::Digest {
+                algorithm: "sha256".into(),
+                value: digest.clone(),
+            }),
+            expected_object_id: object_id.as_bytes().to_vec(),
+            expected_caller_object_id: "t8-local".into(),
+            local_source_path: expected_path.to_str().unwrap().to_owned(),
+        };
+        let state = Arc::new(FakeState {
+            expected_local_start: Some(expected.clone()),
+            ..Default::default()
+        });
+        let (endpoint, _runtime, _dir) = serve_fake(state.clone());
+        let mut args = put_args(vec![path], endpoint);
+        args.stored_object = true;
+        args.in_place = true;
+        args.stored_object_id = Some(object_id.to_string());
+        args.id = Some("t8-local".into());
+        let (result, out, err) = run_put_blocking(&args);
+        assert!(result.is_ok(), "{result:?}\nstderr: {err}");
+        assert_eq!(*state.local_starts.lock().unwrap(), vec![expected]);
+        let records = state.records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].object_id, object_id.as_bytes());
+        assert_eq!(records[0].caller_object_id.as_deref(), Some("t8-local"));
+        assert_eq!(records[0].logical_size_bytes, Some(bytes.len() as u64));
+        assert_eq!(records[0].content_sha256, Some(digest));
+        let receipt: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(receipt["objects_committed"], 1);
+        assert_eq!(receipt["objects"][0]["object_id"], object_id.to_string());
+        assert!(!state.aborted.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn in_place_sends_local_start_and_finish_without_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bundle.rem-object");
+        let bytes = b"local object wire test spanning several streamed chunks";
+        touch(&path, bytes);
+        assert_in_place_send(path.clone(), path, bytes);
+    }
+
+    #[test]
+    fn in_place_sends_relative_parent_components_as_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let bytes = b"relative local object";
+        touch(&dir.path().join("bundle.rem-object"), bytes);
+        let cwd = std::env::current_dir().unwrap();
+        let mut relative = PathBuf::new();
+        for component in cwd.components() {
+            if matches!(component, std::path::Component::Normal(_)) {
+                relative.push("..");
+            }
+        }
+        relative.push(dir.path().strip_prefix("/").unwrap());
+        relative.push("sub/../bundle.rem-object");
+        let expected = cwd.join(&relative);
+        assert_in_place_send(relative, expected, bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_sends_symlink_spelling_as_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"symlink spelling must reach the daemon";
+        touch(&dir.path().join("real"), bytes);
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink("real", &alias).unwrap();
+        assert_in_place_send(alias.clone(), alias, bytes);
     }
 
     #[test]

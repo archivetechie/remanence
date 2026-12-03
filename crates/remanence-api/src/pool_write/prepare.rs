@@ -610,6 +610,22 @@ impl Read for SharedFileRangeReader {
     }
 }
 
+/// Hash the parser's original full blocks, including the padding it discards.
+/// Successful admission consumes exactly the writer's N full B-byte buffers;
+/// parser short-block and EOF-fill checks retain their existing precedence.
+struct AdmissionDigestSource {
+    source: FileBlockSource,
+    hasher: Sha256,
+}
+
+impl remanence_library::BlockRead for AdmissionDigestSource {
+    fn read_block(&mut self, buf: &mut [u8]) -> Result<usize, TapeIoError> {
+        let read = remanence_library::BlockRead::read_block(&mut self.source, buf)?;
+        self.hasher.update(&buf[..read]);
+        Ok(read)
+    }
+}
+
 pub(crate) fn prepare_canonical_plaintext_pool_object(
     request: &WriteObjectToPoolRequest,
     block_size: u32,
@@ -634,7 +650,10 @@ pub(crate) fn prepare_canonical_plaintext_pool_object(
         )));
     }
     let block_count = source_size / u64::from(block_size);
-    let mut source = FileBlockSource::open(source_path, block_size as usize)?;
+    let mut source = AdmissionDigestSource {
+        source: FileBlockSource::open(source_path, block_size as usize)?,
+        hasher: Sha256::new(),
+    };
     let mut entry_sink = ValidateCanonicalEntrySink;
     let report = stream_rem_tar_object(
         &mut source,
@@ -643,6 +662,7 @@ pub(crate) fn prepare_canonical_plaintext_pool_object(
         &mut entry_sink,
     )
     .map_err(canonical_admission_format_error)?;
+    let raw_sha256: [u8; 32] = source.hasher.finalize().into();
     if !report.warnings.is_empty()
         || !report.digest_mismatches.is_empty()
         || report.manifest_cbor.is_none()
@@ -797,6 +817,12 @@ pub(crate) fn prepare_canonical_plaintext_pool_object(
         return Err(PoolWriteError::InvalidInput(
             "canonical plaintext REM bytes differ from the deterministic writer output".to_string(),
         ));
+    }
+    if raw_sha256 != content_sha256 {
+        return Err(PoolWriteError::AdmissionContentMismatch {
+            expected: bytes_to_hex(&content_sha256),
+            actual: bytes_to_hex(&raw_sha256),
+        });
     }
     Ok(PreparedPoolObject {
         content_sha256,
