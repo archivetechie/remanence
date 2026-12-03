@@ -889,21 +889,6 @@ fn recipient_pair(first_epoch: u8) -> (RecipientPrivateKey, Vec<RecipientPublicK
     (primary, recipients)
 }
 
-#[allow(dead_code)]
-fn state_with_spool(spool_dir: PathBuf, budget_bytes: u64) -> ApiState {
-    let mut state = ApiState::new({
-        let index = test_index();
-        let catalog = remanence_state::projector::open(index.path()).unwrap();
-        drop(index);
-        catalog
-    });
-    state.spool_dir = Some(Arc::new(spool_dir));
-    state.spool_budget_bytes = Some(budget_bytes);
-    state.io_memory =
-        crate::io_memory::IoMemoryReservation::new(budget_bytes).expect("test I/O memory ceiling");
-    state
-}
-
 fn append_start_message(session_id: Uuid, declared_size_bytes: u64) -> pb::AppendObjectMessage {
     pb::AppendObjectMessage {
         payload: Some(pb::append_object_message::Payload::Start(
@@ -3532,75 +3517,6 @@ tape_catalog_dir = "{0}/cache/tapes"
             .is_some(),
         "a retry must see tape A's identity before it can select tape B"
     );
-}
-
-#[allow(dead_code)]
-fn restart_cycle_checkpoint_record(
-    tape_uuid: [u8; 16],
-    ordinal: u64,
-    object_byte: u8,
-    object_tape_file: u64,
-    block_count: u64,
-    total_committed_ordinals: u64,
-) -> remanence_state::CommitFixture {
-    let object_uuid = Uuid::from_bytes([object_byte; 16]);
-    remanence_state::CommitFixture {
-        ordinal,
-        committed_object_count: ordinal,
-        eod_partition: 0,
-        eod_lba: total_committed_ordinals + ordinal + 2,
-        tape_uuid,
-        batch_id: [0x60 + ordinal as u8; 16],
-        next_tape_file_number: object_tape_file + 1,
-        block_size: API_SESSION_BLOCK_SIZE,
-        objects: vec![remanence_state::ObjectProjectionFixture {
-            object: NativeObjectProjectionInput {
-                object_id: object_uuid.to_string(),
-                caller_object_id: Some(format!("restart-object-{ordinal}")),
-                body_format: "rem-object-v1".to_string(),
-                logical_size_bytes: Some(block_count * u64::from(API_SESSION_BLOCK_SIZE)),
-                content_hash: Some(vec![object_byte; 32]),
-                metadata_hash: Some(vec![object_byte.wrapping_add(1); 32]),
-                created_at_utc: Some(format!("2026-07-21T00:00:0{ordinal}Z")),
-            },
-            files: Vec::new(),
-            instance: NativeObjectInstanceProjectionInput {
-                object_id: object_uuid.to_string(),
-                tape_uuid,
-                tape_file_number: object_tape_file,
-                first_body_lba: 1,
-                first_parity_data_ordinal: None,
-                protected_until_ordinal: None,
-                status: "committed".to_string(),
-                representation: OBJECT_INSTANCE_REPRESENTATION_PLAINTEXT.to_string(),
-                recipient_epoch_ids: None,
-                metadata_frame_len: None,
-                plaintext_digest: Some(vec![object_byte.wrapping_add(2); 32]),
-                stored_digest: Some(vec![object_byte.wrapping_add(2); 32]),
-            },
-            block_size: API_SESSION_BLOCK_SIZE,
-            block_count,
-            fresh_tape: ordinal == 1,
-            total_committed_ordinals,
-            object_recovery_row: remanence_state::ObjectRecoveryFixture {
-                tape_file_number: object_tape_file,
-                stored_block_count: block_count,
-                object_id: object_uuid.to_string().into_bytes(),
-                representation: remanence_state::ObjectRecoveryFixtureRepresentation::Plaintext {
-                    manifest_first_chunk_lba: 1,
-                    manifest_size_bytes: 1,
-                    manifest_chunk_count: 1,
-                    manifest_sha256: [object_byte.wrapping_add(1); 32],
-                },
-            },
-        }],
-        scheme: None,
-        object_tape_file_bundles: Vec::new(),
-        barrier_bundle: None,
-        terminal_finalization: None,
-        sealed_after_write: false,
-        seal_due: None,
-    }
 }
 
 #[test]
@@ -13220,15 +13136,27 @@ pub(crate) enum ChainRead {
     Failed(String),
 }
 
-/// The typed arm is the only record: the legacy audit directory exists and holds nothing.
+/// The typed arm is the only record: the legacy audit directory exists and holds no legacy segment.
 pub(crate) fn assert_no_legacy_audit_records(state: &ApiState) {
     assert!(
         state.audit_dir.is_dir(),
-        "the legacy audit directory must exist, or an empty replay proves nothing"
+        "the legacy audit directory must exist, or an absent segment proves nothing"
     );
-    assert!(FileAuditLog::replay(state.audit_dir.as_ref())
-        .expect("replay legacy audit")
-        .is_empty());
+    assert_no_legacy_audit_segments(state.audit_dir.as_ref());
+}
+
+/// No legacy audit segment (`*.remaudit`, the only files the old log reads) exists in `dir`; a missing
+/// `dir` holds none. Reads the directory itself, not the old log's reader.
+pub(crate) fn assert_no_legacy_audit_segments(dir: &Path) {
+    let segments: Vec<PathBuf> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|entry| entry.expect("read audit directory entry").path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "remaudit"))
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("read audit directory {}: {error}", dir.display()),
+    };
+    assert!(segments.is_empty(), "legacy audit segments: {segments:?}");
 }
 
 /// Read the complete released library source, including native histories.

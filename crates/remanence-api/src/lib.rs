@@ -23,7 +23,7 @@ use std::time::Instant;
 
 #[cfg(test)]
 use remanence_state::{
-    CatalogIndex, FileAuditLog, MediaReadinessOperationRecord, NativeObjectFileRecord,
+    CatalogIndex, MediaReadinessOperationRecord, NativeObjectFileRecord,
     NativeObjectInstanceRecord, NativeObjectRecord, StateError, StateHandle, TapePoolConfig,
     TapeRecord,
 };

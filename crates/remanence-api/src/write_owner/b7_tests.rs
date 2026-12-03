@@ -235,66 +235,6 @@ impl remanence_library::durable_file::DurableDirectory for B7rLibraryFault {
     }
 }
 
-/// Commit a short epoch, then exercise the B6c cutoff to leave durable debt.
-#[allow(dead_code)]
-pub(super) async fn due_tape(root: &Path) -> Arc<Mutex<VirtualWorld>> {
-    let world = setup(root);
-    let lifecycle = DrivePoolLifecycle::default();
-    let (tx, opened, thread) = open_writer_configured(
-        root,
-        open_model_library(world.clone()),
-        selected(),
-        |cfg, _| cfg.lifecycle = Some(lifecycle.clone()),
-    )
-    .await;
-    let id = opened.unwrap();
-    append_actor_test_file(&tx, id, root.join("saved"), "saved", "saved", b"committed").await;
-    let (reply, received) = oneshot::channel();
-    tx.send(DriveCommand::Checkpoint {
-        session_id: id,
-        trigger: CheckpointTrigger::Explicit,
-        expected_batch_id: None,
-        reply: Some(reply),
-    })
-    .await
-    .unwrap();
-    received.await.unwrap().unwrap();
-    let state = state(root);
-    scan(&state).unwrap();
-    assert!(
-        state.closeout_work.contains((TAPE, 1)),
-        "live owner debt is observable without stealing its lease"
-    );
-    assert!(summary(&state, TAPE).unwrap().open_session.is_some());
-    lifecycle
-        .shutdown_deadline
-        .set(std::time::Instant::now())
-        .unwrap();
-    lifecycle.shutting_down.store(true, Ordering::SeqCst);
-    let (reply, received) = oneshot::channel();
-    tx.send(DriveCommand::Abort {
-        session_id: id,
-        reason: Some("deadline test".into()),
-        reply,
-    })
-    .await
-    .unwrap();
-    received.await.unwrap().unwrap();
-    thread.join().unwrap();
-    assert!(summary(&state, TAPE).unwrap().closeout_due());
-    world
-}
-pub(super) fn state(root: &Path) -> crate::ApiState {
-    let mut s = crate::ApiState::new_with_pool_configs(
-        remanence_state::projector::open(root.join("state.sqlite")).unwrap(),
-        vec![pool()],
-    );
-    s.checkpoint_journal_dir = Arc::new(root.join("journals/tapes"));
-    s.audit_dir = Arc::new(root.join("audit"));
-    s.drive_idle_unload_seconds = 0;
-    s
-}
-
 #[tokio::test]
 async fn b7_restart_replays_deadline_and_crash_debt_without_ending_or_mounting() {
     let root = DurabilityRoot::new(BARCODE, true);
@@ -349,11 +289,6 @@ async fn b7_restart_replays_deadline_and_crash_debt_without_ending_or_mounting()
     );
     assert_eq!(world.lock().unwrap().command_log.len(), before);
 }
-#[allow(dead_code)]
-fn state_for_crash(root: &Path) -> crate::ApiState {
-    state(root)
-}
-
 /// B4b flips this to kept. A retirement stored only by the writable catalog
 /// suppresses live debt, but startup recreates that debt after SQLite loss.
 #[tokio::test]

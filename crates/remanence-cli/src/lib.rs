@@ -24226,22 +24226,11 @@ pool_id = "init-test"
     }
 
     #[cfg(target_os = "linux")]
-    fn unknown_tape_catalog_and_audit(
-        run: &UnknownTapeInitRun,
-    ) -> (
-        Option<remanence_state::TapeRecord>,
-        Vec<remanence_state::AuditRecord>,
-    ) {
+    fn unknown_tape_catalog(run: &UnknownTapeInitRun) -> Option<remanence_state::TapeRecord> {
         let catalog =
             remanence_state::CatalogReader::open(run.temp.path().join("index/rem-state.sqlite"))
                 .unwrap();
-        let tape = catalog.get_tape_by_voltag("RMT001L9").unwrap();
-        let audit = remanence_state::FileAuditLog::replay(run.temp.path().join("audit"))
-            .unwrap()
-            .into_iter()
-            .filter(|record| record.event == remanence_state::AuditEvent::TapeProvisioned)
-            .collect();
-        (tape, audit)
+        catalog.get_tape_by_voltag("RMT001L9").unwrap()
     }
 
     /// D-C3a-2b-1: real `rem tape init` records a library-log `Reprovision`;
@@ -24257,7 +24246,7 @@ pool_id = "init-test"
         );
         assert_eq!(run.code, ExitCode::SUCCESS, "{}", run.stderr);
         assert_eq!(run.writes, 2);
-        let (tape, _) = unknown_tape_catalog_and_audit(&run);
+        let tape = unknown_tape_catalog(&run);
         let provisioned = tape_init_reprovisions(run.temp.path());
         assert_eq!(provisioned.len(), 1);
         let tape = tape.expect("real CLI provisioned tape");
@@ -24342,7 +24331,7 @@ pool_id = "init-test"
                 "{}",
                 run.stdout
             );
-            let (tape, _) = unknown_tape_catalog_and_audit(&run);
+            let tape = unknown_tape_catalog(&run);
             let tape = tape.expect("fresh catalog row");
             assert_ne!(
                 tape.tape_uuid.as_slice(),
@@ -24427,7 +24416,7 @@ pool_id = "init-test"
             let run = run_unknown_tape_init(&extra, input);
             assert_eq!(run.code, ExitCode::from(1), "{extra:?}\n{}", run.stdout);
             assert_eq!(run.writes, 0, "{extra:?}");
-            let (tape, _) = unknown_tape_catalog_and_audit(&run);
+            let tape = unknown_tape_catalog(&run);
             assert!(tape.is_none(), "{extra:?}");
             assert!(
                 tape_init_reprovisions(run.temp.path()).is_empty(),
@@ -24467,9 +24456,9 @@ pool_id = "init-test"
             "{}",
             run.stderr
         );
-        let (tape, audit) = unknown_tape_catalog_and_audit(&run);
+        let tape = unknown_tape_catalog(&run);
         assert!(tape.is_none());
-        assert!(audit.is_empty());
+        assert!(tape_init_reprovisions(run.temp.path()).is_empty());
     }
 
     /// The named clobber re-reads BOT before writing; a different identity
@@ -24499,9 +24488,9 @@ pool_id = "init-test"
             "{}",
             run.stderr
         );
-        let (tape, audit) = unknown_tape_catalog_and_audit(&run);
+        let tape = unknown_tape_catalog(&run);
         assert!(tape.is_none());
-        assert!(audit.is_empty());
+        assert!(tape_init_reprovisions(run.temp.path()).is_empty());
     }
 
     /// Committed copies still indexed under the BOT UUID mean the identity is
@@ -24531,9 +24520,9 @@ pool_id = "init-test"
             "{}",
             run.stderr
         );
-        let (tape, audit) = unknown_tape_catalog_and_audit(&run);
+        let tape = unknown_tape_catalog(&run);
         assert!(tape.is_none());
-        assert!(audit.is_empty());
+        assert!(tape_init_reprovisions(run.temp.path()).is_empty());
     }
 
     /// Record an active tape-I/O fence in a fresh catalog for an init run.
@@ -24618,9 +24607,12 @@ pool_id = "init-test"
                 ExitCode::from(1)
             };
             assert_eq!(run.code, expected, "{extra:?}");
-            let (tape, audit) = unknown_tape_catalog_and_audit(&run);
+            let tape = unknown_tape_catalog(&run);
             assert!(tape.is_none(), "{extra:?}");
-            assert!(audit.is_empty(), "{extra:?}");
+            assert!(
+                tape_init_reprovisions(run.temp.path()).is_empty(),
+                "{extra:?}"
+            );
         }
     }
 
@@ -24677,9 +24669,12 @@ pool_id = "init-test"
                 "{extra:?}\n{}",
                 run.stderr
             );
-            let (tape, audit) = unknown_tape_catalog_and_audit(&run);
+            let tape = unknown_tape_catalog(&run);
             assert!(tape.is_none(), "{extra:?}");
-            assert!(audit.is_empty(), "{extra:?}");
+            assert!(
+                tape_init_reprovisions(run.temp.path()).is_empty(),
+                "{extra:?}"
+            );
         }
     }
 
