@@ -858,7 +858,8 @@ design.
 
 Streaming object reads also use staging buffers, with the requested batch size
 set by `tape_io.read_batch_blocks` and limited by the sg buffer capacity for the
-actual block size. Full verification reads through its own strict batch reader.
+actual block size. Streaming restores have no non-pipelined fallback. Full
+verification reads through its own strict batch reader.
 
 ### read reservoir and watermark stop-start
 

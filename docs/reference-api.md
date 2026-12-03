@@ -155,9 +155,9 @@ and the current object again. For a digest mismatch found after admission, after
 a cleanly closed, checkpointed prefix and once the refused object has written
 its first data record, reopening the same tape puts the next object's first data
 record where the refused object's began, both live and after a service restart.
-For a canonical parity object whose append ends without attempting any object
-WRITE, the session and its earlier pending batch survive, and the caller can
-append again in that session.
+If a canonical parity append fails with that digest mismatch and ends without
+attempting any object WRITE, the session and its earlier pending batch survive,
+and the caller can append again in that session.
 
 The daemon removes its own name when the append ends, as far as removal succeeds.
 A name left by failed removal, a crash, or a request cancelled before the daemon

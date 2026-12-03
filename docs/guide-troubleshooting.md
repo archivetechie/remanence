@@ -917,11 +917,12 @@ read `restore_total` event and `rem top --once --json` report
 `effective_batch_blocks`. Compare a read diagnostic with `read_batch_blocks`,
 and an ordinary staged nonparity write with `write_batch_blocks`. Convert the sg
 grant in bytes to a capacity in blocks by dividing by the actual block size,
-rounding down: a 1 MiB grant holds four 256 KiB blocks. This capacity and the
-configured count bound the batch. A smaller block count alone does not prove a
-short grant: read and write settings can differ, and the actual block size can
-differ from the 256 KiB used to request the sg buffer. Compare the granted and
-requested byte sizes to identify a short grant.
+rounding down: a 1 MiB grant holds four 256 KiB blocks. For batch sizing, the
+drive counts at least one block even when the grant is smaller than one actual
+block. The configured count remains an upper limit. A smaller block count alone
+does not prove a short grant: read and write settings can differ, and the actual
+block size can differ from the 256 KiB used to request the sg buffer. Compare
+the granted and requested byte sizes to identify a short grant.
 
 A fresh canonical parity append, including a local start, uses a fixed ring of
 16 one-block buffers reserved from `io_memory_ceiling` as 16 × (block size +

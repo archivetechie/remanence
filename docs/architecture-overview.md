@@ -80,8 +80,8 @@ when a handle is opened. Handles gate every state-changing operation behind an
 access policy (the allowlist) and set a dirty flag when a command's completion
 is uncertain.
 
-This crate also carries Layer 3a, drive tape I/O. Streaming reads and writes
-of object data use one pipelined, fixed-block path (full verification reads
+This crate also carries Layer 3a, drive tape I/O. Streaming restores and staged
+writes use one pipelined, fixed-block path (full verification reads
 separately, through its own strict batch reader). The configuration keys
 `tape_io.legacy_single_block` and `tape_io.pipelined_submission` are not
 accepted: a `config.toml` that sets either fails to load with an error naming
@@ -411,23 +411,22 @@ finalization.
    receive-spool allowance. See [the API reference](reference-api.md#appending-an-object-that-is-already-built)
    for the trust boundary, caller obligations and refusal behavior.
 4. The object is laid out as a plaintext `rem-object-v1` body or sealed as a
-   recipient envelope. Staged nonparity writes use a fixed pool of page-aligned
-   staging-ring buffers
-   (`tape_io.staging_ring_buffers`, default 4), filled by a producer thread
-   while a submitter issues one blocking `WRITE(6)` batch at a time. For staged
-   nonparity writes, `tape_io.write_batch_blocks` sets the requested batch size,
-   subject to the sg buffer capacity for the actual block size. Ordinary
-   plaintext and encrypted parity appends write directly through `ParitySink`,
-   using neither the configurable staging ring nor the `write_batch_blocks`
-   setting. A fresh canonical parity append, including a local start, uses a
-   fixed ring of 16 one-block buffers reserved from `io_memory_ceiling` as 16 ×
-   (block size + page size − 1) bytes, regardless of `staging_ring_buffers`, and
-   a one-block batch by design. After every successful command the byte and
-   position accounting is updated in place. A periodic real READ POSITION check
-   (`tape_io.position_check_bytes`,
-   default 1 GiB) catches silent drift between the host's idea of the position
-   and the drive's. The object ends with a filemark, and parity sidecars follow
-   according to the scheme.
+   recipient envelope. Staged nonparity writes are pipelined: a fixed pool of
+   page-aligned staging-ring buffers (`tape_io.staging_ring_buffers`, default 4)
+   is filled by a producer thread while a submitter issues one blocking
+   `WRITE(6)` batch at a time. For staged nonparity writes,
+   `tape_io.write_batch_blocks` sets the requested batch size, subject to the sg
+   buffer capacity for the actual block size. A periodic real READ POSITION
+   check (`tape_io.position_check_bytes`, default 1 GiB) catches silent drift
+   between the host's idea of the position and the drive's. Ordinary plaintext
+   and encrypted parity appends write directly through `ParitySink`, using
+   neither the configurable staging ring nor the `write_batch_blocks` setting. A
+   fresh canonical parity append, including a local start, uses a fixed ring of
+   16 one-block buffers reserved from `io_memory_ceiling` as 16 × (block size +
+   page size − 1) bytes, regardless of `staging_ring_buffers`, and a one-block
+   batch by design. After every successful command the byte and position
+   accounting is updated in place. The object ends with a filemark, and parity
+   sidecars follow according to the scheme.
 5. At a checkpoint, the commit is the closing record in the tape's log. The
    writer stages the batch's rows in the log, proves the media barrier, writes
    and fsyncs the closing record, and only then projects the batch into the

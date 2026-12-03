@@ -396,10 +396,10 @@ Serves `rem top` and the live-status RPC. Optional.
 ## `[tape_io]`
 
 Tape I/O batching and staging-ring settings. Optional. Fixed-block pipelined
-submission is the only path for streaming object reads and writes, and a key for
-any other mode is rejected. Full verification uses its own strict batch reader,
-which issues fixed-block commands of the same size but does not use these
-settings.
+submission is the only path for streaming restores and staged writes, and a
+key for any other mode is rejected. Full verification uses its own strict
+batch reader, which issues fixed-block commands of the same size but does
+not use these settings.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
