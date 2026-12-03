@@ -980,6 +980,65 @@ fn five_exact_components_then_sealed_and_no_records_afterward() {
     );
 }
 #[test]
+/// A completed native seal discharges debt carried by every preceding closer.
+fn completed_seal_discharges_seal_due() {
+    let mut log = Log::first(false);
+    let trigger = TerminalFinalizationTrigger::HardwareEarlyWarning;
+    let reason = Some(trigger);
+    let mut ordinary = commit(log.reference(), 2, 6, 1);
+    ordinary.seal_due = reason;
+    log.push(Record::Committed(ordinary), &[]);
+    let mut p = plan(log.reference(), 2, 6);
+    p.trigger = trigger;
+    let decision = log.next();
+    let layout = p.layout;
+    log.push(Record::FinalizationDecided(Box::new(p)), &[]);
+    for (i, component) in layout.components.iter().enumerate() {
+        let kind = match component.kind {
+            TerminalTailComponentKind::TapeIndexReplica => TapeFileKind::TapeIndexReplica,
+            TerminalTailComponentKind::IndexSeparationExtent => TapeFileKind::IndexSeparationExtent,
+        };
+        log.row(plain_row(
+            component.planned_tape_file_number,
+            kind,
+            component.record_count,
+            component.planned_start_lba,
+        ));
+        let mut c = commit(
+            log.reference(),
+            component.planned_tape_file_number + 1,
+            component.planned_start_lba + component.record_count + 1,
+            1,
+        );
+        c.seal_due = reason;
+        log.push(
+            Record::ComponentWritten {
+                decision,
+                component: i as u8,
+                commit: c,
+            },
+            &[],
+        );
+    }
+    assert_eq!(log.summary().seal_due, reason);
+    log.push(
+        Record::Sealed {
+            decision,
+            cursor: CommitCursor {
+                partition: 0,
+                lba: layout.expected_eod_lba,
+            },
+            edition_digest: [2; 32],
+        },
+        &[],
+    );
+    let summary = log.summary();
+    assert!(summary.sealed);
+    assert_eq!(summary.seal_due, None);
+    assert_eq!(summary.finalization.unwrap().trigger, trigger);
+}
+
+#[test]
 fn premature_seal_wrong_component_and_wrong_plan_are_refused() {
     for case in 0..3 {
         let mut log = Log::first(false);

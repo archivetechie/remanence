@@ -26,6 +26,53 @@ fn at(sequence: u64) -> TapeAt {
     }
 }
 
+/// T9: a durability failure is an I/O refusal, never a dropped corrupt tape.
+#[test]
+fn seal_debt_t9_probe_preserves_file_sync_failure() {
+    use remanence_library::durable_file::{DurableDirectory, DurableFile};
+
+    struct FileSyncFault;
+    impl DurableFile for FileSyncFault {
+        fn append(&mut self, _: &[u8]) -> io::Result<()> {
+            panic!("probe must not append")
+        }
+        fn sync(&mut self) -> io::Result<()> {
+            Err(io::Error::other("probe cold file sync fault"))
+        }
+    }
+    impl DurableDirectory for FileSyncFault {
+        fn create(&self, path: &Path) -> io::Result<Box<dyn DurableFile>> {
+            self.open(path)
+        }
+        fn open(&self, _: &Path) -> io::Result<Box<dyn DurableFile>> {
+            Ok(Box::new(FileSyncFault))
+        }
+        fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
+            panic!("probe must not rename")
+        }
+        fn sync(&self, _: &Path) -> io::Result<()> {
+            Ok(())
+        }
+        fn set_len(&self, _: &Path, _: u64) -> io::Result<()> {
+            panic!("probe must not truncate")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    fixture(dir.path());
+    assert_eq!(probe(dir.path()).unwrap().snapshots().count(), 1);
+    let _registration = remanence_library::durable_file::test_support::register(
+        dir.path().to_owned(),
+        std::sync::Arc::new(FileSyncFault),
+    );
+    let result = probe(dir.path());
+    assert!(
+        matches!(&result, Err(StoreError::Io(error))
+            if error.to_string() == "probe cold file sync fault"),
+        "probe must propagate the injected I/O failure"
+    );
+}
+
 #[test]
 fn native_view_probes_all_logs_and_never_returns_not_yet() {
     let dir = tempfile::tempdir().unwrap();

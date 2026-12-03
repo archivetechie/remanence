@@ -1,6 +1,6 @@
-//! Immutable inode plus frozen byte end. Capture performs only open/stat/header
-//! reads under the lock. Validation and every cursor run after releasing it;
-//! positional I/O makes nested visitors independent even on a cloned descriptor.
+//! Immutable inode plus frozen byte end. Cold captures sync the captured inode
+//! and its directory inside the caller's existing lock scope, before validation.
+//! Positional I/O makes nested visitors independent even on a cloned descriptor.
 use super::{
     codec::{CodecError, Decoder, Frame, Tail},
     fold::{Fold, TapeSummary},
@@ -79,6 +79,33 @@ pub(super) struct Captured {
     capture_time: std::time::Duration,
 }
 impl Captured {
+    /// Capture and sync before a cold reader may validate or expose a fold.
+    /// Call inside the caller's existing tape-lock scope, before releasing it.
+    /// If a writer died after writing but before syncing, with the host still up
+    /// and writeback working, the bytes read are durable before exposure.
+    /// Inspection without a companion lock promises only to sync the captured
+    /// inode: a writer may later rebind the name, and inspection authorizes nothing.
+    /// This does not recover an earlier writeback I/O error: a successful sync
+    /// on a new descriptor need not rewrite failed pages. No retry or fence is
+    /// added here; each caller retains its existing error and fence handling.
+    pub(super) fn open_durable(store: &Store) -> Result<Self, StoreError> {
+        let captured = Self::open(store)?;
+        if let Some(identity) = captured.identity {
+            let file = remanence_library::durable_file::File::open(&store.path)?;
+            let metadata = file.metadata()?;
+            if (metadata.dev(), metadata.ino()) != identity {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "tape-log identity changed during cold capture",
+                )
+                .into());
+            }
+            file.sync_all()?;
+            remanence_library::durable_file::File::open(&store.directory)?.sync_all()?;
+        }
+        Ok(captured)
+    }
+
     pub(super) fn open(store: &Store) -> Result<Self, StoreError> {
         let started = std::time::Instant::now();
         let file = match File::open(&store.path) {

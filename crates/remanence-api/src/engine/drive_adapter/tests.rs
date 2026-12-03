@@ -1360,7 +1360,7 @@ fn automatic_terminal_media_completion_closes_audit_without_a_false_fence() {
 /// Exercise recovery through the actor with a durable typed seal obligation.
 fn check_automatic_terminal_media_completion(
     trigger: remanence_state::TerminalFinalizationTrigger,
-) {
+) -> Fixture {
     use remanence_state::authority::{TapeAuthorityView, TapeAuthorityWriter};
     use remanence_state::tape_log::{Record as Native, SessionEndReason};
 
@@ -1497,6 +1497,32 @@ fn check_automatic_terminal_media_completion(
         "finalization decision precedes its seal"
     );
     assert_eq!(owner.receipts(), &[receipt]);
+    fixture
+}
+
+/// Inventory and live debt both reflect discharge after a production media seal.
+#[test]
+fn completed_seal_discharges_inventory_and_closeout_debt() {
+    let fixture = check_automatic_terminal_media_completion(
+        remanence_state::TerminalFinalizationTrigger::HardwareEarlyWarning,
+    );
+    let state = fixture.reopen().unwrap();
+    let api = crate::ApiState::new_with_config(state.projection_client(), &fixture.config).unwrap();
+    let tape = api.index().unwrap().get_tape(&UUID).unwrap().unwrap();
+    assert_ne!(tape.state, "retired");
+    let tape = api
+        .tape_with_debt(crate::catalog_conversion::tape_to_proto(tape))
+        .unwrap();
+    assert_eq!(tape.seal_due, None);
+    assert_eq!(tape.unprotected_bytes, Some(0));
+    let mut live = crate::pb::GetLiveStatusResponse::default();
+    api.refresh_closeout_surfaces(&mut live).unwrap();
+    assert!(
+        live.closeout_debt
+            .iter()
+            .all(|tape| tape.tape_uuid.as_slice() != UUID.as_slice()),
+        "the sealed tape must be absent from closeout debt by UUID"
+    );
 }
 
 /// No-op owner finish must not create evidence that restart could call an orphan.

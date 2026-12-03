@@ -331,7 +331,7 @@ impl Store {
         let lease = self.lock(false)?;
         self.check_ambiguity()?;
         let current = self.current_header()?;
-        let captured = super::snapshot::Captured::open(&current)?;
+        let captured = super::snapshot::Captured::open_durable(&current)?;
         drop(lease);
         captured.validate()
     }
@@ -362,7 +362,7 @@ impl Store {
             return Err(StoreError::AlreadyExists);
         }
         let current = self.current_header()?;
-        let captured = super::snapshot::Captured::open(&current)?;
+        let captured = super::snapshot::Captured::open_durable(&current)?;
         let snapshot = captured.validate()?;
         if snapshot.summary.is_fresh()
             && snapshot.captured_end() != 0
@@ -430,7 +430,7 @@ impl Store {
         self.cleanup_temporary()?;
         let result = (|| -> Result<(), StoreError> {
             let current = self.current_header()?;
-            let snapshot = super::snapshot::Captured::open(&current)?.validate()?;
+            let snapshot = super::snapshot::Captured::open_durable(&current)?.validate()?;
             if snapshot.summary().last_closed_sequence < projected {
                 return Err(StoreError::BelowProjection {
                     requested: snapshot.summary().last_closed_sequence,
@@ -491,7 +491,7 @@ impl Store {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        let captured = super::snapshot::Captured::open(&self.current_header()?)?;
+        let captured = super::snapshot::Captured::open_durable(&self.current_header()?)?;
         drop(lease);
         captured.inspect_tail()
     }
@@ -525,7 +525,7 @@ impl Store {
             return self.resume_repair(through);
         }
         let current = self.current_header()?;
-        let captured = super::snapshot::Captured::open(&current)?;
+        let captured = super::snapshot::Captured::open_durable(&current)?;
         let (summary, end) = captured.validate_through(through)?;
         if summary.last_closed_sequence != through {
             return Err(StoreError::Refused("not a closed sequence"));
@@ -591,7 +591,7 @@ impl Store {
         let len = fs::metadata(&self.path)?.len();
         if len == evidence.original_len && file_digest(&self.path, len)? == evidence.digest {
             let (summary, end) =
-                super::snapshot::Captured::open(&current)?.validate_through(through)?;
+                super::snapshot::Captured::open_durable(&current)?.validate_through(through)?;
             if end != evidence.retained_end
                 || summary.last_closed_sequence != through
                 || file_digest(&self.path, end)? != record.retained_digest
@@ -601,7 +601,7 @@ impl Store {
         } else if len == evidence.retained_end
             && file_digest(&self.path, len)? == record.retained_digest
         {
-            let snapshot = super::snapshot::Captured::open(&current)?.validate()?;
+            let snapshot = super::snapshot::Captured::open_durable(&current)?.validate()?;
             if snapshot.summary().last_closed_sequence != through
                 || snapshot.summary().closed_end != len
             {

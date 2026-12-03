@@ -174,7 +174,11 @@ fn automatic_finalization_carries_seal_reason_and_reports_after_durability_failu
     );
     let summary = writer.authority_summary().unwrap();
     assert!(summary.sealed);
-    assert_eq!(summary.seal_due, report.seal_due);
+    assert_eq!(summary.seal_due, None);
+    assert_eq!(
+        writer.latest_commit().unwrap().unwrap().seal_due,
+        report.seal_due
+    );
     assert!(
         writer.latest_commit().unwrap().unwrap().sealed,
         "the latest summary must reflect the durable seal"

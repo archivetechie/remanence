@@ -358,6 +358,185 @@ mod tests {
         );
     }
     #[test]
+    /// Public retirement admits a completed automatic seal and survives replay.
+    fn completed_seal_discharges_debt_before_retirement_and_replay() {
+        use crate::authority::{AuthorityFinalization, TerminalFinalizationProgress as Progress};
+        use crate::checkpoint::tests::{finalization_intent, record};
+
+        let (root, mut state) = state();
+        let id = [0x94; 16];
+        provision(&mut state, id, None);
+        let native =
+            crate::TapeAuthority::open_fixture(state.paths.journal_dir.join("tapes"), id).unwrap();
+        let mut owner = native.acquire_exclusive().unwrap();
+        let mut report = record(id);
+        report.seal_due = Some(crate::TerminalFinalizationTrigger::HardwareEarlyWarning);
+        owner.publish_report(&(&report).into()).unwrap();
+        let mut plan: AuthorityFinalization = (&finalization_intent(id)).into();
+        plan.trigger = crate::TerminalFinalizationTrigger::HardwareEarlyWarning;
+        plan.manual = None;
+        owner.begin_finalization(&plan).unwrap();
+        let mut progress = Progress::BeforeReplicaA;
+        while let Some(next) = progress.successor() {
+            owner.advance_finalization(progress, next).unwrap();
+            progress = next;
+        }
+        assert_eq!(
+            owner.freeze().unwrap().tape_summary().seal_due,
+            report.seal_due
+        );
+        owner.seal(|| Ok(())).unwrap();
+        assert!(owner.freeze().unwrap().tape_summary().sealed);
+        drop(owner);
+        let outcome = state
+            .retire_tape(crate::RetireTapeInput {
+                tape_uuid: id,
+                reason: "completed automatic seal".into(),
+            })
+            .expect("a completed seal must no longer protect retirement");
+        assert!(outcome.newly_retired);
+        drop(native);
+        drop(state);
+
+        let mut reopened =
+            StateHandle::open_from_config_file(root.path().join("config.toml")).unwrap();
+        reopened.startup_replay().unwrap();
+        assert!(reopened.library.tape_state(id).unwrap().retired);
+        assert_eq!(
+            reopened.catalog().get_tape(&id).unwrap().unwrap().state,
+            "retired"
+        );
+    }
+
+    /// Tape-only fault backend registered after sealing, so library publication
+    /// cannot consume the fault intended for retirement's cold native owner.
+    struct RetirementSyncFault {
+        directory: bool,
+    }
+
+    struct RetirementFaultFile {
+        fail: bool,
+    }
+
+    impl remanence_library::durable_file::DurableFile for RetirementFaultFile {
+        fn append(&mut self, _: &[u8]) -> std::io::Result<()> {
+            panic!("retirement must not append to the tape log")
+        }
+        fn sync(&mut self) -> std::io::Result<()> {
+            if self.fail {
+                Err(std::io::Error::other("retirement cold file sync fault"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl remanence_library::durable_file::DurableDirectory for RetirementSyncFault {
+        fn create(
+            &self,
+            path: &std::path::Path,
+        ) -> std::io::Result<Box<dyn remanence_library::durable_file::DurableFile>> {
+            self.open(path)
+        }
+        fn open(
+            &self,
+            path: &std::path::Path,
+        ) -> std::io::Result<Box<dyn remanence_library::durable_file::DurableFile>> {
+            Ok(Box::new(RetirementFaultFile {
+                fail: !self.directory && path.extension().is_some_and(|ext| ext == "remtape"),
+            }))
+        }
+        fn rename(&self, _: &std::path::Path, _: &std::path::Path) -> std::io::Result<()> {
+            panic!("retirement must not rename tape files")
+        }
+        fn sync(&self, _: &std::path::Path) -> std::io::Result<()> {
+            if self.directory {
+                Err(std::io::Error::other(
+                    "retirement cold directory sync fault",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        fn set_len(&self, _: &std::path::Path, _: u64) -> std::io::Result<()> {
+            panic!("retirement must not truncate tape files")
+        }
+    }
+
+    /// Repeat T2's completed seal, then require a failed cold sync to preserve
+    /// all library source records and the active library/catalog identity.
+    fn retirement_refuses_cold_sync_failure(directory: bool) {
+        use crate::authority::{AuthorityFinalization, TerminalFinalizationProgress as Progress};
+        use crate::checkpoint::tests::{finalization_intent, record};
+
+        let (_root, mut state) = state();
+        let id = [0x95; 16];
+        provision(&mut state, id, None);
+        let tapes = state.paths.journal_dir.join("tapes");
+        let native = crate::TapeAuthority::open_fixture(&tapes, id).unwrap();
+        let mut owner = native.acquire_exclusive().unwrap();
+        let mut report = record(id);
+        report.seal_due = Some(crate::TerminalFinalizationTrigger::HardwareEarlyWarning);
+        owner.publish_report(&(&report).into()).unwrap();
+        let mut plan: AuthorityFinalization = (&finalization_intent(id)).into();
+        plan.trigger = crate::TerminalFinalizationTrigger::HardwareEarlyWarning;
+        plan.manual = None;
+        owner.begin_finalization(&plan).unwrap();
+        let mut progress = Progress::BeforeReplicaA;
+        while let Some(next) = progress.successor() {
+            owner.advance_finalization(progress, next).unwrap();
+            progress = next;
+        }
+        owner.seal(|| Ok(())).unwrap();
+        assert!(owner.freeze().unwrap().tape_summary().sealed);
+        drop(owner);
+        drop(native);
+
+        let before_records = state.library.test_source_records();
+        let before_library = state.library.tape_state(id).unwrap();
+        let before_catalog = state.catalog().get_tape(&id).unwrap().unwrap();
+        assert!(!before_library.retired);
+        assert_ne!(before_catalog.state, "retired");
+        let _registration = remanence_library::durable_file::test_support::register(
+            tapes,
+            std::sync::Arc::new(RetirementSyncFault { directory }),
+        );
+        let result = state.retire_tape(crate::RetireTapeInput {
+            tape_uuid: id,
+            reason: "completed automatic seal".into(),
+        });
+        let cause = if directory {
+            "retirement cold directory sync fault"
+        } else {
+            "retirement cold file sync fault"
+        };
+        assert!(
+            matches!(&result, Err(StateError::TapeLog(error))
+                if matches!(error.as_ref(), crate::tape_log::store::StoreError::Io(error)
+                    if error.to_string() == cause)),
+            "retirement must preserve the injected cold-sync cause: {result:?}"
+        );
+        assert_eq!(state.library.test_source_records(), before_records);
+        assert_eq!(state.library.tape_state(id).unwrap(), before_library);
+        assert_eq!(
+            state.catalog().get_tape(&id).unwrap().unwrap(),
+            before_catalog
+        );
+    }
+
+    /// T6: a sealed tape stays active when the cold file sync fails.
+    #[test]
+    fn seal_debt_t6_retirement_refuses_file_sync_failure() {
+        retirement_refuses_cold_sync_failure(false);
+    }
+
+    /// T6: a sealed tape stays active when the cold directory sync fails.
+    #[test]
+    fn seal_debt_t6_retirement_refuses_directory_sync_failure() {
+        retirement_refuses_cold_sync_failure(true);
+    }
+
+    #[test]
     fn identity_guards_use_native_owner_before_runtime_refresh_for_both_label_holders() {
         for prepared in [false, true] {
             for guard_prior in [false, true] {

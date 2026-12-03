@@ -1050,8 +1050,8 @@ impl TapeAuthorityLease {
     ) -> Result<(), StateError> {
         publish_report(&mut *self.core()?, report, Some(members))
     }
-    /// Publish final completion after all five proved components. The fold carries
-    /// the seal obligation forward; the after seam runs only after durability.
+    /// Publish final completion after all five proved components. A durable Sealed
+    /// discharges the seal obligation; the after seam runs only after durability.
     pub fn seal<F: FnOnce() -> Result<(), StateError>>(
         &mut self,
         after: F,

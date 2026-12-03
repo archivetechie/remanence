@@ -372,6 +372,46 @@ fn every_byte_crash_cut_of_a_multiframe_append_is_torn_or_complete() {
 
 #[test]
 fn durable_ambiguity_fence_refuses_a_new_process_and_clear_failure_stays_fenced() {
+    // Keep this fault at the replacement publication's directory sync, after
+    // the cold capture has already synced the original inode and directory.
+    struct AfterCapture {
+        inner: FaultDirectory,
+        skip_directory: std::sync::atomic::AtomicBool,
+    }
+    impl remanence_library::durable_file::DurableDirectory for AfterCapture {
+        fn create(
+            &self,
+            path: &std::path::Path,
+        ) -> std::io::Result<Box<dyn remanence_library::durable_file::DurableFile>> {
+            self.inner.create(path)
+        }
+        fn open(
+            &self,
+            path: &std::path::Path,
+        ) -> std::io::Result<Box<dyn remanence_library::durable_file::DurableFile>> {
+            self.inner.open(path)
+        }
+        fn rename(&self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn rename_noreplace(
+            &self,
+            from: &std::path::Path,
+            to: &std::path::Path,
+        ) -> std::io::Result<()> {
+            self.inner.rename_noreplace(from, to)
+        }
+        fn sync(&self, path: &std::path::Path) -> std::io::Result<()> {
+            if self.skip_directory.swap(false, SeqCst) {
+                Ok(())
+            } else {
+                self.inner.sync(path)
+            }
+        }
+        fn set_len(&self, path: &std::path::Path, len: u64) -> std::io::Result<()> {
+            self.inner.set_len(path, len)
+        }
+    }
     const CHILD: &str = "REMANENCE_B3A_AMBIGUITY_DIR";
     if let Some(path) = std::env::var_os(CHILD) {
         let store = Store::open_fixture(std::path::Path::new(&path), UUID).unwrap();
@@ -381,9 +421,13 @@ fn durable_ambiguity_fence_refuses_a_new_process_and_clear_failure_stays_fenced(
     }
     let dir = tempfile::tempdir().unwrap();
     let faults = Arc::new(Faults::default());
+    let backend = Arc::new(AfterCapture {
+        inner: FaultDirectory(faults.clone()),
+        skip_directory: std::sync::atomic::AtomicBool::new(false),
+    });
     let _registration = remanence_library::durable_file::test_support::register(
         dir.path().to_owned(),
-        Arc::new(FaultDirectory(faults.clone())),
+        backend.clone(),
     );
     let store = store(dir.path());
     let mut lease = store.acquire(true).unwrap();
@@ -400,6 +444,7 @@ fn durable_ambiguity_fence_refuses_a_new_process_and_clear_failure_stays_fenced(
         .args(["--exact", "tape_log::tests::disk::review::durable_ambiguity_fence_refuses_a_new_process_and_clear_failure_stays_fenced", "--nocapture"])
         .env(CHILD, dir.path()).status().unwrap();
     assert!(status.success());
+    backend.skip_directory.store(true, SeqCst);
     faults.fail.store(4, SeqCst);
     assert!(store.clear_ambiguity().is_err());
     assert!(matches!(store.acquire(false), Err(StoreError::Fenced)));
