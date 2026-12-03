@@ -17,18 +17,18 @@ const SERIAL: &str = "STEP1-MOUNTED";
 const DEVICE: &str = "/virtual/step1-drive";
 
 pub(crate) struct Transport {
-    inner: ModelTransport,
-    commands: Arc<Mutex<Vec<Vec<u8>>>>,
-    fault: Arc<Mutex<Option<u8>>>,
-    evidence: Option<PathBuf>,
-    last_opcode: Option<u8>,
-    bootstrap_step: u8,
-    empty_prefix_recovery: Option<EmptyPrefixRecoveryProof>,
+    pub(crate) inner: ModelTransport,
+    pub(crate) commands: Arc<Mutex<Vec<Vec<u8>>>>,
+    pub(crate) fault: Arc<Mutex<Option<u8>>>,
+    pub(crate) evidence: Option<PathBuf>,
+    pub(crate) last_opcode: Option<u8>,
+    pub(crate) bootstrap_step: u8,
+    pub(crate) empty_prefix_recovery: Option<EmptyPrefixRecoveryProof>,
 }
 /// Test observer for exactly ruling19's recovery of a missing Bootstrap
 /// delimiter. One matching header-only ack permits one verified Bootstrap block
 /// and one delimiter. It cannot authorize initialization or a later write run.
-struct EmptyPrefixRecoveryProof {
+pub(crate) struct EmptyPrefixRecoveryProof {
     runtime: remanence_state::library_runtime::LibraryRuntime,
     step: u8,
     fail_position_after_delimiter: bool,
