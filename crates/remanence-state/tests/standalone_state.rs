@@ -3,8 +3,8 @@
 use remanence_parity::ParityConfig;
 use remanence_state::{
     tape_generation, CatalogIndex, DriveKey, GenerationSource, LabelProvenance, LtoGen,
-    MediaObservation, MediaReadinessOperationInput, ProvisionTapeInput, TapeIoFenceInput,
-    TapePoolProjectionInput, TapePoolRuleConfig,
+    MediaObservation, MediaReadinessOperationInput, ProvisionTapeInput, StateHandle,
+    TapeIoFenceInput, TapePoolProjectionInput, TapePoolRuleConfig, TapeRecord,
 };
 use rusqlite::{params, Connection};
 use uuid::Uuid;
@@ -27,6 +27,90 @@ fn pool() -> TapePoolProjectionInput {
         copy_class: None,
         content_class: None,
         created_at_utc: None,
+    }
+}
+
+/// A `StateHandle` over a temporary state directory: pools `archive` and `second` and, when `rule` is set, the
+/// barcode rule `AUTO` -> `rule`. The typed logs are the authority; SQLite is their projection.
+struct Typed {
+    root: tempfile::TempDir,
+    config: std::path::PathBuf,
+    handle: Option<StateHandle>,
+}
+
+fn typed_config(root: &std::path::Path, rule: Option<&str>) -> String {
+    let rule = rule
+        .map(|pool| format!("[[tape_pool_rules]]\nprefix = \"AUTO\"\npool_id = \"{pool}\"\n"))
+        .unwrap_or_default();
+    format!(
+        "[daemon]\ndefault_idle_timeout_seconds = 1800\nread_only = false\nstate_dir = \"{0}\"\n\
+         [[libraries]]\nserial = \"B1-LIBRARY\"\n\
+         [[tape_pools]]\nid = \"archive\"\n[[tape_pools]]\nid = \"second\"\n{rule}\
+         [journal]\ndir = \"{0}/journals\"\nrequire_trusted_volume = false\n\
+         [audit]\ndir = \"{0}/audit\"\nfsync = true\n\
+         [index]\nsqlite_path = \"{0}/index/rem-state.sqlite\"\n\
+         [cache]\ntape_catalog_dir = \"{0}/cache/tapes\"\n",
+        root.display()
+    )
+}
+
+impl Typed {
+    fn open(rule: Option<&str>) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config.toml");
+        std::fs::write(&config, typed_config(root.path(), rule)).unwrap();
+        let handle = StateHandle::open_from_config_file(&config).unwrap();
+        Self {
+            root,
+            config,
+            handle: Some(handle),
+        }
+    }
+
+    fn state(&mut self) -> &mut StateHandle {
+        self.handle.as_mut().unwrap()
+    }
+
+    /// Restarts under `rule`. With `empty_sql` the SQLite projection is deleted first, so the restart rebuilds it
+    /// from the typed logs alone.
+    fn reopen(&mut self, rule: Option<&str>, empty_sql: bool) {
+        self.handle = None;
+        std::fs::write(&self.config, typed_config(self.root.path(), rule)).unwrap();
+        if empty_sql {
+            std::fs::remove_dir_all(self.root.path().join("index")).unwrap();
+        }
+        self.handle = Some(StateHandle::open_from_config_file(&self.config).unwrap());
+    }
+
+    fn provision(&mut self, id: u8, label: &str) {
+        self.state()
+            .provision_tape(typed_input(id, label, 262144))
+            .unwrap();
+    }
+
+    fn tape(&self, id: u8) -> TapeRecord {
+        let handle = self.handle.as_ref().unwrap();
+        handle.catalog().get_tape(&[id; 16]).unwrap().unwrap()
+    }
+
+    fn assignment_rows(&self) -> i64 {
+        let handle = self.handle.as_ref().unwrap();
+        Connection::open(&handle.paths().sqlite_path)
+            .unwrap()
+            .query_row("select count(*) from tape_pool_assignments", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+}
+
+fn typed_input(id: u8, label: &str, block_size: u32) -> ProvisionTapeInput {
+    ProvisionTapeInput {
+        tape_uuid: [id; 16],
+        voltag: label.into(),
+        block_size,
+        parity: ParityConfig::None,
+        force: false,
     }
 }
 
@@ -90,13 +174,11 @@ fn clearing_bay_coordinates_clears_old_key_but_preserves_explicit_standalone_key
 
 #[test]
 fn rebuild_preserves_recorded_generation_without_a_label_or_assignment() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("index.sqlite");
-    let mut index = remanence_state::projector::open(&path)
-        .map(|catalog| catalog.write_handle())
-        .unwrap();
-    provision(&mut index, 1, "OLD001L7");
-    index
+    let mut typed = Typed::open(None);
+    typed.provision(1, "OLD001L7");
+    typed.provision(2, "OLD002L7");
+    let error = typed
+        .state()
         .set_tape_generation(
             [1; 16],
             MediaObservation {
@@ -104,18 +186,42 @@ fn rebuild_preserves_recorded_generation_without_a_label_or_assignment() {
                 source: GenerationSource::Operator,
             },
         )
-        .unwrap();
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch("update tapes set voltag = null, voltag_source = null, state = 'ingested';")
-        .unwrap();
-    index.rebuild_from_authoritative_sources(&[], &[]).unwrap();
-    let tape = index.get_tape(&[1; 16]).unwrap().unwrap();
-    assert_eq!(tape.voltag, None);
-    assert_eq!(tape.pool_id, None);
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("CapacityIncreaseRequiresMeasurement"));
     assert_eq!(
-        tape_generation(&tape),
-        Some((LtoGen::Lto8, GenerationSource::Operator))
+        tape_generation(&typed.tape(1)),
+        Some((LtoGen::Lto7, GenerationSource::Label))
     );
+    typed
+        .state()
+        .set_tape_generation(
+            [1; 16],
+            MediaObservation {
+                generation: LtoGen::Lto6,
+                source: GenerationSource::Operator,
+            },
+        )
+        .unwrap();
+    typed
+        .state()
+        .rebind_tape_label([2; 16], "OLD001L7", [1; 16])
+        .unwrap();
+    for empty_sql in [false, true] {
+        if empty_sql {
+            typed.reopen(None, true);
+        } else {
+            typed.state().rebuild_projection_from_tape_logs().unwrap();
+        }
+        let tape = typed.tape(1);
+        assert_eq!((tape.voltag.as_deref(), tape.voltag_source), (None, None));
+        assert_eq!(tape.pool_id, None);
+        assert_eq!(
+            tape_generation(&tape),
+            Some((LtoGen::Lto6, GenerationSource::Operator))
+        );
+    }
 }
 
 #[test]
@@ -327,14 +433,6 @@ fn observed_generation_is_independent_of_label_and_operator_reuse_needs_rebind()
     assert!(index
         .provision_tape_with_media(reused, LabelProvenance::Operator, Some(observation))
         .is_err());
-    provision(&mut index, 2, "PEN002L7");
-    assert!(index.project_audit_record(&rebind_record(1, 3)).is_err());
-    index.project_audit_record(&rebind_record(2, 1)).unwrap();
-    assert_eq!(index.get_tape(&[1; 16]).unwrap().unwrap().voltag, None);
-    assert_eq!(
-        index.get_tape(&[2; 16]).unwrap().unwrap().voltag_source,
-        Some(LabelProvenance::Operator)
-    );
     let hint = MediaObservation::label_hint("PEN001L9");
     assert!(MediaObservation::measured(LtoGen::Lto7, hint, false).is_err());
     assert_eq!(
@@ -389,86 +487,53 @@ fn assignment(sequence: u64, pool: Option<&str>) -> remanence_state::AuditRecord
         ],
     )
 }
-fn rebind_record(sequence: u64, previous: u8) -> remanence_state::AuditRecord {
-    use ciborium::value::Value;
-    audit(
-        sequence,
-        remanence_state::AuditEvent::TapeLabelRebound,
-        2,
-        &[
-            ("voltag", Value::Text("PEN001L9".into())),
-            ("previous_uuid", Value::Bytes(vec![previous; 16])),
-        ],
-    )
-}
 
 #[test]
 fn assignment_replay_preserves_order_null_intent_and_projection_generation() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("index.sqlite");
-    let mut index = remanence_state::projector::open(&path)
-        .map(|catalog| catalog.write_handle())
-        .unwrap();
-    provision(&mut index, 1, "AUTO01L7");
-    let mut pools = vec![pool()];
-    pools.push(TapePoolProjectionInput {
-        pool_id: "second".into(),
-        ..pool()
-    });
-    for pool in &pools {
-        index.upsert_tape_pool_projection(pool.clone()).unwrap();
+    let mut typed = Typed::open(Some("archive"));
+    typed.provision(1, "AUTO01L7");
+    let initial = typed.tape(1);
+    assert_eq!(initial.pool_id.as_deref(), Some("archive"));
+    assert_eq!(initial.assignment_generation, 1);
+    for (generation, pool) in [(1, Some("archive")), (2, Some("second")), (3, None)] {
+        let assigned = typed
+            .state()
+            .assign_tape_pool([1; 16], generation, pool)
+            .unwrap();
+        assert_eq!(assigned.pool_id.as_deref(), pool);
+        assert_eq!(assigned.assignment_generation, generation + 1);
+        if pool == Some("second") {
+            for _ in 0..2 {
+                typed.reopen(Some("archive"), false);
+                let tape = typed.tape(1);
+                assert_eq!(tape.pool_id.as_deref(), Some("second"));
+                assert_eq!(tape.assignment_generation, 3);
+                assert_eq!(typed.assignment_rows(), 2);
+            }
+        }
     }
-    // The live path already performed A→B before its audit is replayed.
-    index
-        .compare_and_set_tape_pool_assignment([1; 16], 0, Some("archive"))
+    let error = typed
+        .state()
+        .assign_tape_pool([1; 16], 1, Some("second"))
+        .unwrap_err();
+    assert!(error.to_string().contains("GenerationMismatch"));
+    let assert_unassigned = |typed: &Typed| {
+        let tape = typed.tape(1);
+        assert_eq!(tape.pool_id, None);
+        assert_eq!(tape.assignment_generation, 4);
+        assert_eq!(typed.assignment_rows(), 3);
+    };
+    assert_unassigned(&typed);
+    typed.state().rebuild_projection_from_tape_logs().unwrap();
+    typed
+        .state()
+        .record_rule_tape_pool_assignment([1; 16])
         .unwrap();
-    index
-        .compare_and_set_tape_pool_assignment([1; 16], 1, Some("second"))
-        .unwrap();
-    let events = [
-        assignment(1, Some("archive")),
-        assignment(2, Some("second")),
-    ];
-    for _ in 0..2 {
-        index.replay_audit_records(&events).unwrap();
-    }
-    assert_eq!(
-        index
-            .get_tape_assignment_snapshot(&[1; 16])
-            .unwrap()
-            .unwrap()
-            .assignment_generation,
-        2
-    );
-    let clear = assignment(3, None);
-    index.project_audit_record(&clear).unwrap();
-    index.project_audit_record(&events[0]).unwrap();
-    let mut all = events.to_vec();
-    all.push(clear);
-    index.replay_audit_records(&all).unwrap();
-    index.rebuild_from_authoritative_sources(&all, &[]).unwrap();
-    index
-        .reconcile_tape_pool_projection_from_rules(
-            &pools,
-            &[TapePoolRuleConfig {
-                prefix: "AUTO".into(),
-                pool_id: "archive".into(),
-            }],
-        )
-        .unwrap();
-    let current = index
-        .get_tape_assignment_snapshot(&[1; 16])
-        .unwrap()
-        .unwrap();
-    assert_eq!(current.pool_id, None);
-    assert_eq!(current.assignment_generation, 3);
-    let db = Connection::open(&path).unwrap();
-    assert_eq!(
-        db.query_row("select count(*) from tape_pool_assignments", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        3
-    );
+    assert_unassigned(&typed);
+    typed.reopen(Some("archive"), false);
+    assert_unassigned(&typed);
+    typed.reopen(Some("archive"), true);
+    assert_unassigned(&typed);
 }
 
 #[test]
@@ -506,54 +571,73 @@ fn historical_library_init_assignment_remains_rule_derived() {
 
 #[test]
 fn provision_rebind_replay_and_rebuild_keep_final_label_binding() {
-    use ciborium::value::Value;
-    let mut index = remanence_state::projector::open(":memory:")
-        .map(|catalog| catalog.write_handle())
+    let mut typed = Typed::open(None);
+    typed
+        .state()
+        .provision_tape_with_media(
+            typed_input(1, "PEN001L9", 262144),
+            LabelProvenance::Operator,
+            Some(MediaObservation {
+                generation: LtoGen::Lto7,
+                source: GenerationSource::Measured,
+            }),
+        )
         .unwrap();
-    let records = [
-        audit(
-            1,
-            remanence_state::AuditEvent::TapeProvisioned,
-            1,
-            &[("voltag", Value::Text("PEN001L9".into()))],
-        ),
-        audit(
-            2,
-            remanence_state::AuditEvent::TapeProvisioned,
-            2,
-            &[("voltag", Value::Text("PEN002L9".into()))],
-        ),
-        rebind_record(3, 1),
-    ];
-    index.replay_audit_records(&records).unwrap();
-    for _ in 0..2 {
-        index.replay_audit_records(&records).unwrap();
-        index
-            .rebuild_from_authoritative_sources(&records, &[])
-            .unwrap();
-        index.project_audit_record(&records[0]).unwrap();
-        let old = index.get_tape(&[1; 16]).unwrap().unwrap();
+    typed.provision(2, "PEN002L9");
+    let error = typed
+        .state()
+        .rebind_tape_label([2; 16], "PEN001L9", [3; 16])
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("prior holder has no Reprovision authority"));
+    typed
+        .state()
+        .rebind_tape_label([2; 16], "PEN001L9", [1; 16])
+        .unwrap();
+    let assert_binding = |typed: &Typed| {
+        let old = typed.tape(1);
         assert_eq!((old.voltag, old.voltag_source), (None, None));
-        let new = index.get_tape(&[2; 16]).unwrap().unwrap();
+        let new = typed.tape(2);
         assert_eq!(new.voltag.as_deref(), Some("PEN001L9"));
         assert_eq!(new.voltag_source, Some(LabelProvenance::Operator));
+    };
+    assert_binding(&typed);
+    // Retrying the original provisioning after a rebind must preserve the new holder.
+    typed
+        .state()
+        .provision_tape_with_media(
+            typed_input(1, "PEN001L9", 262144),
+            LabelProvenance::Operator,
+            Some(MediaObservation {
+                generation: LtoGen::Lto7,
+                source: GenerationSource::Measured,
+            }),
+        )
+        .unwrap();
+    assert_binding(&typed);
+    for _ in 0..2 {
+        typed.state().rebuild_projection_from_tape_logs().unwrap();
+        assert_binding(&typed);
     }
-    // The same authority also reconstructs the binding in a brand-new index.
-    let mut fresh = remanence_state::projector::open(":memory:")
-        .map(|catalog| catalog.write_handle())
-        .unwrap();
-    fresh
-        .rebuild_from_authoritative_sources(&records, &[])
-        .unwrap();
-    assert_eq!(fresh.get_tape(&[1; 16]).unwrap().unwrap().voltag, None);
+    typed.reopen(None, true);
+    assert_binding(&typed);
     assert_eq!(
-        fresh
+        typed
+            .state()
+            .catalog()
             .get_tape_by_voltag("PEN001L9")
             .unwrap()
             .unwrap()
             .tape_uuid,
         vec![2; 16]
     );
+    assert!(typed
+        .state()
+        .catalog()
+        .get_tape_by_voltag("PEN002L9")
+        .unwrap()
+        .is_none());
 }
 
 #[test]
@@ -698,191 +782,101 @@ fn predecessor_terminal_assignment_requires_reset_without_mutation() {
 
 #[test]
 fn failed_assignment_replay_rolls_back_event_cursor_and_projection() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("index.sqlite");
-    let mut index = remanence_state::projector::open(&path)
-        .map(|catalog| catalog.write_handle())
-        .unwrap();
-    provision(&mut index, 1, "CAP001L7");
-    index.upsert_tape_pool_projection(pool()).unwrap();
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch("create trigger crash before insert on tape_audit_cursors begin select raise(abort,'crash cut'); end;").unwrap();
-    let event = assignment(1, Some("archive"));
-    assert!(index.project_audit_record(&event).is_err());
-    assert_eq!(
-        index
-            .get_tape(&[1; 16])
-            .unwrap()
-            .unwrap()
-            .assignment_generation,
-        0
-    );
-    assert_eq!(
-        db.query_row("select count(*) from tape_pool_assignments", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        0
-    );
+    let mut typed = Typed::open(None);
+    typed.provision(1, "CAP001L7");
+    let db = Connection::open(&typed.state().paths().sqlite_path).unwrap();
+    db.execute_batch("create trigger crash before insert on library_projection_records begin select raise(abort,'crash cut'); end;").unwrap();
+    let error = typed
+        .state()
+        .assign_tape_pool([1; 16], 1, Some("archive"))
+        .unwrap_err();
+    assert!(error.to_string().contains("crash cut"));
+    let tape = typed.tape(1);
+    assert_eq!(tape.pool_id, None);
+    assert_eq!(tape.assignment_generation, 1);
+    assert_eq!(typed.assignment_rows(), 0);
     db.execute_batch("drop trigger crash").unwrap();
-    index.project_audit_record(&event).unwrap();
-    index.project_audit_record(&event).unwrap();
-    assert_eq!(
-        index
-            .get_tape(&[1; 16])
-            .unwrap()
-            .unwrap()
-            .assignment_generation,
-        1
-    );
-}
-
-/// Startup may reconcile a current rule binding before its first audit replay.
-#[test]
-fn rule_clear_or_change_survives_repeated_replay_and_rebuild() {
-    use ciborium::value::Value;
-    for target in [None, Some("second")] {
-        for rebuild_first in [false, true] {
-            let temp = tempfile::tempdir().unwrap();
-            let path = temp.path().join("legacy.sqlite");
-            let mut index = remanence_state::projector::open(&path)
-                .map(|catalog| catalog.write_handle())
-                .unwrap();
-            provision(&mut index, 1, "AUTO01L7");
-            let events = [
-                audit(
-                    1,
-                    remanence_state::AuditEvent::TapeProvisioned,
-                    1,
-                    &[
-                        ("voltag", Value::Text("AUTO01L7".into())),
-                        ("pool_id", Value::Text("archive".into())),
-                    ],
-                ),
-                audit(
-                    2,
-                    remanence_state::AuditEvent::TapePoolAssigned,
-                    1,
-                    &[("pool_id", Value::Text("archive".into()))],
-                ),
-            ];
-            index.replay_audit_records(&events).unwrap();
-            let db = Connection::open(&path).unwrap();
-            let pools = [
-                pool(),
-                TapePoolProjectionInput {
-                    pool_id: "second".into(),
-                    ..pool()
-                },
-            ];
-            let rules: Vec<_> = target
-                .map(|pool| TapePoolRuleConfig {
-                    prefix: "AUTO".into(),
-                    pool_id: pool.into(),
-                })
-                .into_iter()
-                .collect();
-            index
-                .reconcile_tape_pool_projection_from_rules(&pools, &rules)
-                .unwrap();
-            let expected = index
-                .get_tape_assignment_snapshot(&[1; 16])
-                .unwrap()
-                .unwrap();
-            assert_eq!(expected.pool_id.as_deref(), target);
-            let expected_count: i64 = db
-                .query_row("select count(*) from tape_pool_assignments", [], |r| {
-                    r.get(0)
-                })
-                .unwrap();
-            assert_eq!(expected_count, if target.is_some() { 3 } else { 2 });
-            drop(index);
-            let mut index = remanence_state::projector::open(&path)
-                .map(|catalog| catalog.write_handle())
-                .unwrap();
-            for _ in 0..2 {
-                if rebuild_first {
-                    index
-                        .rebuild_from_authoritative_sources(&events, &[])
-                        .unwrap();
-                }
-                index.replay_audit_records(&events).unwrap();
-                index
-                    .rebuild_from_authoritative_sources(&events, &[])
-                    .unwrap();
-                assert_eq!(
-                    index
-                        .get_tape_assignment_snapshot(&[1; 16])
-                        .unwrap()
-                        .unwrap(),
-                    expected
-                );
-                assert_eq!(
-                    db.query_row("select count(*) from tape_pool_assignments", [], |r| r
-                        .get::<_, i64>(0))
-                        .unwrap(),
-                    expected_count
-                );
-            }
-            // Explicit operator null remains new intent, with or without a generation.
-            let mut clear = assignment(3, None);
-            clear.detail.insert(
-                "assignment_generation".into(),
-                Value::Integer((expected.assignment_generation + 1).into()),
-            );
-            if rebuild_first {
-                clear.detail.remove("assignment_generation");
-            }
-            index.project_audit_record(&clear).unwrap();
-            let final_row = index.get_tape(&[1; 16]).unwrap().unwrap();
-            assert_eq!(final_row.pool_id, None);
-            assert_eq!(
-                final_row.assignment_generation,
-                expected.assignment_generation + 1
-            );
+    drop(db);
+    typed.reopen(None, false);
+    for rebuild in [false, true] {
+        if rebuild {
+            typed.state().rebuild_projection_from_tape_logs().unwrap();
         }
+        let tape = typed.tape(1);
+        assert_eq!(tape.pool_id.as_deref(), Some("archive"));
+        assert_eq!(tape.assignment_generation, 2);
+        assert_eq!(typed.assignment_rows(), 1);
     }
 }
 
-/// Both existing-row provisioning branches must establish label/source together.
+/// A restart's rule pass records a changed or cleared rule for a blank tape, and the typed logs keep it.
 #[test]
-fn rebind_then_provision_released_uuid_updates_label_and_provenance_atomically() {
-    for change_geometry in [false, true] {
-        let mut index = remanence_state::projector::open(":memory:")
-            .map(|catalog| catalog.write_handle())
-            .unwrap();
-        provision(&mut index, 1, "PEN001L9");
-        provision(&mut index, 2, "PEN002L9");
-        index.project_audit_record(&rebind_record(1, 1)).unwrap();
-        let released = index.get_tape(&[1; 16]).unwrap().unwrap();
-        assert_eq!((released.voltag, released.voltag_source), (None, None));
-        let observation = MediaObservation {
-            generation: LtoGen::Lto7,
-            source: GenerationSource::Measured,
+fn rule_clear_or_change_survives_repeated_replay_and_rebuild() {
+    for target in [None, Some("second")] {
+        let mut typed = Typed::open(Some("archive"));
+        typed.provision(1, "AUTO01L7");
+        assert_eq!(typed.tape(1).pool_id.as_deref(), Some("archive"));
+        typed.reopen(target, false);
+        let assert_rule = |typed: &Typed| {
+            let tape = typed.tape(1);
+            assert_eq!(tape.pool_id.as_deref(), target);
+            assert_eq!(tape.assignment_generation, 2);
+            assert_eq!(typed.assignment_rows(), 1);
         };
-        index
-            .provision_tape_with_media(
-                ProvisionTapeInput {
-                    tape_uuid: [1; 16],
-                    voltag: "replacement".into(),
-                    block_size: if change_geometry { 524288 } else { 262144 },
-                    parity: ParityConfig::None,
-                    force: false,
-                },
-                LabelProvenance::Operator,
-                Some(observation),
-            )
+        assert_rule(&typed);
+        for _ in 0..2 {
+            typed.state().rebuild_projection_from_tape_logs().unwrap();
+            assert_rule(&typed);
+        }
+        typed.reopen(target, true);
+        assert_rule(&typed);
+        let cleared = typed.state().assign_tape_pool([1; 16], 2, None).unwrap();
+        assert_eq!(cleared.pool_id, None);
+        assert_eq!(cleared.assignment_generation, 3);
+        let tape = typed.tape(1);
+        assert_eq!(tape.pool_id, None);
+        assert_eq!(tape.assignment_generation, 3);
+        assert_eq!(typed.assignment_rows(), 2);
+    }
+}
+
+/// A released UUID is not provisioned again: a second `Reprovision` of a live tape is refused
+/// (`ConflictingDuplicate`) for either geometry, and nothing changes.
+#[test]
+fn reprovision_of_a_released_uuid_is_refused_and_changes_nothing() {
+    for block_size in [262144, 524288] {
+        let mut typed = Typed::open(None);
+        typed.provision(1, "PEN001L9");
+        typed.provision(2, "PEN002L9");
+        typed
+            .state()
+            .rebind_tape_label([2; 16], "PEN001L9", [1; 16])
             .unwrap();
-        let released = index.get_tape(&[1; 16]).unwrap().unwrap();
-        assert_eq!(released.voltag.as_deref(), Some("replacement"));
-        assert_eq!(released.voltag_source, Some(LabelProvenance::Operator));
+        let released = typed.tape(1);
+        assert_eq!((released.voltag, released.voltag_source), (None, None));
+        let error = typed
+            .state()
+            .provision_tape_with_media(
+                typed_input(1, "replacement", block_size),
+                LabelProvenance::Operator,
+                Some(MediaObservation {
+                    generation: LtoGen::Lto7,
+                    source: GenerationSource::Measured,
+                }),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("ConflictingDuplicate"));
+        let released = typed.tape(1);
+        assert_eq!(
+            (released.voltag.as_deref(), released.voltag_source),
+            (None, None)
+        );
+        assert_eq!(released.block_size, Some(262144));
         assert_eq!(
             tape_generation(&released),
-            Some((LtoGen::Lto7, GenerationSource::Measured))
+            Some((LtoGen::Lto9, GenerationSource::Label))
         );
-        assert_eq!(
-            index.get_tape(&[2; 16]).unwrap().unwrap().voltag.as_deref(),
-            Some("PEN001L9")
-        );
+        assert_eq!(typed.tape(2).voltag.as_deref(), Some("PEN001L9"));
     }
 }
 
