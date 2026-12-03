@@ -81,7 +81,7 @@ access policy (the allowlist) and set a dirty flag when a command's completion
 is uncertain.
 
 This crate also carries Layer 3a, drive tape I/O. Streaming restores and staged
-writes use one pipelined, fixed-block path (full verification reads
+nonparity writes use one pipelined, fixed-block path (full verification reads
 separately, through its own strict batch reader). The configuration keys
 `tape_io.legacy_single_block` and `tape_io.pipelined_submission` are not
 accepted: a `config.toml` that sets either fails to load with an error naming

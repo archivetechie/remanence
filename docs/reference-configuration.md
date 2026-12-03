@@ -396,8 +396,8 @@ Serves `rem top` and the live-status RPC. Optional.
 ## `[tape_io]`
 
 Tape I/O batching and staging-ring settings. Optional. Fixed-block pipelined
-submission is the only path for streaming restores and staged writes, and a
-key for any other mode is rejected. Full verification uses its own strict
+submission is the only path for streaming restores and staged nonparity writes,
+and a key for any other mode is rejected. Full verification uses its own strict
 batch reader, which issues fixed-block commands of the same size but does
 not use these settings.
 
@@ -439,8 +439,9 @@ Read diagnostics include `minimum_slabs_locked` and `minimum_slabs_unlocked`.
 
 Only the read reservoir is locked into memory, so the soft `RLIMIT_MEMLOCK`
 limit of the daemon, or of `rem` for a standalone restore, is sized from
-reads. Reads and staged nonparity writes move data in batches of
-`effective_batch_blocks × block_size` bytes. The requested count is
+reads. Streaming restores and staged nonparity writes transfer up to
+`effective_batch_blocks × block_size` bytes per data command.
+The requested count is
 `read_batch_blocks` for reads and `write_batch_blocks` for staged nonparity
 writes; the sg buffer capacity for the actual block size can limit these
 batches, but the lock limit does not change them. For staged nonparity writes,

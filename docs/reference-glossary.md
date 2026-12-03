@@ -856,10 +856,11 @@ one-block buffers reserved from `io_memory_ceiling` as 16 × (block size + page
 size − 1) bytes, regardless of `staging_ring_buffers`, and a one-block batch by
 design.
 
-Streaming object reads also use staging buffers, with the requested batch size
-set by `tape_io.read_batch_blocks` and limited by the sg buffer capacity for the
-actual block size. Streaming restores have no non-pipelined fallback. Full
-verification reads through its own strict batch reader.
+Streaming object reads use staging buffers. `tape_io.read_batch_blocks` sets
+the requested count. For batch sizing, the reader divides the sg grant by the
+actual block size, rounds down, and counts at least one block. Streaming
+restores have no non-pipelined fallback. Full verification reads through its
+own strict batch reader.
 
 ### read reservoir and watermark stop-start
 
