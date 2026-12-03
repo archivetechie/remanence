@@ -439,14 +439,20 @@ Read diagnostics include `minimum_slabs_locked` and `minimum_slabs_unlocked`.
 
 Only the read reservoir is locked into memory, so the soft `RLIMIT_MEMLOCK`
 limit of the daemon, or of `rem` for a standalone restore, is sized from
-reads. Reads and writes move data in batches of
-`effective_batch_blocks × block_size` bytes, where, outside fresh canonical parity appends, the effective batch is
-`read_batch_blocks` or `write_batch_blocks` reduced to what the kernel's sg
-reserved buffer for the drive holds; the lock limit does not change it. The
-write staging ring holds `staging_ring_buffers` write batches per active
-drive in ordinary, unlocked memory, except for fresh canonical parity appends.
-A fresh canonical parity append, including a local start, uses a fixed ring of 16 one-block buffers reserved from `io_memory_ceiling` as 16 × (block size + page size − 1) bytes, regardless of `staging_ring_buffers`, and a one-block batch by design. Each restore stream's read reservoir
-starts with `staging_ring_buffers` slabs of one read batch each, which is
+reads. Reads and staged nonparity writes move data in batches of
+`effective_batch_blocks × block_size` bytes. The requested count is
+`read_batch_blocks` for reads and `write_batch_blocks` for staged nonparity
+writes; the sg buffer capacity for the actual block size can limit these
+batches, but the lock limit does not change them. For staged nonparity writes,
+the write staging ring holds `staging_ring_buffers` write batches per active
+drive in ordinary, unlocked memory. Ordinary plaintext and encrypted parity
+appends write directly through `ParitySink`, using neither the configurable
+staging ring nor the `write_batch_blocks` setting. A fresh canonical parity
+append, including a local start, uses a fixed ring of 16 one-block buffers
+reserved from `io_memory_ceiling` as 16 × (block size + page size − 1) bytes,
+regardless of `staging_ring_buffers`, and a one-block batch by design. Each
+restore stream's read reservoir starts with `staging_ring_buffers` slabs of
+one read batch each, which is
 the minimum `rem doctor` checks, and grows towards `read_reservoir_bytes`,
 locking each slab it adds. Below the minimum, slabs fall back to unlocked
 memory with the `read reservoir uses unlocked buffers` warning; above it,

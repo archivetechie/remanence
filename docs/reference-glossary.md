@@ -844,10 +844,21 @@ distinct from a [dirty snapshot](#dirty-snapshot), a library and robotics concer
 
 ### staging ring
 
-The fixed pool of page-aligned buffers (`tape_io.staging_ring_buffers`, default 4, except for fresh canonical parity appends) that a write
-session's producer thread fills while a submitter issues one blocking tape-write command at a
-time. A fresh canonical parity append, including a local start, uses a fixed ring of 16 one-block buffers reserved from `io_memory_ceiling` as 16 × (block size + page size − 1) bytes, regardless of `staging_ring_buffers`, and a one-block batch by design. It is the only path for streaming object reads and writes; there is no non-pipelined
-fallback. Full verification reads outside it, through its own strict batch reader.
+For staged nonparity writes, the fixed pool of page-aligned buffers
+(`tape_io.staging_ring_buffers`, default 4) that the producer thread fills while
+a submitter issues one blocking tape-write batch at a time. For staged nonparity
+writes, `tape_io.write_batch_blocks` sets the requested batch size, subject to
+the sg buffer capacity for the actual block size. Ordinary plaintext and
+encrypted parity appends write directly through `ParitySink`, using neither the
+configurable staging ring nor the `write_batch_blocks` setting. A fresh
+canonical parity append, including a local start, uses a fixed ring of 16
+one-block buffers reserved from `io_memory_ceiling` as 16 × (block size + page
+size − 1) bytes, regardless of `staging_ring_buffers`, and a one-block batch by
+design.
+
+Streaming object reads also use staging buffers, with the requested batch size
+set by `tape_io.read_batch_blocks` and limited by the sg buffer capacity for the
+actual block size. Full verification reads through its own strict batch reader.
 
 ### read reservoir and watermark stop-start
 
