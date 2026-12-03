@@ -704,6 +704,10 @@ async fn t3_local_digest_refusal_replaces_tail_live_and_after_restart() {
     let p = local_object(0xb1, "t3-prefix", 2, 0x61);
     let y = local_object(0xb2, "t3-failed", 17, 0x6d);
     let x = local_object(0xb3, "t3-replacement", 9, 0x62);
+    // On parity, more than 17 encoded blocks guarantee the final byte is still unread
+    // when the observer fires: the producer reads one block ahead of the sixteen buffers.
+    // With exactly 17, observing the change depends on scheduling; this fixture
+    // has 17 blocks of member data plus 17 bytes, giving the required margin.
     assert!(y.bytes.len() >= 16 * LOCAL_BLOCK && x.bytes.len() >= 8 * LOCAL_BLOCK);
     for parity in [false, true] {
         let control = local_tail_trial(parity, 0, &p, &y, &x).await;

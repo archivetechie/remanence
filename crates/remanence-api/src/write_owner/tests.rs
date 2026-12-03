@@ -4625,6 +4625,8 @@ fn session_open_immediate_load_begins_its_owner_under_the_typed_runtime() {
 #[cfg(target_os = "linux")]
 #[test]
 fn session_open_load_ua_is_resent_under_typed_runtime() {
+    // T3 has no motion authority: it proves the CDB sequence and readiness-fence result;
+    // T2, load_ua_standalone_loader_retries_under_runtime_authority, proves the LOAD intents.
     let root = tempfile::tempdir().unwrap();
     let (_runtime, catalog) = runtime_backed_catalog(root.path());
     let mut index = catalog.write_handle();
@@ -5607,7 +5609,7 @@ impl<T: SgTransport> SgTransport for TurScriptTransport<T> {
                 });
             }
         }
-        if cdb.first() == Some(&0x1b) {
+        if cdb.first() == Some(&0x1b) && cdb.get(4).is_some_and(|b| b & 0x01 != 0) {
             if let Some(sense) = self
                 .load_senses
                 .pop_front()

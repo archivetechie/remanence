@@ -744,11 +744,15 @@ async fn x22_inventory_slot_error_invalidates_calibration() {
 /// The standalone export loader closes a refused LOAD intent before re-sending.
 #[tokio::test]
 async fn load_ua_standalone_loader_retries_under_runtime_authority() {
+    // T2 proves LOAD intents under runtime authority; T3,
+    // session_open_load_ua_is_resent_under_typed_runtime, has no motion authority
+    // and proves the CDB sequence and readiness-fence result.
     for armed in [false, true] {
-        let root = crate::tests::TypedRoot::open_with_tapes(&[(TAPE, LABEL)]);
+        let mut root = crate::tests::TypedRoot::open_with_tapes(&[(TAPE, LABEL)]);
         let world = world(false, false);
         let mut library = open_library(&world);
         let index = root.catalog().write_handle();
+        let library_uuid = index.library_runtime().unwrap().manifest().library_uuid();
         {
             let mut world = world.lock().unwrap();
             if armed {
@@ -773,5 +777,59 @@ async fn load_ua_standalone_loader_retries_under_runtime_authority() {
             if armed { 2 } else { 1 },
         );
         assert_eq!(world.loaded_barcode(BAY), Some(LABEL));
+        drop(world);
+        drop(result);
+        drop(library);
+        drop(index);
+        root.release();
+        if armed {
+            let paths = root.paths();
+            let view = lib::native_view::NativeTapeView::probe(
+                &paths.journal_dir.join("tapes"),
+                &paths.sqlite_path,
+            )
+            .unwrap();
+            let mut intents = Vec::new();
+            let mut outcomes = Vec::new();
+            lib::store::replay_observed(&paths.audit_dir, library_uuid, &view, &mut |applied| {
+                let record = applied.record();
+                if let Some(intent) = record.motion_intent() {
+                    if matches!(&intent.motion, lib::Motion::Load(load)
+                    if load.endpoint == lib::DriveKey::Bay(lib::Bay {
+                        library_serial: SERIAL.into(), bay: BAY,
+                    })) {
+                        intents.push(lib::DecisionRef {
+                            sequence: applied.sequence(),
+                            record_uuid: record.envelope.record_uuid,
+                        });
+                    }
+                }
+                if let Some(outcome) = record.motion_outcome() {
+                    outcomes.push((applied.sequence(), outcome.clone()));
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(intents.len(), 2, "exactly two LOAD intents for this bay");
+            assert_ne!(
+                intents[0], intents[1],
+                "each LOAD has its own intent reference"
+            );
+            let failed: Vec<_> = outcomes
+                .iter()
+                .filter(|(_, outcome)| {
+                    outcome.intent == intents[0] && outcome.result == lib::MotionResult::Failed
+                })
+                .collect();
+            assert_eq!(
+                failed.len(),
+                1,
+                "first LOAD closed Failed by sequence and UUID"
+            );
+            assert!(
+                intents[0].sequence < failed[0].0 && failed[0].0 < intents[1].sequence,
+                "first LOAD intent < its Failed outcome < second LOAD intent"
+            );
+        }
     }
 }

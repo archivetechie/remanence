@@ -413,8 +413,9 @@ finalization.
 4. The object is laid out as a plaintext `rem-object-v1` body or sealed as a
    recipient envelope, then written through the parity sink. Tape I/O is
    pipelined. A fixed pool of page-aligned staging-ring buffers
-   (`tape_io.staging_ring_buffers`, default 4) is filled by a producer thread
-   while a submitter issues one blocking `WRITE(6)` batch at a time. After
+   (`tape_io.staging_ring_buffers`, default 4, except for fresh canonical parity appends) is filled by a producer thread
+   while a submitter issues one blocking `WRITE(6)` batch at a time.
+   A fresh canonical parity append, including a local start, uses a fixed ring of 16 one-block buffers reserved from `io_memory_ceiling` as 16 × (block size + page size − 1) bytes, regardless of `staging_ring_buffers`, and a one-block batch by design. After
    every successful command the byte and position accounting is updated in
    place. A periodic real READ POSITION check (`tape_io.position_check_bytes`,
    default 1 GiB) catches silent drift between the host's idea of the position

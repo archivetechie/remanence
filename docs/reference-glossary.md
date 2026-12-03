@@ -844,9 +844,9 @@ distinct from a [dirty snapshot](#dirty-snapshot), a library and robotics concer
 
 ### staging ring
 
-The fixed pool of page-aligned buffers (`tape_io.staging_ring_buffers`, default 4) that a write
+The fixed pool of page-aligned buffers (`tape_io.staging_ring_buffers`, default 4, except for fresh canonical parity appends) that a write
 session's producer thread fills while a submitter issues one blocking tape-write command at a
-time. It is the only path for streaming object reads and writes; there is no non-pipelined
+time. A fresh canonical parity append, including a local start, uses a fixed ring of 16 one-block buffers reserved from `io_memory_ceiling` as 16 × (block size + page size − 1) bytes, regardless of `staging_ring_buffers`, and a one-block batch by design. It is the only path for streaming object reads and writes; there is no non-pipelined
 fallback. Full verification reads outside it, through its own strict batch reader.
 
 ### read reservoir and watermark stop-start

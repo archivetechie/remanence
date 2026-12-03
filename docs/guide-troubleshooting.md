@@ -915,10 +915,11 @@ The transfer size affects every command. The write diagnostics
 (`target: "remanence_write_diag"`, phases `drive_prepare` and
 `staging_ring_open`), the read `restore_total` event and
 `rem top --once --json` report `effective_batch_blocks`. When it is
-smaller than the configured `write_batch_blocks`, the kernel granted the
+smaller than the configured `write_batch_blocks` outside fresh canonical parity appends, the kernel granted the
 drive a smaller sg reserved buffer than Remanence requested, and the batch
 is that buffer divided by the block size: a 1 MiB grant with 256 KiB
-blocks gives 4. The write staging ring is not locked memory, so the lock
+blocks gives 4. A fresh canonical parity append, including a local start, uses a fixed ring of 16 one-block buffers reserved from `io_memory_ceiling` as 16 × (block size + page size − 1) bytes, regardless of `staging_ring_buffers`, and a one-block batch by design.
+The write staging ring is not locked memory, so the lock
 limit does not change this value, and a larger `write_batch_blocks` does
 not either. The grant is bounded by the HBA driver's maximum transfer size
 and the sg driver's limits. With a smaller batch the host issues more

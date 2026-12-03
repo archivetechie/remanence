@@ -4160,7 +4160,7 @@ fn canonical_fr1_admission_timing_probe() {
         .arg(&path)
         .output()
         .unwrap();
-    println!("FR1 TIMING payload={PAYLOAD} padded_size={size} block_size={B} digest={} filesystem={} profile=debug cache=one-warmup-no-eviction", crate::bytes_to_hex(&digest), String::from_utf8_lossy(&filesystem.stdout).trim());
+    println!("FR1 TIMING payload={PAYLOAD} padded_size={size} block_size={B} digest={} filesystem={} profile={} cache=one-warmup-no-eviction", crate::bytes_to_hex(&digest), String::from_utf8_lossy(&filesystem.stdout).trim(), if cfg!(debug_assertions) { "debug" } else { "release" });
     let request = WriteObjectToPoolRequest {
         pool_id: "fr1-timing-pool".into(),
         source: WriteObjectSource::Spool {
@@ -5026,6 +5026,53 @@ fn fr1_panicking_payload_still_aborts() {
     fr1_capture(
         "pool_write::tests::fr1_panicking_payload_still_aborts",
         |reader| fr1_unwind_case(reader, true),
+    );
+}
+
+/// An unsubmitted partial window is discarded on panic, preserving the parity session for retry.
+#[test]
+fn fr1_producer_unwind_discards_unsubmitted_window() {
+    fr1_capture(
+        "pool_write::tests::fr1_producer_unwind_discards_unsubmitted_window",
+        |reader| {
+            use std::io::Seek;
+            let mut h = Pw1ParityHarness::new();
+            let id = 0xa8;
+            let request = h.request(id, 24);
+            let (sender, _producer_exit) = std_mpsc::channel();
+            set_canonical_block_panic(Uuid::from_bytes([id; 16]), 3, move || {
+                FR1_PRODUCER_EXIT.with(|exit| {
+                    *exit.borrow_mut() = Some(Fr1PanicNotify {
+                        sender: sender.clone(),
+                        panic_on_drop: false,
+                    })
+                });
+                std::panic::panic_any(Fr1PanicNotify {
+                    sender,
+                    panic_on_drop: false,
+                });
+            });
+            let _fault = Pw1Fault(Uuid::from_bytes([id; 16]));
+            let before = h.backing.blocks.len();
+            let start = reader.stream_position().unwrap();
+            let error = h.append(&request, 64 * 1024 * 1024, None).unwrap_err();
+            assert!(
+                matches!(&error, PoolWriteError::InvalidInput(message)
+                    if message == "pipelined staging producer thread panicked"),
+                "unsubmitted-window typed panic: {error:?}"
+            );
+            let event = fr1_error_transfer(&fr1_events(reader, start), &request);
+            assert_eq!(event["staging_wait_samples"], 3);
+            assert!(!h.attempted);
+            assert_eq!(h.backing.blocks.len() - before, 0);
+            assert!(h.session.is_some());
+            assert_eq!(h.adapter_errors, 0);
+            assert!(!h
+                .append(&request, 64 * 1024 * 1024, None)
+                .unwrap()
+                .is_replay());
+            println!("FR1 unsubmitted-window error={error:?} waits=3 blocks=0 attempted=false kept=true raw_adapter_errors=0 retry=fresh");
+        },
     );
 }
 
