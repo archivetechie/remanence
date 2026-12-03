@@ -14297,15 +14297,26 @@ fn build_archive_object_file(args: &ArchiveBuildArgs) -> Result<Value, String> {
             .map_err(|error| format!("create {}: {error}", temp_path.display()))?;
         if !args.recipients.is_empty() {
             let recipients = read_recipient_public_key_files(&args.recipients)?;
-            let mut readers = open_archive_build_readers(&inputs)?;
+            let mut readers = archive_build_readers(&inputs);
             let mut streams = archive_build_streams(&inputs, &mut readers);
-            let report = remanence_format::write_encrypted_rem_object_from_readers(
+            let write_result = remanence_format::write_encrypted_rem_object_from_readers(
                 &mut sink,
                 &options,
                 &mut streams,
                 &recipients,
-            )
-            .map_err(|error| format!("write encrypted REM-OBJECT: {error}"))?;
+            );
+            drop(streams);
+            let report = write_result.map_err(|error| {
+                if matches!(error, FormatError::SourceIo { .. }) {
+                    if let Some(diagnostic) = readers
+                        .iter_mut()
+                        .find_map(|reader| reader.diagnostic.take())
+                    {
+                        return diagnostic;
+                    }
+                }
+                format!("write encrypted REM-OBJECT: {error}")
+            })?;
             sink.sync_all()
                 .map_err(|error| format!("sync {}: {error}", temp_path.display()))?;
             Ok(ArchiveBuildResult {
@@ -14320,10 +14331,21 @@ fn build_archive_object_file(args: &ArchiveBuildArgs) -> Result<Value, String> {
                 stored_size_blocks: report.envelope.stored_size_blocks,
             })
         } else {
-            let mut readers = open_archive_build_readers(&inputs)?;
+            let mut readers = archive_build_readers(&inputs);
             let mut streams = archive_build_streams(&inputs, &mut readers);
-            let layout = write_rem_tar_object_from_readers(&mut sink, &options, &mut streams)
-                .map_err(|error| format!("write plaintext REM-OBJECT: {error}"))?;
+            let write_result = write_rem_tar_object_from_readers(&mut sink, &options, &mut streams);
+            drop(streams);
+            let layout = write_result.map_err(|error| {
+                if matches!(error, FormatError::SourceIo { .. }) {
+                    if let Some(diagnostic) = readers
+                        .iter_mut()
+                        .find_map(|reader| reader.diagnostic.take())
+                    {
+                        return diagnostic;
+                    }
+                }
+                format!("write plaintext REM-OBJECT: {error}")
+            })?;
             sink.sync_all()
                 .map_err(|error| format!("sync {}: {error}", temp_path.display()))?;
             let stored_digest = sha256_file(&temp_path)?;
@@ -16105,47 +16127,91 @@ fn archive_build_file_spec(input: &ArchiveBuildInputFile) -> RemTarFileSpec {
 
 fn archive_build_streams<'a>(
     inputs: &[ArchiveBuildInputFile],
-    readers: &'a mut [Box<dyn Read>],
+    readers: &'a mut [ArchiveBuildReader<'_>],
 ) -> Vec<RemTarFileStream<'a>> {
     inputs
         .iter()
         .zip(readers.iter_mut())
-        .map(|(input, reader)| {
-            RemTarFileStream::new(archive_build_file_spec(input), reader.as_mut())
-        })
+        .map(|(input, reader)| RemTarFileStream::new(archive_build_file_spec(input), reader))
         .collect()
 }
 
-fn open_archive_build_readers(
-    inputs: &[ArchiveBuildInputFile],
-) -> Result<Vec<Box<dyn Read>>, String> {
-    inputs
-        .iter()
-        .map(|input| {
-            if input.entry_type == RemTarEntryType::Regular {
-                let file = File::open(&input.source_path).map_err(|error| {
-                    format!("open input {}: {error}", input.source_path.display())
-                })?;
-                let size = file
-                    .metadata()
-                    .map_err(|error| {
-                        format!("stat input {}: {error}", input.source_path.display())
-                    })?
-                    .len();
-                if size != input.size_bytes {
-                    return Err(format!(
-                        "input {} changed size while building: expected {}, got {}",
-                        input.source_path.display(),
-                        input.size_bytes,
-                        size
-                    ));
-                }
-                Ok(Box::new(file) as Box<dyn Read>)
+fn archive_build_readers(inputs: &[ArchiveBuildInputFile]) -> Vec<ArchiveBuildReader<'_>> {
+    inputs.iter().map(ArchiveBuildReader::new).collect()
+}
+
+/// Opens a planned archive member on demand and closes it with its final byte.
+/// Only open/stat/size diagnostics bypass the writer's source-error context;
+/// payload read errors and premature EOF retain the writer's normal handling.
+struct ArchiveBuildReader<'a> {
+    input: &'a ArchiveBuildInputFile,
+    remaining: u64,
+    file: Option<File>,
+    diagnostic: Option<String>,
+}
+
+impl<'a> ArchiveBuildReader<'a> {
+    fn new(input: &'a ArchiveBuildInputFile) -> Self {
+        Self {
+            input,
+            remaining: if input.entry_type == RemTarEntryType::Regular {
+                input.size_bytes
             } else {
-                Ok(Box::new(io::empty()) as Box<dyn Read>)
+                0
+            },
+            file: None,
+            diagnostic: None,
+        }
+    }
+}
+
+impl Read for ArchiveBuildReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.remaining == 0 {
+            return Ok(0);
+        }
+        if self.file.is_none() {
+            let file = File::open(&self.input.source_path).inspect_err(|error| {
+                self.diagnostic = Some(format!(
+                    "open input {}: {error}",
+                    self.input.source_path.display()
+                ));
+            })?;
+            let size = file
+                .metadata()
+                .inspect_err(|error| {
+                    self.diagnostic = Some(format!(
+                        "stat input {}: {error}",
+                        self.input.source_path.display()
+                    ));
+                })?
+                .len();
+            if size != self.input.size_bytes {
+                let diagnostic = format!(
+                    "input {} changed size while building: expected {}, got {}",
+                    self.input.source_path.display(),
+                    self.input.size_bytes,
+                    size
+                );
+                self.diagnostic = Some(diagnostic.clone());
+                return Err(io::Error::new(ErrorKind::InvalidData, diagnostic));
             }
-        })
-        .collect()
+            self.file = Some(file);
+        }
+        let limit = buf
+            .len()
+            .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
+        let read = self
+            .file
+            .as_mut()
+            .expect("non-empty member is open")
+            .read(&mut buf[..limit])?;
+        self.remaining -= read as u64;
+        if self.remaining == 0 {
+            self.file = None;
+        }
+        Ok(read)
+    }
 }
 
 fn hash_archive_build_file(path: &Path) -> Result<(u64, [u8; 32]), String> {
@@ -27179,6 +27245,28 @@ tape_catalog_dir = "{0}/cache/tapes"
         .err()
         .expect("a no-match probe must reject scan, restore, and recovery opens");
         assert!(error.to_string().contains("probe returned no match"));
+    }
+
+    /// A file resized after planning must fail when the lazy reader opens it.
+    #[test]
+    fn archive_build_reader_size_check_at_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("member.bin");
+        fs::write(&path, b"abc").unwrap();
+        let input = read_archive_build_file(&path, "member.bin".to_string()).unwrap();
+        assert_eq!(input.size_bytes, 3);
+        let mut reader = ArchiveBuildReader::new(&input);
+        assert!(reader.file.is_none());
+        fs::write(&path, b"x").unwrap();
+
+        let error = reader.read(&mut [0u8; 8]).unwrap_err();
+        let expected = format!(
+            "input {} changed size while building: expected 3, got 1",
+            path.display()
+        );
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(reader.diagnostic.as_deref(), Some(expected.as_str()));
+        assert!(reader.file.is_none());
     }
 
     #[test]
