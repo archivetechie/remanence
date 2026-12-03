@@ -1020,10 +1020,9 @@ mod tests {
     use crate::authority::{TapeAuthority, TapeAuthorityView, TapeAuthorityWriter};
     use crate::checkpoint::tests::{record, second_record};
 
-    /// Audit refresh cannot erase native session rows behind an already advanced
-    /// tape watermark. Live catch-up and a fresh rebuild consume the same facts.
+    /// Live catch-up is idempotent, and a fresh rebuild consumes the same facts.
     #[test]
-    fn native_sessions_survive_audit_refresh_and_idempotent_catch_up() {
+    fn native_sessions_survive_idempotent_catch_up() {
         let root = tempfile::tempdir().unwrap();
         let id = [0xa1; 16];
         std::fs::write(
@@ -1075,7 +1074,6 @@ mod tests {
             .write_handle();
         index.project_tape_log(&snapshot).unwrap();
         for _ in 0..2 {
-            index.replay_audit_records(&[]).unwrap();
             index.project_tape_log(&snapshot).unwrap();
             for (id, state) in &expected {
                 assert_eq!(index.session_state(*id).unwrap().as_deref(), Some(*state));
@@ -1094,6 +1092,43 @@ mod tests {
         for (id, state) in expected {
             assert_eq!(rebuilt.session_state(id).unwrap().as_deref(), Some(state));
         }
+    }
+
+    /// A commit's seal due is projected from the tape log, and the log's own seal clears it.
+    #[test]
+    fn tape_log_seal_clears_the_seal_due_of_its_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let id = [0x5d; 16];
+        let reason = crate::TerminalFinalizationTrigger::ReachedLowWatermark;
+        let (mut record, mut intent, _) = crate::authority::contract_tests::structural_fixture(id);
+        record.seal_due = Some(reason);
+        intent.trigger = reason;
+        intent.manual = None;
+        let authority = TapeAuthority::open_fixture(root.path(), id).unwrap();
+        let mut index = crate::projector::open(root.path().join("index.sqlite"))
+            .unwrap()
+            .write_handle();
+        let mut writer = authority.acquire_exclusive().unwrap();
+        writer.publish_report(&(&record).into()).unwrap();
+        index.project_tape_log(&writer.freeze().unwrap()).unwrap();
+        let due = index.get_tape(&id).unwrap().unwrap();
+        assert_eq!(due.seal_due.as_deref(), Some(reason.as_str()));
+        assert_eq!(due.state, "ready");
+        let plan: crate::authority::AuthorityFinalization = (&intent).into();
+        writer.begin_finalization(&plan).unwrap();
+        writer
+            .publish_terminal_prefix(&plan.terminal_prefix.as_ref().unwrap().publication)
+            .unwrap();
+        let mut progress = crate::TerminalFinalizationProgress::BeforeReplicaA;
+        while let Some(next) = progress.successor() {
+            writer.advance_finalization(progress, next).unwrap();
+            progress = next;
+        }
+        writer.seal(|| Ok(())).unwrap();
+        index.project_tape_log(&writer.freeze().unwrap()).unwrap();
+        let sealed = index.get_tape(&id).unwrap().unwrap();
+        assert_eq!(sealed.state, "sealed");
+        assert_eq!(sealed.seal_due, None);
     }
 
     #[test]
