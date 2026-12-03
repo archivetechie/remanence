@@ -169,6 +169,16 @@ fn archive_build_t2_encrypted_with_64_descriptors() {
 
 #[test]
 fn archive_build_t3_unreadable_member_keeps_error_and_removes_output() {
+    assert_unreadable_member_keeps_error_and_removes_output(false);
+}
+
+#[test]
+fn archive_build_t3_encrypted_unreadable_member_keeps_error_and_removes_output() {
+    assert_unreadable_member_keeps_error_and_removes_output(true);
+}
+
+/// Both archive build arms must preserve the open error and remove partial output.
+fn assert_unreadable_member_keeps_error_and_removes_output(encrypted: bool) {
     // SAFETY: geteuid has no arguments or memory access requirements.
     assert_ne!(
         unsafe { libc::geteuid() },
@@ -182,14 +192,15 @@ fn archive_build_t3_unreadable_member_keeps_error_and_removes_output() {
     assert_eq!(row[0], "m151.bin");
     assert_eq!(row[3], "1", "T3 must exercise a positive planned size");
     assert_eq!(fs::metadata(&member).unwrap().len(), 1);
+    let canonical_member = fs::canonicalize(&member).unwrap();
     fs::set_permissions(&member, fs::Permissions::from_mode(0o000)).unwrap();
-    let output = fixture.build(false, false);
+    let output = fixture.build(false, encrypted);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stderr).unwrap(),
         format!(
             "error: open input {}: Permission denied (os error 13)\n",
-            member.display()
+            canonical_member.display()
         ),
     );
     assert!(!fixture.out.exists(), "failed build published --out");
