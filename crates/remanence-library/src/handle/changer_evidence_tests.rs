@@ -39,11 +39,11 @@ fn b3b_shutdown_move_admission_census() {
     assert!(!element_state(handle.library(), BAY).unwrap().0);
 }
 
-/// Inject one failure before the fixture applies its successful command.
+/// Inject queued failures before the fixture applies its successful command.
 struct FailOpcode {
     inner: FixtureTransport,
     opcode: u8,
-    error: Option<ScsiError>,
+    errors: std::collections::VecDeque<ScsiError>,
 }
 impl SgTransport for FailOpcode {
     fn execute_in(&mut self, cdb: &[u8], buf: &mut [u8]) -> Result<TransferOutcome, ScsiError> {
@@ -51,7 +51,7 @@ impl SgTransport for FailOpcode {
     }
     fn execute_none(&mut self, cdb: &[u8]) -> Result<(), ScsiError> {
         if cdb[0] == self.opcode {
-            if let Some(error) = self.error.take() {
+            if let Some(error) = self.errors.pop_front() {
                 return Err(error);
             }
         }
@@ -85,24 +85,36 @@ fn open(
     changer_error: Option<ScsiError>,
     drive_error: Option<ScsiError>,
 ) -> (LibraryHandle, RecordingLog, Outcomes) {
+    open_with_drive_errors(changer_error, drive_error.into_iter().collect())
+}
+
+/// Script successive drive answers while preserving the original fixture and audit capture.
+fn open_with_drive_errors(
+    changer_error: Option<ScsiError>,
+    drive_errors: Vec<ScsiError>,
+) -> (LibraryHandle, RecordingLog, Outcomes) {
     let library = composed_test_lib(SERIAL);
     let mut changer_error = changer_error;
-    let mut drive_error = drive_error;
+    let mut drive_errors = drive_errors;
     let factory = move |path: &Path| -> Result<Box<dyn SgTransport>, IoErrorKind> {
-        let (responses, opcode, error) = if path == Path::new("/dev/sg-mock") {
-            (open_script(SERIAL), 0xa5, changer_error.take())
+        let (responses, opcode, errors) = if path == Path::new("/dev/sg-mock") {
+            (
+                open_script(SERIAL),
+                0xa5,
+                changer_error.take().into_iter().collect(),
+            )
         } else {
             assert_eq!(path, Path::new("/dev/sg-drive-mock"));
             let mut responses = drive_script();
             let mut position = vec![0; 32];
             position[8..16].copy_from_slice(&10u64.to_be_bytes());
             responses.push(position);
-            (responses, 0x1b, drive_error.take())
+            (responses, 0x1b, std::mem::take(&mut drive_errors).into())
         };
         Ok(Box::new(FailOpcode {
             inner: FixtureTransport::new().with_responses(responses),
             opcode,
-            error,
+            errors,
         }))
     };
     let mut inventory = with_inventory(&library, factory);
@@ -1161,4 +1173,102 @@ mod mr_a_tests {
             );
         }
     }
+}
+
+/// Count only drive LOAD/UNLOAD commands after the composed MOVE.
+fn load_ua_commands_after_move(log: &RecordingLog) -> usize {
+    let log = log.borrow();
+    let moved = log.iter().position(|c| c[0] == 0xa5).unwrap();
+    assert!(!log.iter().any(|c| c[0] == 0x00), "no readiness polling");
+    log[moved + 1..].iter().filter(|c| c[0] == 0x1b).count()
+}
+
+/// A medium-change notice rejects the first LOAD; its re-send succeeds cleanly.
+#[test]
+fn load_ua_medium_change_is_resent() {
+    let (mut handle, log, _) = open(None, Some(check(sense(6, 0x28, 0))));
+    handle
+        .load(SLOT, BAY, &policy())
+        .expect("LOAD after medium-change notice");
+    assert_eq!(load_ua_commands_after_move(&log), 2);
+    assert_eq!(handle.dirty_cause(), None);
+}
+
+/// Reset and medium-change notices may each reject a LOAD before success.
+#[test]
+fn load_ua_reset_then_medium_change_is_resent() {
+    let (mut handle, log, _) = open_with_drive_errors(
+        None,
+        vec![check(sense(6, 0x29, 0)), check(sense(6, 0x28, 0))],
+    );
+    handle
+        .load(SLOT, BAY, &policy())
+        .expect("LOAD after two notices");
+    assert_eq!(load_ua_commands_after_move(&log), 3);
+}
+
+/// A third notice returns the final sense and the composed partial failure.
+#[test]
+fn load_ua_three_notices_exhaust_bound() {
+    let (mut handle, log, _) =
+        open_with_drive_errors(None, (0..3).map(|_| check(sense(6, 0x28, 0))).collect());
+    let error = handle.load(SLOT, BAY, &policy()).unwrap_err();
+    let LoadError::DriveLoad(error) = error else {
+        panic!("expected drive LOAD failure: {error:?}")
+    };
+    let sense = error.completion_evidence().current_sense().unwrap();
+    assert_eq!((sense.key, sense.asc, sense.ascq), (6, 0x28, 0));
+    assert_eq!(load_ua_commands_after_move(&log), 3);
+    assert_eq!(handle.dirty_cause(), Some(DirtyCause::PartialFailure));
+}
+
+/// Becoming-ready sense is not a ready-transition unit attention.
+#[test]
+fn load_ua_not_ready_is_not_resent() {
+    let (mut handle, log, _) = open(None, Some(check(sense(2, 4, 1))));
+    assert!(matches!(
+        handle.load(SLOT, BAY, &policy()),
+        Err(LoadError::DriveLoad(_))
+    ));
+    assert_eq!(load_ua_commands_after_move(&log), 1);
+}
+
+/// Deferred medium-change sense does not prove that this LOAD was rejected.
+#[test]
+fn load_ua_deferred_notice_is_not_resent() {
+    let mut raw = sense(6, 0x28, 0);
+    raw[0] = 0x71;
+    let (mut handle, log, _) = open(None, Some(check(raw)));
+    assert!(matches!(
+        handle.load(SLOT, BAY, &policy()),
+        Err(LoadError::DriveLoad(_))
+    ));
+    assert_eq!(load_ua_commands_after_move(&log), 1);
+}
+
+/// UNLOAD retains its single-attempt behavior even for a current notice.
+#[test]
+fn load_ua_unload_notice_is_not_resent() {
+    let (mut handle, log, _) = open(None, Some(check(sense(6, 0x28, 0))));
+    handle.move_medium(SLOT, BAY, &policy()).unwrap();
+    assert!(matches!(
+        handle.unload(BAY, Some(SLOT), &policy()),
+        Err(UnloadError::DriveUnload(_))
+    ));
+    assert_eq!(load_ua_commands_after_move(&log), 1);
+}
+
+/// Caller admission belongs to the logical LOAD, even when two CDBs are sent.
+#[test]
+fn load_ua_admission_runs_once() {
+    let (mut handle, log, _) = open(None, Some(check(sense(6, 0x28, 0))));
+    let mut admissions = 0;
+    handle
+        .load_with_admissions(SLOT, BAY, &policy(), &mut || Ok(()), &mut || {
+            admissions += 1;
+            Ok(())
+        })
+        .expect("admitted LOAD after medium-change notice");
+    assert_eq!(load_ua_commands_after_move(&log), 2);
+    assert_eq!(admissions, 1);
 }

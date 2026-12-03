@@ -2805,7 +2805,6 @@ impl DriveHandle {
         };
         let authority = lock_drive_shared(&self.shared).motion_authority.clone();
         let context = self.motion_context.clone();
-        let mut ticket = None;
         let admission_error = |error: String| {
             if load {
                 crate::DriveOpErrorKind::LoadAdmission(error)
@@ -2813,47 +2812,72 @@ impl DriveHandle {
                 crate::DriveOpErrorKind::UnloadAdmission(error)
             }
         };
-        let result = self.issue_drive_control_with_admission(
-            &cdb,
-            op,
-            TimeoutClass::LoadUnload,
-            &mut || {
-                admit().map_err(&admission_error)?;
-                if let Some(authority) = &authority {
-                    authority
-                        .ensure_motion_allowed()
-                        .map_err(crate::DriveOpErrorKind::MotionAuthority)?;
-                    ticket = Some(
+        // A ready-transition notice rejects the LOAD without executing it.
+        // Keep caller admission once-only, but close and renew the intent per CDB.
+        let mut admitted = false;
+        let mut resends = 0;
+        loop {
+            let mut ticket = None;
+            let result = self.issue_drive_control_with_admission(
+                &cdb,
+                op,
+                TimeoutClass::LoadUnload,
+                &mut || {
+                    if !admitted {
+                        admit().map_err(&admission_error)?;
+                        admitted = true;
+                    }
+                    if let Some(authority) = &authority {
                         authority
-                            .intent(&command, &context)
-                            .map_err(crate::DriveOpErrorKind::MotionAuthority)?,
-                    );
-                }
-                Ok(())
-            },
-        );
-        if let (Some(authority), Some(ticket)) = (&authority, ticket) {
-            if let Err(error) = &result {
-                authority
-                    .failed(ticket, &error.completion_evidence())
-                    .map_err(|error| {
-                        DriveOpError::new(crate::DriveOpErrorKind::MotionAuthority(error))
-                    })?;
-            } else {
-                let readiness_owned =
-                    load && context.load_confirmation == crate::motion::LoadConfirmation::Readiness;
-                self.pending_motion.push(crate::motion::PendingMotion {
-                    command,
-                    context,
-                    ticket,
-                    evidence: crate::outcome::CompletionEvidence::success(),
-                });
-                if !readiness_owned {
-                    self.confirm_pending_motion(ticket)?;
+                            .ensure_motion_allowed()
+                            .map_err(crate::DriveOpErrorKind::MotionAuthority)?;
+                        ticket = Some(
+                            authority
+                                .intent(&command, &context)
+                                .map_err(crate::DriveOpErrorKind::MotionAuthority)?,
+                        );
+                    }
+                    Ok(())
+                },
+            );
+            if let (Some(authority), Some(ticket)) = (&authority, ticket) {
+                if let Err(error) = &result {
+                    authority
+                        .failed(ticket, &error.completion_evidence())
+                        .map_err(|error| {
+                            DriveOpError::new(crate::DriveOpErrorKind::MotionAuthority(error))
+                        })?;
+                } else {
+                    let readiness_owned = load
+                        && context.load_confirmation == crate::motion::LoadConfirmation::Readiness;
+                    self.pending_motion.push(crate::motion::PendingMotion {
+                        command,
+                        context,
+                        ticket,
+                        evidence: crate::outcome::CompletionEvidence::success(),
+                    });
+                    if !readiness_owned {
+                        self.confirm_pending_motion(ticket)?;
+                    }
+                    return result;
                 }
             }
+            let retry = load
+                && resends < 2
+                && result.as_ref().err().is_some_and(|error| {
+                    matches!(&error.kind, crate::DriveOpErrorKind::ScsiError(_))
+                        && error
+                            .completion_evidence()
+                            .current_sense()
+                            .is_some_and(|sense| {
+                                changer_ready::ready_transition(sense.key, sense.asc, sense.ascq)
+                            })
+                });
+            if !retry {
+                return result;
+            }
+            resends += 1;
         }
-        result
     }
 
     /// Close this readiness owner's successful LOADs using the actual probe.

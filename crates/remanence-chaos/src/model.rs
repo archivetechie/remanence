@@ -464,6 +464,9 @@ pub struct VirtualDriveState {
     pub medium_type_reporting: MediumTypeReporting,
     /// One-shot current fixed sense (key, ASC, ASCQ) for the next READ POSITION; off by default.
     pub next_read_position_sense: Option<(u8, u8, u8)>,
+    /// Opt-in current fixed senses (key, ASC, ASCQ) rejecting successive SSC LOADs.
+    /// Default empty; each answer consumes one entry without performing the LOAD.
+    pub load_senses: std::collections::VecDeque<(u8, u8, u8)>,
     /// One-shot sense on a READ that reaches this record.
     pub read_sense_at: Option<(u64, (u8, u8, u8))>,
     /// One-shot sense on a forward SPACE that crosses this record.
@@ -1658,6 +1661,9 @@ impl ModelTransport {
             };
             {
                 let state = world.drive_states.entry(bay).or_default();
+                if let Some((key, asc, ascq)) = state.load_senses.pop_front() {
+                    return Err(check_condition(fixed_sense(key, asc, ascq, None, 0), 0));
+                }
                 state.initializing_command_required = false;
                 state.no_medium_until_loads = state.no_medium_until_loads.saturating_sub(1);
             }
@@ -5796,6 +5802,53 @@ mod measured_profile_tests {
 
     fn none(model: &mut ModelTransport, cdb: &[u8]) -> Result<(), ScsiError> {
         model.execute_none(cdb)
+    }
+
+    /// A scripted LOAD notice preserves the seated cartridge and mechanical state.
+    #[test]
+    fn load_ua_script_rejects_once_without_loading() {
+        let (world, mut model) = drive(DriveProfile::default());
+        {
+            let mut world = world.lock().unwrap();
+            let state = world.drive_states.get_mut(&BAY).unwrap();
+            state.load_senses = [(6, 0x28, 0)].into();
+            state.initializing_command_required = true;
+            state.no_medium_until_loads = 1;
+            state.op_count = 7;
+            state.dirty_alert_reported = true;
+            state.cleaning_cycle_ops_remaining = Some(5);
+        }
+        model.position = 3;
+        let cdb = [0x1b, 0, 0, 0, 1, 0];
+        let error = none(&mut model, &cdb).unwrap_err();
+        assert_sense(error, (6, 0x28, 0), None, 0);
+        assert_eq!(model.position, 3);
+        {
+            let world = world.lock().unwrap();
+            let state = &world.drive_states[&BAY];
+            assert!(state.initializing_command_required);
+            assert_eq!(state.no_medium_until_loads, 1);
+            assert_eq!(state.op_count, 7);
+            assert!(state.dirty_alert_reported);
+            assert_eq!(state.cleaning_cycle_ops_remaining, Some(5));
+            assert!(state.load_senses.is_empty());
+            assert_eq!(world.loaded_barcode(BAY), Some(TAPE));
+            assert_eq!(world.drive_source_slots[&BAY], None);
+        }
+        none(&mut model, &cdb).expect("second LOAD executes");
+        let world = world.lock().unwrap();
+        assert_eq!(
+            world
+                .command_log
+                .iter()
+                .filter(|c| c.opcode == 0x1b)
+                .count(),
+            2
+        );
+        assert!(!world.drive_states[&BAY].initializing_command_required);
+        assert_eq!(world.drive_states[&BAY].no_medium_until_loads, 0);
+        assert_eq!(world.loaded_barcode(BAY), Some(TAPE));
+        assert_eq!(model.position, 0);
     }
 
     fn write(model: &mut ModelTransport, bytes: &[u8]) -> Result<TransferOutcome, ScsiError> {
