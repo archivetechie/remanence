@@ -7205,3 +7205,568 @@ fn ca1_t7_recovery_reopen_reports_catalog_ahead() {
     drop(remanence_state::StateHandle::open_from_config_file(f.config()).unwrap());
     k94_append_diagnostic(&f);
 }
+
+/// Captured identities for the pre-suite-tag encrypted replay regression tests.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LegacyEncryptedExpected {
+    tape_uuid: String,
+    objects: Vec<LegacyEncryptedObject>,
+    intent: LegacyEncryptedIntent,
+    operation_id: String,
+}
+
+/// One pinned catalog object; its full row is read from the captured SQLite file.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LegacyEncryptedObject {
+    object_id: String,
+    representation: String,
+}
+
+/// Immutable terminal edition chosen before the interrupted first media write.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LegacyEncryptedIntent {
+    edition_digest: String,
+    edition_id: String,
+    edition_sequence: u64,
+    writer_version: String,
+}
+
+/// Enumerate regular evidence files in stable order, rejecting symlinks.
+fn legacy_evidence_files(root: &Path) -> Vec<std::path::PathBuf> {
+    fn visit(root: &Path, directory: &Path, files: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                visit(root, &entry.path(), files);
+            } else {
+                assert!(
+                    kind.is_file(),
+                    "not a regular file: {}",
+                    entry.path().display()
+                );
+                files.push(entry.path().strip_prefix(root).unwrap().to_path_buf());
+            }
+        }
+    }
+    let mut files = Vec::new();
+    visit(root, root, &mut files);
+    files.sort();
+    files
+}
+
+/// Copy the state tree, preserving empty directories but excluding live lock/SQLite sidecars.
+fn legacy_evidence_copy_state(source: &Path, destination: &Path) {
+    std::fs::create_dir_all(destination).unwrap();
+    for entry in std::fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        let name = entry.file_name();
+        let target = destination.join(&name);
+        if kind.is_dir() {
+            legacy_evidence_copy_state(&entry.path(), &target);
+        } else {
+            assert!(
+                kind.is_file(),
+                "not a regular file: {}",
+                entry.path().display()
+            );
+            let name = name.to_str().unwrap();
+            if !name.ends_with(".lock") && !name.ends_with("-wal") && !name.ends_with("-shm") {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+}
+
+/// SHA-256 used by both the export manifest and the immutable tape-log check.
+fn legacy_evidence_sha256(path: &Path) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(std::fs::read(path).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Export model records without expanding sparse zero blocks or encoding any tape payload.
+fn legacy_evidence_write_tape(path: &Path, tape: &remanence_chaos::model::VirtualTape) {
+    use remanence_chaos::model::Record;
+    use std::io::Write;
+    let mut file = std::fs::File::create(path).unwrap();
+    file.write_all(b"LGETAPE1").unwrap();
+    for value in [
+        tape.capacity_bytes,
+        tape.written_bytes,
+        tape.durable_frontier as u64,
+    ] {
+        file.write_all(&value.to_le_bytes()).unwrap();
+    }
+    file.write_all(&tape.block_size.to_le_bytes()).unwrap();
+    file.write_all(&(tape.records.len() as u64).to_le_bytes())
+        .unwrap();
+    for record in &tape.records {
+        match record {
+            Record::Block(bytes) => {
+                file.write_all(&[0]).unwrap();
+                file.write_all(&u32::try_from(bytes.len()).unwrap().to_le_bytes())
+                    .unwrap();
+                file.write_all(bytes).unwrap();
+            }
+            Record::ZeroBlock(length) => {
+                file.write_all(&[1]).unwrap();
+                file.write_all(&length.to_le_bytes()).unwrap();
+            }
+            Record::Filemark => file.write_all(&[2]).unwrap(),
+        }
+    }
+}
+
+/// One-time capture through the production dispatcher, before Track 1 changes either codec.
+/// Run only with the fixed machine id mounted and USER/LOGNAME unset (order T1-0 G1).
+#[test]
+#[ignore]
+fn legacy_encrypted_evidence_export() {
+    let Some(destination) = std::env::var_os("REM_LEGACY_EVIDENCE_EXPORT_DIR") else {
+        return;
+    };
+    let destination = std::path::PathBuf::from(destination);
+    std::fs::create_dir_all(&destination).unwrap();
+    assert!(
+        std::fs::read_dir(&destination).unwrap().next().is_none(),
+        "export directory must be empty"
+    );
+    assert_eq!(
+        std::fs::read_to_string("/etc/machine-id").unwrap().trim(),
+        "0123456789abcdef0123456789abcdef"
+    );
+    assert!(std::env::var_os("USER").is_none());
+    assert!(std::env::var_os("LOGNAME").is_none());
+
+    let mut f = VersionFixture::with_parity(false);
+    let keys = destination.join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    let mut recipients = Vec::new();
+    for (number, label, seed) in [(0, "legacy-primary", 9), (1, "legacy-recovery", 10)] {
+        let key = remanence_aead::RecipientPrivateKey::new([seed; 16], label, [seed; 32]).unwrap();
+        let public = keys.join(format!("{label}.remr"));
+        std::fs::write(
+            &public,
+            key.public_key(number).unwrap().serialize().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(keys.join(format!("{label}.remp")), key.serialize()).unwrap();
+        recipients.push(public);
+    }
+    let mut objects = Vec::new();
+    for (name, contents, representation) in [
+        ("secret-one.txt", "first encrypted evidence\n", "encrypted"),
+        ("secret-two.txt", "second encrypted evidence\n", "encrypted"),
+        ("plain.txt", "plaintext evidence\n", "plaintext"),
+    ] {
+        let source = f.root.path().join(name);
+        std::fs::write(&source, contents).unwrap();
+        let mut args = vec!["put", source.to_str().unwrap()];
+        if representation == "encrypted" {
+            for recipient in &recipients {
+                args.extend(["--recipient", recipient.to_str().unwrap()]);
+            }
+        }
+        let written = f.ok(&args);
+        assert_eq!(written["summary"]["written"], 1);
+        let object_id = written["receipts"][0]["object_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let object = f.index().get_native_object(&object_id).unwrap().unwrap();
+        assert_eq!(object.instances.len(), 1);
+        assert_eq!(object.instances[0].representation, representation);
+        if representation == "encrypted" {
+            assert_eq!(
+                object.instances[0].recipient_epoch_ids,
+                Some(vec!["09".repeat(16), "0a".repeat(16)])
+            );
+        }
+        objects.push(LegacyEncryptedObject {
+            object_id,
+            representation: representation.into(),
+        });
+    }
+    f.world
+        .lock()
+        .unwrap()
+        .tapes
+        .get_mut("FIRST")
+        .unwrap()
+        .capacity_bytes = 3 * 1024 * 1024 * 1024;
+    f.interrupt_finalize = true;
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        f.run(&["tape", "finalize", "--acknowledge-tape", "FIRST"], true)
+    }));
+    assert!(
+        interrupted.is_err(),
+        "must reach the first terminal media write"
+    );
+    let tape_uuid: [u8; 16] = f
+        .index()
+        .get_tape_by_voltag("FIRST")
+        .unwrap()
+        .unwrap()
+        .tape_uuid
+        .try_into()
+        .unwrap();
+    let accepted = f
+        .index()
+        .terminal_finalization(&tape_uuid)
+        .unwrap()
+        .expect("durable accepted request");
+    let config = remanence_state::load_config(f.config()).unwrap();
+    let intent = remanence_state::authority::fixtures::AuthorityBuilder::new(
+        config.journal.dir.join("tapes"),
+        tape_uuid,
+    )
+    .build()
+    .unwrap()
+    .terminal_finalization_intent()
+    .unwrap()
+    .expect("durable finalization intent");
+    assert_ne!(intent.edition_digest, [0; 32]);
+    let expected = LegacyEncryptedExpected {
+        tape_uuid: uuid::Uuid::from_bytes(tape_uuid).to_string(),
+        objects,
+        intent: LegacyEncryptedIntent {
+            edition_digest: intent
+                .edition_digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            edition_id: uuid::Uuid::from_bytes(intent.edition_id).to_string(),
+            edition_sequence: intent.edition_sequence,
+            writer_version: intent.writer_version,
+        },
+        operation_id: accepted
+            .operation_id
+            .expect("accepted operation id")
+            .to_string(),
+    };
+    std::fs::write(
+        destination.join("expected.json"),
+        serde_json::to_vec_pretty(&expected).unwrap(),
+    )
+    .unwrap();
+
+    // Close all catalog handles, checkpoint the configured database, then copy its main file.
+    let connection = rusqlite::Connection::open(&config.index.sqlite_path).unwrap();
+    let (busy, remaining, checkpointed): (i64, i64, i64) = connection
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap();
+    assert_eq!((busy, remaining, checkpointed), (0, 0, 0));
+    connection.close().unwrap();
+    legacy_evidence_copy_state(&f.root.path().join("state"), &destination.join("state"));
+    let canonical_root = std::fs::canonicalize(f.root.path()).unwrap();
+    for binding in ["config.toml", "authority-manifest.json", "authority-format"] {
+        let path = destination.join("state/rem").join(binding);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains(f.root.path().to_str().unwrap())
+                || text.contains(canonical_root.to_str().unwrap()),
+            "missing root in {binding}"
+        );
+        let text = text
+            .replace(canonical_root.to_str().unwrap(), "@ROOT@")
+            .replace(f.root.path().to_str().unwrap(), "@ROOT@");
+        std::fs::write(path, text).unwrap();
+    }
+    legacy_evidence_write_tape(
+        &destination.join("tape.records"),
+        &f.world.lock().unwrap().tapes["FIRST"],
+    );
+    std::fs::write(
+        destination.join("README.md"),
+        concat!(
+            "# Legacy encrypted tape-log evidence\n\n",
+            "Captured standalone state and virtual FIRST tape, produced by\n",
+            "`legacy_encrypted_evidence_export` against production commit `f4940717`.\n",
+            "The production dispatcher wrote two encrypted objects (both to two fixed test\n",
+            "recipient keys) and one plaintext object, then stopped at the first terminal\n",
+            "media write after durable finalization admission. The keys are test keys only.\n\n",
+            "The capture ran with `USER` and `LOGNAME` unset and the fixed machine id\n",
+            "`0123456789abcdef0123456789abcdef` bound over `/etc/machine-id`, so the\n",
+            "library log's origin records that id and no host's.\n\n",
+            "`state/` holds the entire standalone state, excluding lock files (including\n",
+            "`state.lock`) and SQLite `-wal`/`-shm` sidecars. The configured database at\n",
+            "`state/rem/index/rem-state.sqlite` was checkpointed with\n",
+            "`PRAGMA wal_checkpoint(TRUNCATE)` before copying.\n",
+            "In `state/rem/config.toml`, `state/rem/authority-manifest.json` and\n",
+            "`state/rem/authority-format`, `@ROOT@` replaces the VersionFixture temporary\n",
+            "root (the parent of `state/`), both as given and canonical. The loader\n",
+            "substitutes its new canonical root and sets `require_trusted_volume = false`\n",
+            "under `[journal]` in the copy only. Other captured bytes are unchanged.\n\n",
+            "`tape.records` is a model container, not a tape-log codec. All integers are\n",
+            "unsigned little-endian. Its header is eight magic bytes `LGETAPE1`, then\n",
+            "capacity_bytes (u64), written_bytes (u64), durable_frontier (u64),\n",
+            "block_size (u32), and record count (u64). Records follow in physical order:\n",
+            "tag 0 (u8), length (u32), exact Block bytes; tag 1 (u8), ZeroBlock length\n",
+            "(u32), with no payload bytes; or tag 2 (u8), Filemark, with no length or\n",
+            "payload. There is no trailer. Zero blocks remain sparse.\n\n",
+            "`expected.json` pins tape/object identities and representations, the intent's\n",
+            "edition digest (hex), edition id, sequence and writer version, and the accepted\n",
+            "request's operation id. UUIDs use hyphenated text. `MANIFEST.tsv` lists the\n",
+            "relative path, byte count and SHA-256 of every other file, including this README.\n\n",
+            "This evidence is **never regenerated; later orders read it as it is**.\n"
+        ),
+    )
+    .unwrap();
+    let mut manifest = String::from("path\tbytes\tsha256\n");
+    for relative in legacy_evidence_files(&destination) {
+        let path = destination.join(&relative);
+        manifest.push_str(&format!(
+            "{}\t{}\t{}\n",
+            relative.to_str().unwrap(),
+            std::fs::metadata(&path).unwrap().len(),
+            legacy_evidence_sha256(&path)
+        ));
+    }
+    std::fs::write(destination.join("MANIFEST.tsv"), manifest).unwrap();
+    println!("captured temporary root: {}", f.root.path().display());
+    println!("captured canonical root: {}", canonical_root.display());
+}
+
+/// Resolve the immutable evidence independently of the test process's working directory.
+fn legacy_evidence_directory() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tape-log-legacy-encrypted")
+}
+
+/// Read the manifest and verify the complete file set before loading any captured state.
+/// Return its pinned digests so the rebuild test can also check the replayed copy.
+fn legacy_evidence_manifest(directory: &Path) -> std::collections::BTreeMap<String, String> {
+    let manifest = std::fs::read_to_string(directory.join("MANIFEST.tsv")).unwrap();
+    let mut lines = manifest.lines();
+    assert_eq!(lines.next(), Some("path\tbytes\tsha256"));
+    let mut digests = std::collections::BTreeMap::new();
+    for line in lines {
+        let fields: Vec<_> = line.split('\t').collect();
+        assert_eq!(fields.len(), 3, "invalid manifest row: {line}");
+        let name = fields[0];
+        assert!(
+            Path::new(name)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "invalid evidence path: {name}"
+        );
+        assert_ne!(name, "MANIFEST.tsv");
+        let path = directory.join(name);
+        let metadata =
+            std::fs::symlink_metadata(&path).unwrap_or_else(|e| panic!("evidence {name}: {e}"));
+        assert!(metadata.is_file(), "not a regular evidence file: {name}");
+        assert_eq!(
+            metadata.len(),
+            fields[1].parse::<u64>().unwrap(),
+            "evidence size mismatch: {name}"
+        );
+        assert_eq!(
+            legacy_evidence_sha256(&path),
+            fields[2],
+            "evidence SHA-256 mismatch: {name}"
+        );
+        assert!(
+            digests
+                .insert(name.to_owned(), fields[2].to_owned())
+                .is_none(),
+            "duplicate evidence entry: {name}"
+        );
+    }
+    let actual: std::collections::BTreeSet<_> = legacy_evidence_files(directory)
+        .into_iter()
+        .filter(|p| p != Path::new("MANIFEST.tsv"))
+        .map(|p| p.to_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        actual,
+        digests.keys().cloned().collect(),
+        "evidence file set differs from MANIFEST.tsv"
+    );
+    digests
+}
+
+/// Restore the model container, retaining exact data bytes and sparse zero records.
+fn legacy_evidence_read_tape(path: &Path) -> remanence_chaos::model::VirtualTape {
+    use remanence_chaos::model::{Record, VirtualTape};
+    use std::io::Read;
+    fn take<const N: usize>(input: &mut &[u8]) -> [u8; N] {
+        let mut bytes = [0; N];
+        input
+            .read_exact(&mut bytes)
+            .expect("truncated tape.records");
+        bytes
+    }
+    let bytes = std::fs::read(path).unwrap();
+    let mut input = bytes.as_slice();
+    assert_eq!(&take::<8>(&mut input), b"LGETAPE1");
+    let capacity_bytes = u64::from_le_bytes(take(&mut input));
+    let written_bytes = u64::from_le_bytes(take(&mut input));
+    let durable_frontier = usize::try_from(u64::from_le_bytes(take(&mut input))).unwrap();
+    let block_size = u32::from_le_bytes(take(&mut input));
+    let count = usize::try_from(u64::from_le_bytes(take(&mut input))).unwrap();
+    assert!(count <= input.len(), "truncated record tags");
+    assert!(durable_frontier <= count, "invalid durable frontier");
+    let mut tape = VirtualTape::empty(capacity_bytes, block_size);
+    tape.written_bytes = written_bytes;
+    tape.durable_frontier = durable_frontier;
+    for _ in 0..count {
+        tape.records.push(match take::<1>(&mut input)[0] {
+            0 => {
+                let length = usize::try_from(u32::from_le_bytes(take(&mut input))).unwrap();
+                let block = input.get(..length).expect("truncated Block bytes").to_vec();
+                input = &input[length..];
+                Record::Block(block)
+            }
+            1 => Record::ZeroBlock(u32::from_le_bytes(take(&mut input))),
+            2 => Record::Filemark,
+            tag => panic!("unknown tape.records tag {tag}"),
+        });
+    }
+    assert!(input.is_empty(), "trailing tape.records bytes");
+    tape
+}
+
+impl VersionFixture {
+    /// Load a verified copy of the pre-Track-1 evidence without initializing any media.
+    fn from_legacy_encrypted_evidence() -> Self {
+        let directory = legacy_evidence_directory();
+        legacy_evidence_manifest(&directory);
+        let root = tempfile::tempdir().unwrap();
+        legacy_evidence_copy_state(&directory.join("state"), &root.path().join("state"));
+        let canonical_root = std::fs::canonicalize(root.path()).unwrap();
+        for binding in ["config.toml", "authority-manifest.json", "authority-format"] {
+            let path = root.path().join("state/rem").join(binding);
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("@ROOT@"), "missing root token in {binding}");
+            let mut text = text.replace("@ROOT@", canonical_root.to_str().unwrap());
+            if binding == "config.toml" {
+                assert!(text.contains("[journal]\n"));
+                text = text.replace("[journal]\n", "[journal]\nrequire_trusted_volume = false\n");
+            }
+            std::fs::write(path, text).unwrap();
+        }
+        let tape = legacy_evidence_read_tape(&directory.join("tape.records"));
+        let mut world = remanence_chaos::model::VirtualWorld::single_drive(
+            "UNEXPOSED",
+            0x100,
+            "HOME-DRIVE",
+            0x400,
+            0,
+        );
+        world.put_tape_in_drive(0x100, "FIRST", None, tape);
+        Self {
+            interrupt_finalize: false,
+            fail_writes: false,
+            home_default: false,
+            terminal_input: false,
+            fail_after_path: std::sync::Mutex::new(None),
+            root,
+            world: std::sync::Arc::new(std::sync::Mutex::new(world)),
+        }
+    }
+}
+
+/// Rebuilding the captured catalog must preserve every NativeObjectRecord field,
+/// including encryption recipients and locators, and leave the authority bytes intact.
+#[test]
+fn legacy_encrypted_evidence_rebuilds_unchanged() {
+    let f = VersionFixture::from_legacy_encrypted_evidence();
+    let directory = legacy_evidence_directory();
+    let expected: LegacyEncryptedExpected =
+        serde_json::from_slice(&std::fs::read(directory.join("expected.json")).unwrap()).unwrap();
+    assert_eq!(expected.objects.len(), 3);
+    let before: Vec<_> = {
+        let index = f.index();
+        expected
+            .objects
+            .iter()
+            .map(|object| {
+                let record = index
+                    .get_native_object(&object.object_id)
+                    .unwrap()
+                    .expect("pinned object");
+                assert_eq!(record.instances.len(), 1, "{}", object.object_id);
+                assert_eq!(record.instances[0].representation, object.representation);
+                record
+            })
+            .collect()
+    };
+    let rebuilt = remanence_state::StateHandle::rebuild_projection_from_config_file(f.config());
+    assert!(
+        rebuilt.is_ok(),
+        "legacy evidence rebuild failed: {rebuilt:?}"
+    );
+    assert_eq!(rebuilt.unwrap().object_instances_rebuilt, 3);
+    let tape_log = format!(
+        "state/rem/journals/tapes/{}.remtape",
+        uuid::Uuid::parse_str(&expected.tape_uuid).unwrap().simple()
+    );
+    let manifest = legacy_evidence_manifest(&directory);
+    assert_eq!(
+        legacy_evidence_sha256(&f.root.path().join(&tape_log)),
+        manifest[&tape_log],
+        "rebuild changed tape-log bytes"
+    );
+    let index = f.index();
+    for record in before {
+        let after = index
+            .get_native_object(&record.object_id)
+            .unwrap()
+            .expect("rebuilt object");
+        assert_eq!(
+            after, record,
+            "rebuilt record differs: {}",
+            record.object_id
+        );
+    }
+}
+
+/// Reassemble the pinned encrypted terminal rows, resume the accepted operation,
+/// and prove that the resulting three-object tape seals and verifies.
+#[test]
+fn legacy_encrypted_finalization_resumes_to_seal() {
+    // D-T1-0-1: match the capture's System actor without changing parallel tests' environment.
+    const CHILD: &str = "REM_TEST_LEGACY_ENCRYPTED_FINALIZATION_CHILD";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "legacy_encrypted_finalization_resumes_to_seal",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env_remove("USER")
+            .env_remove("LOGNAME")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success()
+                && String::from_utf8_lossy(&result.stdout).contains("test result: ok. 1 passed"),
+            "{} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let f = VersionFixture::from_legacy_encrypted_evidence();
+    let expected: LegacyEncryptedExpected = serde_json::from_slice(
+        &std::fs::read(legacy_evidence_directory().join("expected.json")).unwrap(),
+    )
+    .unwrap();
+    f.ok(&["tape", "identify"]);
+    let finalized = f.ok(&["tape", "finalize", "--acknowledge-tape", "FIRST"]);
+    assert_eq!(finalized["finalized"], true);
+    assert_eq!(finalized["operation_id"], expected.operation_id);
+    let identified = f.ok(&["tape", "identify"]);
+    assert_eq!(identified["finalized"], true);
+    assert_eq!(identified["object_count"], 3);
+    let verified = f.ok(&["tape", "verify"]);
+    assert_eq!(verified["status"], "verified");
+    assert_eq!(verified["object_count"], 3);
+}
