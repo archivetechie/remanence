@@ -151,9 +151,13 @@ stream-control evidence, or count as tape-started for a completed spool. A pendi
 replay conflict returns its error while the session and earlier batch survive.
 If the actor classifies the failure as tape-started and discards a pending batch,
 the reply is `UNAVAILABLE`; send every earlier `WRITTEN` object in that batch
-and the current object again. For a digest mismatch after a cleanly closed,
-checkpointed prefix, reopening the same tape puts the next object's first data
+and the current object again. For a digest mismatch found after admission, after
+a cleanly closed, checkpointed prefix and once the refused object has written
+its first data record, reopening the same tape puts the next object's first data
 record where the refused object's began, both live and after a service restart.
+If a canonical parity append fails with that digest mismatch and ends without
+attempting any object WRITE, the session and its earlier pending batch survive,
+and the caller can append again in that session.
 
 The daemon removes its own name when the append ends, as far as removal succeeds.
 A name left by failed removal, a crash, or a request cancelled before the daemon

@@ -325,7 +325,8 @@ impl Store {
             error
         })
     }
-    /// Capture inode/header/end under a short shared lease, then validate unlocked.
+    /// Capture the inode, header and end and, if the log exists, sync the file and its
+    /// directory under the shared lease; validate the frames after releasing the lease.
     #[cfg_attr(any(test, feature = "fixtures"), track_caller)]
     pub fn snapshot(&self) -> Result<super::snapshot::Snapshot, StoreError> {
         let lease = self.lock(false)?;

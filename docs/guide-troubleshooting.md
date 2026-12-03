@@ -911,19 +911,31 @@ restart the daemon. [Sizing the lock
 limit](reference-configuration.md#sizing-the-lock-limit) gives the
 arithmetic.
 
-The transfer size affects every command. The write diagnostics
-(`target: "remanence_write_diag"`, phases `drive_prepare` and
-`staging_ring_open`), the read `restore_total` event and
-`rem top --once --json` report `effective_batch_blocks`. When it is
-smaller than the configured `write_batch_blocks`, the kernel granted the
-drive a smaller sg reserved buffer than Remanence requested, and the batch
-is that buffer divided by the block size: a 1 MiB grant with 256 KiB
-blocks gives 4. The write staging ring is not locked memory, so the lock
-limit does not change this value, and a larger `write_batch_blocks` does
-not either. The grant is bounded by the HBA driver's maximum transfer size
-and the sg driver's limits. With a smaller batch the host issues more
-commands for the same data, and the feed can fall below the drive's
-speed-matching floor.
+The transfer size affects every command. The write diagnostics (`target:
+"remanence_write_diag"`, phases `drive_prepare` and `staging_ring_open`), the
+read `restore_total` event and `rem top --once --json` report
+`effective_batch_blocks`. Compare a read diagnostic with `read_batch_blocks`,
+and an ordinary staged nonparity write with `write_batch_blocks`. Convert the sg
+grant in bytes to a capacity in blocks by dividing by the actual block size,
+rounding down: a 1 MiB grant holds four 256 KiB blocks. For batch sizing, the
+drive counts at least one block even when the grant is smaller than one actual
+block. The configured count remains an upper limit. A smaller block count alone
+does not prove a short grant: read and write settings can differ, and the actual
+block size can differ from the 256 KiB used to request the sg buffer. Compare
+the granted and requested byte sizes to identify a short grant.
+
+A fresh canonical parity append, including a local start, uses a fixed ring of
+16 one-block buffers reserved from `io_memory_ceiling` as 16 × (block size +
+page size − 1) bytes, regardless of `staging_ring_buffers`, and a one-block
+batch by design. For this canonical parity path, `staging_ring_open` reports
+`effective_batch_blocks = 1`.
+
+The write staging ring is not locked memory, so the lock limit does not change
+its batch size. For staged nonparity writes, increasing `write_batch_blocks`
+does not raise the capacity of an unchanged sg grant. The grant is bounded by
+the HBA driver's maximum transfer size and the sg driver's limits. With a
+smaller batch the host issues more commands for the same data, and the feed can
+fall below the drive's speed-matching floor.
 
 A host that has never been tuned can show both at once. Each is fixed at
 its own limit.

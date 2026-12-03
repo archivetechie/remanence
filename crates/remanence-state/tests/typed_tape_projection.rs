@@ -575,6 +575,72 @@ fn typed_rebuild_discards_cache_only_debt_and_replays_native_seals() {
     }
 }
 
+/// V3: retired tapes stay free of seal debt after rebuild, restart and historical due replay.
+#[test]
+fn retired_tape_replay_does_not_restore_historical_seal_debt() {
+    for reason in [
+        TerminalFinalizationTrigger::HardwareEarlyWarning,
+        TerminalFinalizationTrigger::ReachedLowWatermark,
+    ] {
+        let mut native = Typed::open();
+        let id = 0x64;
+        native.provision(id, "PENDINGL9");
+        native.commit(id, Some(reason));
+        let due = native.snapshot(id);
+        let due_sequence = due.log_reference().0;
+        let sealed = native.seal(id, reason);
+        assert!(sealed.log_reference().0 > due_sequence);
+        assert!(
+            native
+                .state()
+                .retire_tape(RetireTapeInput {
+                    tape_uuid: [id; 16],
+                    reason: "retired after native seal".into(),
+                })
+                .unwrap()
+                .newly_retired
+        );
+
+        native.step(1);
+        let rebuilt = native.tape(id);
+        assert_eq!(
+            (rebuilt.state.as_str(), rebuilt.seal_due.as_deref()),
+            ("retired", None),
+            "V3(a): typed rebuild preserves retirement without debt, {reason:?}"
+        );
+        native.step(2);
+        let restarted = native.tape(id);
+        assert_eq!(
+            (restarted.state.as_str(), restarted.seal_due.as_deref()),
+            ("retired", None),
+            "V3(b): empty-SQLite restart preserves retirement without debt, {reason:?}"
+        );
+
+        native.clear_watermark(id);
+        let sqlite_path = native.state().paths().sqlite_path.clone();
+        // A fresh projector consumes the saved due prefix without substituting the sealed view.
+        remanence_state::projector::open(&sqlite_path)
+            .unwrap()
+            .write_handle()
+            .project_tape_log(&due)
+            .unwrap();
+        let replayed = native.tape(id);
+        assert_eq!(
+            (replayed.state.as_str(), replayed.seal_due.as_deref()),
+            ("retired", None),
+            "V3(c): historical due replay preserves retirement without debt, {reason:?}"
+        );
+        assert_eq!(
+            native
+                .state()
+                .catalog()
+                .projected_through_sequence([id; 16])
+                .unwrap(),
+            due_sequence
+        );
+    }
+}
+
 /// V4: consume a new native group live after legal retirement, without a rebuild or startup.
 #[test]
 fn live_typed_apply_consumes_an_unprojected_group_after_retirement() {

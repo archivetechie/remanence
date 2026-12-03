@@ -1942,7 +1942,8 @@ message AppendCanonicalPlaintextObjectStart {
 // readback. A matching stored or same-session pending retry checks declarations
 // without reading contents. The daemon removes its own name as far as removal
 // succeeds; leftovers are swept by the next writable start when that succeeds.
-// A missing or replaced root is refused until restart. See docs/reference-api.md
+// A missing root, or a configured name that now names another directory, is refused
+// while that holds; each attempt compares again. See docs/reference-api.md
 // for refusal codes, session outcomes and the unchanged ObjectRecord reply.
 message AppendCanonicalLocalObjectStart {
   bytes session_id                    = 1; // write session UUID bytes
