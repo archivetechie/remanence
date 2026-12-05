@@ -90,6 +90,8 @@ use zeroize::Zeroize;
 
 mod archive_ingest;
 mod archive_map;
+mod archive_prefetch;
+use archive_prefetch::ArchiveBuildReader;
 #[cfg(test)]
 mod capability_tests;
 #[cfg(test)]
@@ -14150,6 +14152,79 @@ struct ArchiveBuildInputFile {
     ingest_item_id: Option<String>,
 }
 
+/// Hash exactly the blocks accepted by the plaintext file sink. This describes
+/// bytes written, not a read-back verification; the synced file's length is
+/// checked before the existing publication path can rename it.
+struct ArchiveBuildHashingSink<S> {
+    inner: S,
+    hasher: Sha256,
+    hashed_bytes: u64,
+}
+
+impl<S> ArchiveBuildHashingSink<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            hashed_bytes: 0,
+        }
+    }
+}
+
+impl ArchiveBuildHashingSink<FileBlockSink> {
+    fn sync_all(&mut self) -> Result<(), remanence_library::TapeIoError> {
+        self.inner.sync_all()
+    }
+
+    fn checked_digest(&self, path: &Path) -> Result<[u8; 32], String> {
+        let length = fs::metadata(path)
+            .map_err(|error| format!("stat {}: {error}", path.display()))?
+            .len();
+        if length != self.hashed_bytes {
+            return Err(format!(
+                "object {} length {length} does not match hashed byte count {}",
+                path.display(),
+                self.hashed_bytes,
+            ));
+        }
+        Ok(finalize_sha256(self.hasher.clone()))
+    }
+}
+
+impl<S: remanence_library::BlockSink> remanence_library::BlockSink for ArchiveBuildHashingSink<S> {
+    fn write_block(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<remanence_library::WriteOutcome, remanence_library::TapeIoError> {
+        let outcome = self.inner.write_block(bytes)?;
+        self.hashed_bytes = self
+            .hashed_bytes
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| {
+                remanence_library::TapeIoError::new(
+                    remanence_library::TapeIoErrorKind::OperationFailed(
+                        "plaintext hashed byte count overflow".to_string(),
+                    ),
+                )
+            })?;
+        self.hasher.update(bytes);
+        Ok(outcome)
+    }
+
+    fn write_filemarks(
+        &mut self,
+        count: u32,
+    ) -> Result<remanence_library::WriteFilemarksOutcome, remanence_library::TapeIoError> {
+        self.inner.write_filemarks(count)
+    }
+
+    fn position(
+        &mut self,
+    ) -> Result<remanence_library::TapePosition, remanence_library::TapeIoError> {
+        self.inner.position()
+    }
+}
+
 fn build_archive_object_file(args: &ArchiveBuildArgs) -> Result<Value, String> {
     if args.map.is_some() {
         if args.scan_only {
@@ -14297,25 +14372,14 @@ fn build_archive_object_file(args: &ArchiveBuildArgs) -> Result<Value, String> {
             .map_err(|error| format!("create {}: {error}", temp_path.display()))?;
         if !args.recipients.is_empty() {
             let recipients = read_recipient_public_key_files(&args.recipients)?;
-            let mut readers = archive_build_readers(&inputs);
-            let mut streams = archive_build_streams(&inputs, &mut readers);
-            let write_result = remanence_format::write_encrypted_rem_object_from_readers(
-                &mut sink,
-                &options,
-                &mut streams,
-                &recipients,
-            );
-            drop(streams);
-            let report = write_result.map_err(|error| {
-                if matches!(error, FormatError::SourceIo { .. }) {
-                    if let Some(diagnostic) = readers
-                        .iter_mut()
-                        .find_map(|reader| reader.diagnostic.take())
-                    {
-                        return diagnostic;
-                    }
-                }
-                format!("write encrypted REM-OBJECT: {error}")
+            let report = archive_build_readers(&inputs, "write encrypted REM-OBJECT", |readers| {
+                let mut streams = archive_build_streams(&inputs, readers);
+                remanence_format::write_encrypted_rem_object_from_readers(
+                    &mut sink,
+                    &options,
+                    &mut streams,
+                    &recipients,
+                )
             })?;
             sink.sync_all()
                 .map_err(|error| format!("sync {}: {error}", temp_path.display()))?;
@@ -14331,24 +14395,18 @@ fn build_archive_object_file(args: &ArchiveBuildArgs) -> Result<Value, String> {
                 stored_size_blocks: report.envelope.stored_size_blocks,
             })
         } else {
-            let mut readers = archive_build_readers(&inputs);
-            let mut streams = archive_build_streams(&inputs, &mut readers);
-            let write_result = write_rem_tar_object_from_readers(&mut sink, &options, &mut streams);
-            drop(streams);
-            let layout = write_result.map_err(|error| {
-                if matches!(error, FormatError::SourceIo { .. }) {
-                    if let Some(diagnostic) = readers
-                        .iter_mut()
-                        .find_map(|reader| reader.diagnostic.take())
-                    {
-                        return diagnostic;
-                    }
-                }
-                format!("write plaintext REM-OBJECT: {error}")
+            let mut sink = ArchiveBuildHashingSink::new(sink);
+            let layout = archive_build_readers(&inputs, "write plaintext REM-OBJECT", |readers| {
+                let mut streams = archive_build_streams(&inputs, readers);
+                #[cfg(test)]
+                let mut sink = archive_prefetch::test_support::Sink::new(&mut sink);
+                write_rem_tar_object_from_readers(&mut sink, &options, &mut streams)
             })?;
             sink.sync_all()
                 .map_err(|error| format!("sync {}: {error}", temp_path.display()))?;
-            let stored_digest = sha256_file(&temp_path)?;
+            #[cfg(test)]
+            archive_prefetch::test_support::after_sync(&temp_path);
+            let stored_digest = sink.checked_digest(&temp_path)?;
             Ok(ArchiveBuildResult {
                 stored_size_bytes: layout.total_size_bytes,
                 stored_size_blocks: layout.projected_size_blocks,
@@ -16127,7 +16185,7 @@ fn archive_build_file_spec(input: &ArchiveBuildInputFile) -> RemTarFileSpec {
 
 fn archive_build_streams<'a>(
     inputs: &[ArchiveBuildInputFile],
-    readers: &'a mut [ArchiveBuildReader<'_>],
+    readers: &'a mut [ArchiveBuildReader],
 ) -> Vec<RemTarFileStream<'a>> {
     inputs
         .iter()
@@ -16136,82 +16194,13 @@ fn archive_build_streams<'a>(
         .collect()
 }
 
-fn archive_build_readers(inputs: &[ArchiveBuildInputFile]) -> Vec<ArchiveBuildReader<'_>> {
-    inputs.iter().map(ArchiveBuildReader::new).collect()
-}
-
-/// Opens a planned archive member on demand and closes it with its final byte.
-/// Only open/stat/size diagnostics bypass the writer's source-error context;
-/// payload read errors and premature EOF retain the writer's normal handling.
-struct ArchiveBuildReader<'a> {
-    input: &'a ArchiveBuildInputFile,
-    remaining: u64,
-    file: Option<File>,
-    diagnostic: Option<String>,
-}
-
-impl<'a> ArchiveBuildReader<'a> {
-    fn new(input: &'a ArchiveBuildInputFile) -> Self {
-        Self {
-            input,
-            remaining: if input.entry_type == RemTarEntryType::Regular {
-                input.size_bytes
-            } else {
-                0
-            },
-            file: None,
-            diagnostic: None,
-        }
-    }
-}
-
-impl Read for ArchiveBuildReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() || self.remaining == 0 {
-            return Ok(0);
-        }
-        if self.file.is_none() {
-            let file = File::open(&self.input.source_path).inspect_err(|error| {
-                self.diagnostic = Some(format!(
-                    "open input {}: {error}",
-                    self.input.source_path.display()
-                ));
-            })?;
-            let size = file
-                .metadata()
-                .inspect_err(|error| {
-                    self.diagnostic = Some(format!(
-                        "stat input {}: {error}",
-                        self.input.source_path.display()
-                    ));
-                })?
-                .len();
-            if size != self.input.size_bytes {
-                let diagnostic = format!(
-                    "input {} changed size while building: expected {}, got {}",
-                    self.input.source_path.display(),
-                    self.input.size_bytes,
-                    size
-                );
-                self.diagnostic = Some(diagnostic.clone());
-                return Err(io::Error::new(ErrorKind::InvalidData, diagnostic));
-            }
-            self.file = Some(file);
-        }
-        let limit = buf
-            .len()
-            .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
-        let read = self
-            .file
-            .as_mut()
-            .expect("non-empty member is open")
-            .read(&mut buf[..limit])?;
-        self.remaining -= read as u64;
-        if self.remaining == 0 {
-            self.file = None;
-        }
-        Ok(read)
-    }
+/// Keep the producer lifetime around the format writer in both build branches.
+fn archive_build_readers<T>(
+    inputs: &[ArchiveBuildInputFile],
+    context: &str,
+    write: impl FnOnce(&mut [ArchiveBuildReader]) -> Result<T, FormatError>,
+) -> Result<T, String> {
+    archive_prefetch::run(inputs, context, write)
 }
 
 fn hash_archive_build_file(path: &Path) -> Result<(u64, [u8; 32]), String> {
@@ -27243,7 +27232,7 @@ tape_catalog_dir = "{0}/cache/tapes"
         assert!(error.to_string().contains("probe returned no match"));
     }
 
-    /// A file resized after planning must fail when the lazy reader opens it.
+    /// A file resized after planning must fail when the producer opens it.
     #[test]
     fn archive_build_reader_size_check_at_open() {
         let temp = tempfile::tempdir().unwrap();
@@ -27251,18 +27240,27 @@ tape_catalog_dir = "{0}/cache/tapes"
         fs::write(&path, b"abc").unwrap();
         let input = read_archive_build_file(&path, "member.bin".to_string()).unwrap();
         assert_eq!(input.size_bytes, 3);
-        let mut reader = ArchiveBuildReader::new(&input);
-        assert!(reader.file.is_none());
-        fs::write(&path, b"x").unwrap();
-
-        let error = reader.read(&mut [0u8; 8]).unwrap_err();
+        use archive_prefetch::test_support::{with_hooks, Behavior, Hooks};
+        let hooks = Hooks::new(0, Behavior::Count);
+        assert_eq!(hooks.state.lock().unwrap().open, 0);
+        let changed_path = path.clone();
+        hooks.set_before_open(move || fs::write(&changed_path, b"x").unwrap());
         let expected = format!(
             "input {} changed size while building: expected 3, got 1",
             path.display()
         );
-        assert_eq!(error.to_string(), expected);
-        assert_eq!(reader.diagnostic.as_deref(), Some(expected.as_str()));
-        assert!(reader.file.is_none());
+        let result = with_hooks(&hooks, || {
+            archive_build_readers(&[input], "test writer", |readers| {
+                let reader = &mut readers[0];
+                let error = reader.read(&mut [0u8; 8]).unwrap_err();
+                assert_eq!(error.to_string(), expected);
+                assert_eq!(reader.diagnostic.as_deref(), Some(expected.as_str()));
+                assert_eq!(hooks.state.lock().unwrap().open, 0);
+                Ok(())
+            })
+        });
+        assert_eq!(result.unwrap_err(), expected);
+        hooks.assert_finished();
     }
 
     #[test]
@@ -28023,6 +28021,495 @@ tape_catalog_dir = "{0}/cache/tapes"
         let extract: serde_json::Value = serde_json::from_str(&stdout).expect("extract json");
         assert_eq!(extract["representation"], "encrypted");
         assert_eq!(fs::read(restore_dir.join("secret.txt")).unwrap(), payload);
+    }
+
+    /// The mixed map fixture pins both framing boundaries and the whole read-ahead window.
+    struct ArchiveBuildPinnedFixture {
+        temp: tempfile::TempDir,
+        args: ArchiveBuildArgs,
+        payloads: Vec<Vec<u8>>,
+    }
+
+    impl ArchiveBuildPinnedFixture {
+        fn new(chunk_size: usize) -> Self {
+            Self::with_sizes(
+                chunk_size,
+                &[
+                    0,
+                    1,
+                    4 * 1024,
+                    255 * 1024,
+                    256 * 1024,
+                    256 * 1024 + 1,
+                    9 * 1024 * 1024 + 7,
+                    21 * 1024 * 1024 + 3,
+                    28 * 1024 * 1024 + 7,
+                ],
+            )
+        }
+
+        fn with_sizes(chunk_size: usize, sizes: &[usize]) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("source");
+            fs::create_dir(&root).unwrap();
+            let mut payloads = Vec::new();
+            let mut map = "archive_path\tsource_path\tsha256\tsize\tingest_item_id\n".to_string();
+            for (index, &size) in sizes.iter().enumerate() {
+                let name = format!("m{index:03}.bin");
+                let path = root.join(&name);
+                let payload: Vec<u8> = (0..size)
+                    .map(|offset| ((offset % 251 + index * 17) % 256) as u8)
+                    .collect();
+                fs::write(&path, &payload).unwrap();
+                map.push_str(&format!(
+                    "{name}\t{}\t{}\t{size}\tmember-{index:03}\n",
+                    path.display(),
+                    bytes_to_hex(&sha256_bytes(&payload))
+                ));
+                payloads.push(payload);
+            }
+            let map_path = temp.path().join("map.tsv");
+            fs::write(&map_path, map).unwrap();
+            let mut args =
+                default_map_archive_args(map_path, Some(root), temp.path().join("object.rem"));
+            args.chunk_size = chunk_size;
+            args.manifest_out = Some(temp.path().join("manifest.json"));
+            Self {
+                temp,
+                args,
+                payloads,
+            }
+        }
+
+        fn assert_pins(&self, report: &Value) {
+            let object = fs::read(self.args.out.as_ref().unwrap()).unwrap();
+            let manifest = fs::read(self.args.manifest_out.as_ref().unwrap()).unwrap();
+            let members: Vec<_> = report["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| file["file_sha256"].as_str().unwrap())
+                .collect();
+            // Captured from the unchanged production build at 96a1e573 (C0).
+            let (digest, size) = match self.args.chunk_size {
+                262144 => (
+                    "d515e2dd8d317c9aee4684299bcee1964157bfd685be4ecfcbb4d46aff70f19a",
+                    64225280u64,
+                ),
+                65536 => (
+                    "f7fc7a983ae53ad87b21802de4dfcddf081f8958dec649e9779319c06c440e80",
+                    62259200u64,
+                ),
+                other => panic!("no C0 pins for chunk size {other}"),
+            };
+            assert_eq!(bytes_to_hex(&sha256_bytes(&object)), digest);
+            assert_eq!(report["stored_digest"], digest);
+            assert_eq!(report["plaintext_digest"], digest);
+            assert_eq!(report["stored_size_bytes"], size);
+            assert_eq!(
+                members,
+                [
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                    "4a64a107f0cb32536e5bce6c98c393db21cca7f4ea187ba8c4dca8b51d4ea80a",
+                    "79cdc796015cc18164dea6021ee7e07e2338ca6c6f49dad74b3f46cd38802463",
+                    "4458f9ff185bdccdd17ec2e5118b710cc21d3f843e7cd1794e676784bb1ca175",
+                    "d0c3d88f8d6093532995624ba97a3b663384fbe0021cffa85388983602234b39",
+                    "bb5f2856562123cce42775f45229102921b9cd50cf78d034836a2a1cd9fbceb0",
+                    "db3f1db4b94acf196ef7f1b0584c6700fc20f0b5f91725a05e8d8c1473c3bb97",
+                    "d4f3565eef6db78bf1c6f901fee30344ed452021f765e80259bf87863da1bd46",
+                    "3873f25350ee28283b4a661f31661953f68939d3052b40bbc294e81bb8ae58c6",
+                ]
+            );
+            assert_eq!(
+                bytes_to_hex(&sha256_bytes(&manifest)),
+                "7accb17ab70cdbbe46919ea8a9956f60570e2869c72f095cdcb2333439e26094"
+            );
+            assert_eq!(
+                object.len() as u64,
+                report["stored_size_bytes"].as_u64().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn archive_build_c0_mixed_plaintext_pins() {
+        for chunk_size in [256 * 1024, 64 * 1024] {
+            let fixture = ArchiveBuildPinnedFixture::new(chunk_size);
+            let report = build_archive_object_file(&fixture.args).unwrap();
+            fixture.assert_pins(&report);
+        }
+    }
+
+    #[test]
+    fn archive_build_c0_mixed_encrypted_round_trip() {
+        for chunk_size in [256 * 1024, 64 * 1024] {
+            let mut fixture = ArchiveBuildPinnedFixture::new(chunk_size);
+            let (primary, public, recovery, _) =
+                write_test_recipient_files(fixture.temp.path(), "c0", 0x41);
+            fixture.args.recipients = vec![public, recovery];
+            let report = build_archive_object_file(&fixture.args).unwrap();
+            assert_eq!(report["representation"], "encrypted");
+            let mut source =
+                FileBlockSource::open(fixture.args.out.as_ref().unwrap(), chunk_size).unwrap();
+            let blocks = source.block_count();
+            let read = remanence_format::read_encrypted_rem_object(
+                &mut source,
+                chunk_size,
+                blocks,
+                &primary,
+            )
+            .unwrap();
+            for (index, payload) in fixture.payloads.iter().enumerate() {
+                assert_eq!(
+                    &read.object.entry(&format!("m{index:03}.bin")).unwrap().data,
+                    payload
+                );
+            }
+        }
+    }
+
+    /// Compute the expected digest by independently reading the published object,
+    /// with no access to the production sink's digest or byte counter.
+    #[test]
+    fn archive_build_hash_on_write_matches_published_bytes() {
+        for chunk_size in [256 * 1024, 64 * 1024] {
+            let fixture = ArchiveBuildPinnedFixture::new(chunk_size);
+            let report = build_archive_object_file(&fixture.args).unwrap();
+            let bytes = fs::read(fixture.args.out.as_ref().unwrap()).unwrap();
+            let independent = Sha256::digest(&bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            assert_eq!(report["stored_digest"], independent);
+            assert_eq!(report["plaintext_digest"], independent);
+            fixture.assert_pins(&report);
+        }
+        let sizes: Vec<_> = (0..300).map(|i| [0, 1, 4095, 4096, 20000][i % 5]).collect();
+        let fixture = ArchiveBuildPinnedFixture::with_sizes(4096, &sizes);
+        let report = build_archive_object_file(&fixture.args).unwrap();
+        let bytes = fs::read(fixture.args.out.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            report["stored_digest"],
+            Sha256::digest(&bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        assert_eq!(report["stored_size_bytes"], bytes.len() as u64);
+    }
+
+    #[test]
+    fn archive_build_hash_on_write_length_mismatch_removes_temporary() {
+        use archive_prefetch::test_support::{with_hooks, Behavior, Hooks};
+        let fixture = ArchiveBuildPinnedFixture::with_sizes(65536, &[0, 1, 4096]);
+        let hooks = Hooks::new(1, Behavior::LengthChange);
+        let error = with_hooks(&hooks, || build_archive_object_file(&fixture.args)).unwrap_err();
+        hooks.assert_finished();
+        let (hashed, changed) = hooks.state.lock().unwrap().lengths.unwrap();
+        assert_eq!(changed, hashed + 1);
+        assert_eq!(
+            error,
+            format!(
+                "object {} length {changed} does not match hashed byte count {hashed}",
+                temporary_archive_output_path(fixture.args.out.as_ref().unwrap()).display()
+            )
+        );
+        assert_archive_build_unpublished(&fixture);
+    }
+
+    #[test]
+    fn archive_build_hashing_sink_counts_only_successful_blocks() {
+        use remanence_library::{
+            BlockSink, TapeIoError, TapePosition, VecBlockSink, WriteFilemarksOutcome, WriteOutcome,
+        };
+        struct RejectingSink {
+            inner: VecBlockSink,
+            reject: bool,
+        }
+        impl BlockSink for RejectingSink {
+            fn write_block(&mut self, bytes: &[u8]) -> Result<WriteOutcome, TapeIoError> {
+                if self.reject {
+                    return Err(TapeIoError::new(
+                        remanence_library::TapeIoErrorKind::OperationFailed(
+                            "test rejection".to_string(),
+                        ),
+                    ));
+                }
+                self.inner.write_block(bytes)
+            }
+            fn write_filemarks(
+                &mut self,
+                count: u32,
+            ) -> Result<WriteFilemarksOutcome, TapeIoError> {
+                self.inner.write_filemarks(count)
+            }
+            fn position(&mut self) -> Result<TapePosition, TapeIoError> {
+                self.inner.position()
+            }
+        }
+        let mut sink = ArchiveBuildHashingSink::new(RejectingSink {
+            inner: VecBlockSink::new(),
+            reject: false,
+        });
+        sink.write_block(b"accepted").unwrap();
+        assert_eq!(sink.hashed_bytes, 8);
+        let digest = finalize_sha256(sink.hasher.clone());
+        assert_eq!(digest, sha256_bytes(b"accepted"));
+        sink.inner.reject = true;
+        assert!(sink.write_block(b"rejected").is_err());
+        assert_eq!(sink.hashed_bytes, 8);
+        assert_eq!(finalize_sha256(sink.hasher.clone()), digest);
+        assert_eq!(sink.position().unwrap().lba, 1);
+        sink.write_filemarks(2).unwrap();
+        assert_eq!(sink.inner.inner.filemarks, vec![2]);
+        assert_eq!(sink.hashed_bytes, 8);
+        assert_eq!(finalize_sha256(sink.hasher), digest);
+    }
+
+    /// Failure fixtures must leave neither published outputs nor a temporary object.
+    fn assert_archive_build_unpublished(fixture: &ArchiveBuildPinnedFixture) {
+        let out = fixture.args.out.as_ref().unwrap();
+        assert!(!out.exists(), "failed build published the object");
+        assert!(
+            !fixture.args.manifest_out.as_ref().unwrap().exists(),
+            "failed build published the manifest"
+        );
+        assert!(
+            !temporary_archive_output_path(out).exists(),
+            "failed build left its temporary object"
+        );
+    }
+
+    #[test]
+    fn archive_build_read_ahead_overlaps_and_keeps_c0_pins() {
+        use archive_prefetch::test_support::{with_hooks, Behavior, Hooks};
+        for chunk_size in [256 * 1024, 64 * 1024] {
+            let fixture = ArchiveBuildPinnedFixture::new(chunk_size);
+            let hooks = Hooks::new(8, Behavior::Overlap);
+            let report = with_hooks(&hooks, || build_archive_object_file(&fixture.args)).unwrap();
+            // Checked only after the gate releases and the producer joins, so
+            // the lockstep mutation is an assertion failure, never a hang.
+            hooks.assert_finished();
+            let state = hooks.state.lock().unwrap();
+            assert!(state.full, "{state:?}");
+            assert_eq!(state.sample, Some(4), "{state:?}");
+            assert_eq!(state.max_buffers, 6, "exercise the entire buffer bound");
+            drop(state);
+            fixture.assert_pins(&report);
+        }
+    }
+
+    #[test]
+    fn archive_build_read_ahead_one_open_many_members() {
+        use archive_prefetch::test_support::{with_hooks, Behavior, Hooks};
+        let sizes: Vec<_> = (0..300).map(|i| [0, 1, 4095, 4096, 20000][i % 5]).collect();
+        let fixture = ArchiveBuildPinnedFixture::with_sizes(4096, &sizes);
+        let hooks = Hooks::new(0, Behavior::Count);
+        with_hooks(&hooks, || build_archive_object_file(&fixture.args)).unwrap();
+        hooks.assert_finished();
+        let state = hooks.state.lock().unwrap();
+        assert_eq!(state.opens, 240);
+        assert_eq!(state.max_open, 1);
+    }
+
+    #[test]
+    fn archive_build_read_ahead_later_member_changes_fail_closed() {
+        use archive_prefetch::test_support::{with_hooks, Behavior, Hooks};
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no arguments or memory access requirements.
+        assert_ne!(
+            unsafe { libc::geteuid() },
+            0,
+            "chmod 000 requires an ordinary user"
+        );
+        for encrypted in [false, true] {
+            for change in ["size", "digest", "unreadable"] {
+                let mut fixture =
+                    ArchiveBuildPinnedFixture::with_sizes(65536, &[1, 4 * 1024 * 1024 + 7, 1]);
+                if encrypted {
+                    let (_, primary, recovery, _) =
+                        write_test_recipient_files(fixture.temp.path(), "gate", 0x41);
+                    fixture.args.recipients = vec![primary, recovery];
+                }
+                let path = fixture.args.source_root.as_ref().unwrap().join("m001.bin");
+                let changed_path = path.clone();
+                let hooks = Hooks::new(1, Behavior::Count);
+                hooks.set_before_open(move || match change {
+                    "size" => {
+                        OpenOptions::new()
+                            .write(true)
+                            .open(&changed_path)
+                            .unwrap()
+                            .set_len(1)
+                            .unwrap();
+                    }
+                    "digest" => {
+                        let mut file = OpenOptions::new().write(true).open(&changed_path).unwrap();
+                        file.seek(SeekFrom::End(-1)).unwrap();
+                        file.write_all(&[0xff]).unwrap();
+                    }
+                    "unreadable" => {
+                        fs::set_permissions(&changed_path, fs::Permissions::from_mode(0o000))
+                            .unwrap()
+                    }
+                    _ => unreachable!(),
+                });
+                let error =
+                    with_hooks(&hooks, || build_archive_object_file(&fixture.args)).unwrap_err();
+                let prefix = if encrypted {
+                    "write encrypted REM-OBJECT"
+                } else {
+                    "write plaintext REM-OBJECT"
+                };
+                match change {
+                    "size" => assert_eq!(
+                        error,
+                        format!(
+                            "input {} changed size while building: expected 4194311, got 1",
+                            path.display()
+                        )
+                    ),
+                    "digest" => assert_eq!(
+                        error,
+                        format!(
+                            "{prefix}: {}",
+                            FormatError::invalid(
+                                "streamed data hash for m001.bin does not match spec"
+                            )
+                        )
+                    ),
+                    "unreadable" => assert_eq!(
+                        error,
+                        format!(
+                            "open input {}: {}",
+                            path.display(),
+                            io::Error::from_raw_os_error(libc::EACCES)
+                        )
+                    ),
+                    _ => unreachable!(),
+                }
+                hooks.assert_finished();
+                assert!(hooks.state.lock().unwrap().before_open);
+                assert_archive_build_unpublished(&fixture);
+            }
+        }
+    }
+
+    /// Refused producer creation must return through the production build's
+    /// cleanup path in both branches, without starting a thread or opening payloads.
+    #[test]
+    fn archive_build_read_ahead_start_failure_removes_temporary() {
+        use archive_prefetch::test_support::{with_hooks, Behavior, Hooks};
+        for encrypted in [false, true] {
+            let mut fixture = ArchiveBuildPinnedFixture::with_sizes(65536, &[0, 1]);
+            if encrypted {
+                let (_, primary, recovery, _) =
+                    write_test_recipient_files(fixture.temp.path(), "start-failure", 0x41);
+                fixture.args.recipients = vec![primary, recovery];
+            }
+            let hooks = Hooks::new(1, Behavior::StartError);
+            let error =
+                with_hooks(&hooks, || build_archive_object_file(&fixture.args)).unwrap_err();
+            assert_eq!(
+                error,
+                format!(
+                    "read-ahead failed: {}",
+                    io::Error::from_raw_os_error(libc::EAGAIN)
+                )
+            );
+            let state = hooks.state.lock().unwrap();
+            assert!(state.injected);
+            assert_eq!(state.opens, 0);
+            assert_eq!(state.enqueues, 0);
+            assert_eq!(state.buffers, 0);
+            assert!(!state.exited && !state.joined, "no producer was started");
+            drop(state);
+            assert_archive_build_unpublished(&fixture);
+        }
+    }
+
+    #[test]
+    fn archive_build_read_ahead_source_and_sink_failures_join() {
+        use archive_prefetch::test_support::{with_hooks, Behavior, Hooks};
+        for (behavior, encrypted) in [
+            (Behavior::ReadError, false),
+            (Behavior::ShortReadError, false),
+            (Behavior::FullSinkError, false),
+            (Behavior::FullReadError, true),
+            (Behavior::Eof, false),
+            (Behavior::Panic, false),
+            (Behavior::Disconnect, false),
+        ] {
+            let mut fixture =
+                ArchiveBuildPinnedFixture::with_sizes(65536, &[1, 28 * 1024 * 1024 + 7]);
+            if encrypted {
+                let (_, primary, recovery, _) =
+                    write_test_recipient_files(fixture.temp.path(), "failure", 0x41);
+                fixture.args.recipients = vec![primary, recovery];
+            }
+            let hooks = Hooks::new(1, behavior);
+            let error =
+                with_hooks(&hooks, || build_archive_object_file(&fixture.args)).unwrap_err();
+            let prefix = if encrypted {
+                "write encrypted REM-OBJECT"
+            } else {
+                "write plaintext REM-OBJECT"
+            };
+            match behavior {
+                Behavior::ReadError | Behavior::ShortReadError | Behavior::FullReadError => {
+                    assert_eq!(
+                        error,
+                        format!(
+                            "{prefix}: {}",
+                            FormatError::source_io(
+                                "reading m001.bin",
+                                io::Error::from_raw_os_error(libc::EIO)
+                            )
+                        )
+                    );
+                }
+                Behavior::FullSinkError => {
+                    assert!(error.starts_with("write plaintext REM-OBJECT: "), "{error}");
+                    assert!(error.contains("injected sink failure"), "{error}");
+                    assert!(!error.contains("read-ahead failed"), "{error}");
+                }
+                Behavior::Eof => assert_eq!(
+                    error,
+                    format!(
+                        "{prefix}: {}",
+                        FormatError::invalid(
+                            "stream for m001.bin ended before 29360135 bytes were read"
+                        )
+                    )
+                ),
+                Behavior::Panic => assert_eq!(error, "read-ahead failed: injected producer panic"),
+                Behavior::Disconnect => {
+                    assert_eq!(error, "read-ahead failed: producer disconnected")
+                }
+                _ => unreachable!(),
+            }
+            hooks.assert_finished();
+            let state = hooks.state.lock().unwrap();
+            if matches!(behavior, Behavior::FullReadError | Behavior::FullSinkError) {
+                assert!(state.full, "{state:?}");
+                assert_eq!(state.sample, Some(4), "{state:?}");
+                assert!(state.injected, "{state:?}");
+            }
+            if behavior == Behavior::FullSinkError {
+                assert!(state.cancelled_send, "{state:?}");
+            }
+            if behavior == Behavior::ShortReadError {
+                assert_eq!(state.delivered, 17);
+            }
+            if behavior == Behavior::FullReadError {
+                assert_eq!(state.delivered, 5 * 4 * 1024 * 1024);
+            }
+            if behavior == Behavior::ReadError || behavior == Behavior::Eof {
+                assert_eq!(state.delivered, 4 * 1024 * 1024);
+            }
+            drop(state);
+            assert_archive_build_unpublished(&fixture);
+        }
     }
 
     #[test]
