@@ -13,6 +13,14 @@ use super::{ArchiveBuildInputFile, FormatError, RemTarEntryType};
 const READ_SIZE: usize = 4 * 1024 * 1024;
 const QUEUE_SIZE: usize = 4;
 
+/// Keep signatures and call arguments identical across build configurations.
+/// Hook state is test-only; production carries an empty context so source
+/// censuses only need to remove supported field and statement attributes.
+struct PrefetchContext {
+    #[cfg(test)]
+    hooks: Option<std::sync::Arc<test_support::Hooks>>,
+}
+
 struct Buffer {
     bytes: Vec<u8>,
     #[cfg(test)]
@@ -20,7 +28,9 @@ struct Buffer {
 }
 
 impl Buffer {
-    fn new(#[cfg(test)] hooks: &Option<std::sync::Arc<test_support::Hooks>>) -> Self {
+    fn new(_context: &PrefetchContext) -> Self {
+        #[cfg(test)]
+        let hooks = &_context.hooks;
         #[cfg(test)]
         if let Some(hooks) = hooks {
             hooks.buffer_opened();
@@ -139,8 +149,10 @@ pub(super) fn run<T>(
         let (sender, receiver) = mpsc::sync_channel(QUEUE_SIZE);
         #[cfg(test)]
         let hooks = test_support::current();
-        #[cfg(test)]
-        let producer_hooks = hooks.clone();
+        let producer_context = PrefetchContext {
+            #[cfg(test)]
+            hooks: hooks.clone(),
+        };
         let start = |work| {
             #[cfg(test)]
             if let Some(hooks) = &hooks {
@@ -153,13 +165,8 @@ pub(super) fn run<T>(
         };
         let producer = start(move || {
             #[cfg(test)]
-            let _exit = test_support::ProducerExit(producer_hooks.clone());
-            produce(
-                inputs,
-                sender,
-                #[cfg(test)]
-                producer_hooks,
-            );
+            let _exit = test_support::ProducerExit(producer_context.hooks.clone());
+            produce(inputs, sender, producer_context);
         })
         .map_err(|error| format!("read-ahead failed: {error}"))?;
         let receiver = Rc::new(receiver);
@@ -232,11 +239,9 @@ impl Drop for PayloadFile {
     }
 }
 
-fn produce(
-    inputs: &[ArchiveBuildInputFile],
-    sender: SyncSender<Packet>,
-    #[cfg(test)] hooks: Option<std::sync::Arc<test_support::Hooks>>,
-) {
+fn produce(inputs: &[ArchiveBuildInputFile], sender: SyncSender<Packet>, context: PrefetchContext) {
+    #[cfg(test)]
+    let hooks = &context.hooks;
     for (member, input) in inputs.iter().enumerate() {
         if input.entry_type != RemTarEntryType::Regular || input.size_bytes == 0 {
             continue;
@@ -266,8 +271,7 @@ fn produce(
                         member,
                         event: Event::Error(error, Some(diagnostic)),
                     },
-                    #[cfg(test)]
-                    &hooks,
+                    &context,
                 );
                 return;
             }
@@ -303,17 +307,13 @@ fn produce(
                     member,
                     event: Event::Error(error, Some(diagnostic)),
                 },
-                #[cfg(test)]
-                &hooks,
+                &context,
             );
             return;
         }
         let mut remaining = input.size_bytes;
         loop {
-            let mut buffer = Buffer::new(
-                #[cfg(test)]
-                &hooks,
-            );
+            let mut buffer = Buffer::new(&context);
             let limit =
                 usize::try_from(remaining.min(READ_SIZE as u64)).expect("read buffer fits usize");
             #[cfg(test)]
@@ -345,8 +345,7 @@ fn produce(
                             member,
                             event: Event::EarlyEof,
                         },
-                        #[cfg(test)]
-                        &hooks,
+                        &context,
                     );
                     return;
                 }
@@ -360,8 +359,7 @@ fn produce(
                             member,
                             event: Event::Error(error, None),
                         },
-                        #[cfg(test)]
-                        &hooks,
+                        &context,
                     );
                     return;
                 }
@@ -376,8 +374,7 @@ fn produce(
                         member,
                         event: Event::Data(buffer),
                     },
-                    #[cfg(test)]
-                    &hooks,
+                    &context,
                 ) {
                     return;
                 }
@@ -389,8 +386,7 @@ fn produce(
                     member,
                     event: Event::Data(buffer),
                 },
-                #[cfg(test)]
-                &hooks,
+                &context,
             ) {
                 return;
             }
@@ -398,11 +394,9 @@ fn produce(
     }
 }
 
-fn send(
-    sender: &SyncSender<Packet>,
-    packet: Packet,
-    #[cfg(test)] hooks: &Option<std::sync::Arc<test_support::Hooks>>,
-) -> bool {
+fn send(sender: &SyncSender<Packet>, packet: Packet, _context: &PrefetchContext) -> bool {
+    #[cfg(test)]
+    let hooks = &_context.hooks;
     #[cfg(test)]
     let (member, data) = (packet.member, matches!(packet.event, Event::Data(_)));
     #[cfg(test)]
