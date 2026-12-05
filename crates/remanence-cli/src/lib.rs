@@ -28395,6 +28395,39 @@ tape_catalog_dir = "{0}/cache/tapes"
         }
     }
 
+    /// Refused producer creation must return through the production build's
+    /// cleanup path in both branches, without starting a thread or opening payloads.
+    #[test]
+    fn archive_build_read_ahead_start_failure_removes_temporary() {
+        use archive_prefetch::test_support::{with_hooks, Behavior, Hooks};
+        for encrypted in [false, true] {
+            let mut fixture = ArchiveBuildPinnedFixture::with_sizes(65536, &[0, 1]);
+            if encrypted {
+                let (_, primary, recovery, _) =
+                    write_test_recipient_files(fixture.temp.path(), "start-failure", 0x41);
+                fixture.args.recipients = vec![primary, recovery];
+            }
+            let hooks = Hooks::new(1, Behavior::StartError);
+            let error =
+                with_hooks(&hooks, || build_archive_object_file(&fixture.args)).unwrap_err();
+            assert_eq!(
+                error,
+                format!(
+                    "read-ahead failed: {}",
+                    io::Error::from_raw_os_error(libc::EAGAIN)
+                )
+            );
+            let state = hooks.state.lock().unwrap();
+            assert!(state.injected);
+            assert_eq!(state.opens, 0);
+            assert_eq!(state.enqueues, 0);
+            assert_eq!(state.buffers, 0);
+            assert!(!state.exited && !state.joined, "no producer was started");
+            drop(state);
+            assert_archive_build_unpublished(&fixture);
+        }
+    }
+
     #[test]
     fn archive_build_read_ahead_source_and_sink_failures_join() {
         use archive_prefetch::test_support::{with_hooks, Behavior, Hooks};

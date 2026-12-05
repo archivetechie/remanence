@@ -141,7 +141,17 @@ pub(super) fn run<T>(
         let hooks = test_support::current();
         #[cfg(test)]
         let producer_hooks = hooks.clone();
-        let producer = scope.spawn(move || {
+        let start = |work| {
+            #[cfg(test)]
+            if let Some(hooks) = &hooks {
+                if hooks.behavior == test_support::Behavior::StartError {
+                    hooks.state.lock().unwrap().injected = true;
+                    return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+                }
+            }
+            std::thread::Builder::new().spawn_scoped(scope, work)
+        };
+        let producer = start(move || {
             #[cfg(test)]
             let _exit = test_support::ProducerExit(producer_hooks.clone());
             produce(
@@ -150,7 +160,8 @@ pub(super) fn run<T>(
                 #[cfg(test)]
                 producer_hooks,
             );
-        });
+        })
+        .map_err(|error| format!("read-ahead failed: {error}"))?;
         let receiver = Rc::new(receiver);
         let mut readers: Vec<_> = inputs
             .iter()
@@ -446,6 +457,7 @@ pub(super) mod test_support {
         Panic,
         Disconnect,
         LengthChange,
+        StartError,
     }
 
     #[derive(Default, Debug)]
