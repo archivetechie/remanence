@@ -445,6 +445,7 @@ pub(super) mod test_support {
         Eof,
         Panic,
         Disconnect,
+        LengthChange,
     }
 
     #[derive(Default, Debug)]
@@ -467,6 +468,7 @@ pub(super) mod test_support {
         pub(crate) exited: bool,
         pub(crate) joined: bool,
         pub(crate) cancelled_send: bool,
+        pub(crate) lengths: Option<(u64, u64)>,
     }
 
     pub(crate) struct Hooks {
@@ -660,6 +662,18 @@ pub(super) mod test_support {
         });
         let _reset = Reset;
         body()
+    }
+
+    /// Change the file only after the actual sync and before the length check.
+    pub(crate) fn after_sync(path: &std::path::Path) {
+        if let Some(hooks) = current() {
+            if hooks.behavior == Behavior::LengthChange {
+                let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+                let original = file.metadata().unwrap().len();
+                file.set_len(original + 1).unwrap();
+                hooks.state.lock().unwrap().lengths = Some((original, original + 1));
+            }
+        }
     }
 
     /// Only the plaintext library-test writer is wrapped; production and the

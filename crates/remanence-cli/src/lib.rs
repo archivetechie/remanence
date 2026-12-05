@@ -14152,6 +14152,79 @@ struct ArchiveBuildInputFile {
     ingest_item_id: Option<String>,
 }
 
+/// Hash exactly the blocks accepted by the plaintext file sink. This describes
+/// bytes written, not a read-back verification; the synced file's length is
+/// checked before the existing publication path can rename it.
+struct ArchiveBuildHashingSink<S> {
+    inner: S,
+    hasher: Sha256,
+    hashed_bytes: u64,
+}
+
+impl<S> ArchiveBuildHashingSink<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            hashed_bytes: 0,
+        }
+    }
+}
+
+impl ArchiveBuildHashingSink<FileBlockSink> {
+    fn sync_all(&mut self) -> Result<(), remanence_library::TapeIoError> {
+        self.inner.sync_all()
+    }
+
+    fn checked_digest(&self, path: &Path) -> Result<[u8; 32], String> {
+        let length = fs::metadata(path)
+            .map_err(|error| format!("stat {}: {error}", path.display()))?
+            .len();
+        if length != self.hashed_bytes {
+            return Err(format!(
+                "object {} length {length} does not match hashed byte count {}",
+                path.display(),
+                self.hashed_bytes,
+            ));
+        }
+        Ok(finalize_sha256(self.hasher.clone()))
+    }
+}
+
+impl<S: remanence_library::BlockSink> remanence_library::BlockSink for ArchiveBuildHashingSink<S> {
+    fn write_block(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<remanence_library::WriteOutcome, remanence_library::TapeIoError> {
+        let outcome = self.inner.write_block(bytes)?;
+        self.hashed_bytes = self
+            .hashed_bytes
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| {
+                remanence_library::TapeIoError::new(
+                    remanence_library::TapeIoErrorKind::OperationFailed(
+                        "plaintext hashed byte count overflow".to_string(),
+                    ),
+                )
+            })?;
+        self.hasher.update(bytes);
+        Ok(outcome)
+    }
+
+    fn write_filemarks(
+        &mut self,
+        count: u32,
+    ) -> Result<remanence_library::WriteFilemarksOutcome, remanence_library::TapeIoError> {
+        self.inner.write_filemarks(count)
+    }
+
+    fn position(
+        &mut self,
+    ) -> Result<remanence_library::TapePosition, remanence_library::TapeIoError> {
+        self.inner.position()
+    }
+}
+
 fn build_archive_object_file(args: &ArchiveBuildArgs) -> Result<Value, String> {
     if args.map.is_some() {
         if args.scan_only {
@@ -14322,6 +14395,7 @@ fn build_archive_object_file(args: &ArchiveBuildArgs) -> Result<Value, String> {
                 stored_size_blocks: report.envelope.stored_size_blocks,
             })
         } else {
+            let mut sink = ArchiveBuildHashingSink::new(sink);
             let layout = archive_build_readers(&inputs, "write plaintext REM-OBJECT", |readers| {
                 let mut streams = archive_build_streams(&inputs, readers);
                 #[cfg(test)]
@@ -14330,7 +14404,9 @@ fn build_archive_object_file(args: &ArchiveBuildArgs) -> Result<Value, String> {
             })?;
             sink.sync_all()
                 .map_err(|error| format!("sync {}: {error}", temp_path.display()))?;
-            let stored_digest = sha256_file(&temp_path)?;
+            #[cfg(test)]
+            archive_prefetch::test_support::after_sync(&temp_path);
+            let stored_digest = sink.checked_digest(&temp_path)?;
             Ok(ArchiveBuildResult {
                 stored_size_bytes: layout.total_size_bytes,
                 stored_size_blocks: layout.projected_size_blocks,
@@ -28090,6 +28166,104 @@ tape_catalog_dir = "{0}/cache/tapes"
                 );
             }
         }
+    }
+
+    /// Compute the expected digest by independently reading the published object,
+    /// with no access to the production sink's digest or byte counter.
+    #[test]
+    fn archive_build_hash_on_write_matches_published_bytes() {
+        for chunk_size in [256 * 1024, 64 * 1024] {
+            let fixture = ArchiveBuildPinnedFixture::new(chunk_size);
+            let report = build_archive_object_file(&fixture.args).unwrap();
+            let bytes = fs::read(fixture.args.out.as_ref().unwrap()).unwrap();
+            let independent = Sha256::digest(&bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            assert_eq!(report["stored_digest"], independent);
+            assert_eq!(report["plaintext_digest"], independent);
+            fixture.assert_pins(&report);
+        }
+        let sizes: Vec<_> = (0..300).map(|i| [0, 1, 4095, 4096, 20000][i % 5]).collect();
+        let fixture = ArchiveBuildPinnedFixture::with_sizes(4096, &sizes);
+        let report = build_archive_object_file(&fixture.args).unwrap();
+        let bytes = fs::read(fixture.args.out.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            report["stored_digest"],
+            Sha256::digest(&bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        assert_eq!(report["stored_size_bytes"], bytes.len() as u64);
+    }
+
+    #[test]
+    fn archive_build_hash_on_write_length_mismatch_removes_temporary() {
+        use archive_prefetch::test_support::{with_hooks, Behavior, Hooks};
+        let fixture = ArchiveBuildPinnedFixture::with_sizes(65536, &[0, 1, 4096]);
+        let hooks = Hooks::new(1, Behavior::LengthChange);
+        let error = with_hooks(&hooks, || build_archive_object_file(&fixture.args)).unwrap_err();
+        hooks.assert_finished();
+        let (hashed, changed) = hooks.state.lock().unwrap().lengths.unwrap();
+        assert_eq!(changed, hashed + 1);
+        assert_eq!(
+            error,
+            format!(
+                "object {} length {changed} does not match hashed byte count {hashed}",
+                temporary_archive_output_path(fixture.args.out.as_ref().unwrap()).display()
+            )
+        );
+        assert_archive_build_unpublished(&fixture);
+    }
+
+    #[test]
+    fn archive_build_hashing_sink_counts_only_successful_blocks() {
+        use remanence_library::{
+            BlockSink, TapeIoError, TapePosition, VecBlockSink, WriteFilemarksOutcome, WriteOutcome,
+        };
+        struct RejectingSink {
+            inner: VecBlockSink,
+            reject: bool,
+        }
+        impl BlockSink for RejectingSink {
+            fn write_block(&mut self, bytes: &[u8]) -> Result<WriteOutcome, TapeIoError> {
+                if self.reject {
+                    return Err(TapeIoError::new(
+                        remanence_library::TapeIoErrorKind::OperationFailed(
+                            "test rejection".to_string(),
+                        ),
+                    ));
+                }
+                self.inner.write_block(bytes)
+            }
+            fn write_filemarks(
+                &mut self,
+                count: u32,
+            ) -> Result<WriteFilemarksOutcome, TapeIoError> {
+                self.inner.write_filemarks(count)
+            }
+            fn position(&mut self) -> Result<TapePosition, TapeIoError> {
+                self.inner.position()
+            }
+        }
+        let mut sink = ArchiveBuildHashingSink::new(RejectingSink {
+            inner: VecBlockSink::new(),
+            reject: false,
+        });
+        sink.write_block(b"accepted").unwrap();
+        assert_eq!(sink.hashed_bytes, 8);
+        let digest = finalize_sha256(sink.hasher.clone());
+        assert_eq!(digest, sha256_bytes(b"accepted"));
+        sink.inner.reject = true;
+        assert!(sink.write_block(b"rejected").is_err());
+        assert_eq!(sink.hashed_bytes, 8);
+        assert_eq!(finalize_sha256(sink.hasher.clone()), digest);
+        assert_eq!(sink.position().unwrap().lba, 1);
+        sink.write_filemarks(2).unwrap();
+        assert_eq!(sink.inner.inner.filemarks, vec![2]);
+        assert_eq!(sink.hashed_bytes, 8);
+        assert_eq!(finalize_sha256(sink.hasher), digest);
     }
 
     /// Failure fixtures must leave neither published outputs nor a temporary object.
