@@ -28025,6 +28025,151 @@ tape_catalog_dir = "{0}/cache/tapes"
         assert_eq!(fs::read(restore_dir.join("secret.txt")).unwrap(), payload);
     }
 
+    /// The mixed map fixture pins both framing boundaries and the whole read-ahead window.
+    struct ArchiveBuildPinnedFixture {
+        temp: tempfile::TempDir,
+        args: ArchiveBuildArgs,
+        payloads: Vec<Vec<u8>>,
+    }
+
+    impl ArchiveBuildPinnedFixture {
+        fn new(chunk_size: usize) -> Self {
+            Self::with_sizes(
+                chunk_size,
+                &[
+                    0,
+                    1,
+                    4 * 1024,
+                    255 * 1024,
+                    256 * 1024,
+                    256 * 1024 + 1,
+                    9 * 1024 * 1024 + 7,
+                    21 * 1024 * 1024 + 3,
+                    28 * 1024 * 1024 + 7,
+                ],
+            )
+        }
+
+        fn with_sizes(chunk_size: usize, sizes: &[usize]) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("source");
+            fs::create_dir(&root).unwrap();
+            let mut payloads = Vec::new();
+            let mut map = "archive_path\tsource_path\tsha256\tsize\tingest_item_id\n".to_string();
+            for (index, &size) in sizes.iter().enumerate() {
+                let name = format!("m{index:03}.bin");
+                let path = root.join(&name);
+                let payload: Vec<u8> = (0..size)
+                    .map(|offset| ((offset % 251 + index * 17) % 256) as u8)
+                    .collect();
+                fs::write(&path, &payload).unwrap();
+                map.push_str(&format!(
+                    "{name}\t{}\t{}\t{size}\tmember-{index:03}\n",
+                    path.display(),
+                    bytes_to_hex(&sha256_bytes(&payload))
+                ));
+                payloads.push(payload);
+            }
+            let map_path = temp.path().join("map.tsv");
+            fs::write(&map_path, map).unwrap();
+            let mut args =
+                default_map_archive_args(map_path, Some(root), temp.path().join("object.rem"));
+            args.chunk_size = chunk_size;
+            args.manifest_out = Some(temp.path().join("manifest.json"));
+            Self {
+                temp,
+                args,
+                payloads,
+            }
+        }
+
+        fn assert_pins(&self, report: &Value) {
+            let object = fs::read(self.args.out.as_ref().unwrap()).unwrap();
+            let manifest = fs::read(self.args.manifest_out.as_ref().unwrap()).unwrap();
+            let members: Vec<_> = report["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| file["file_sha256"].as_str().unwrap())
+                .collect();
+            // Captured from the unchanged production build at 96a1e573 (C0).
+            let (digest, size) = match self.args.chunk_size {
+                262144 => (
+                    "d515e2dd8d317c9aee4684299bcee1964157bfd685be4ecfcbb4d46aff70f19a",
+                    64225280u64,
+                ),
+                65536 => (
+                    "f7fc7a983ae53ad87b21802de4dfcddf081f8958dec649e9779319c06c440e80",
+                    62259200u64,
+                ),
+                other => panic!("no C0 pins for chunk size {other}"),
+            };
+            assert_eq!(bytes_to_hex(&sha256_bytes(&object)), digest);
+            assert_eq!(report["stored_digest"], digest);
+            assert_eq!(report["plaintext_digest"], digest);
+            assert_eq!(report["stored_size_bytes"], size);
+            assert_eq!(
+                members,
+                [
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                    "4a64a107f0cb32536e5bce6c98c393db21cca7f4ea187ba8c4dca8b51d4ea80a",
+                    "79cdc796015cc18164dea6021ee7e07e2338ca6c6f49dad74b3f46cd38802463",
+                    "4458f9ff185bdccdd17ec2e5118b710cc21d3f843e7cd1794e676784bb1ca175",
+                    "d0c3d88f8d6093532995624ba97a3b663384fbe0021cffa85388983602234b39",
+                    "bb5f2856562123cce42775f45229102921b9cd50cf78d034836a2a1cd9fbceb0",
+                    "db3f1db4b94acf196ef7f1b0584c6700fc20f0b5f91725a05e8d8c1473c3bb97",
+                    "d4f3565eef6db78bf1c6f901fee30344ed452021f765e80259bf87863da1bd46",
+                    "3873f25350ee28283b4a661f31661953f68939d3052b40bbc294e81bb8ae58c6",
+                ]
+            );
+            assert_eq!(
+                bytes_to_hex(&sha256_bytes(&manifest)),
+                "7accb17ab70cdbbe46919ea8a9956f60570e2869c72f095cdcb2333439e26094"
+            );
+            assert_eq!(
+                object.len() as u64,
+                report["stored_size_bytes"].as_u64().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn archive_build_c0_mixed_plaintext_pins() {
+        for chunk_size in [256 * 1024, 64 * 1024] {
+            let fixture = ArchiveBuildPinnedFixture::new(chunk_size);
+            let report = build_archive_object_file(&fixture.args).unwrap();
+            fixture.assert_pins(&report);
+        }
+    }
+
+    #[test]
+    fn archive_build_c0_mixed_encrypted_round_trip() {
+        for chunk_size in [256 * 1024, 64 * 1024] {
+            let mut fixture = ArchiveBuildPinnedFixture::new(chunk_size);
+            let (primary, public, recovery, _) =
+                write_test_recipient_files(fixture.temp.path(), "c0", 0x41);
+            fixture.args.recipients = vec![public, recovery];
+            let report = build_archive_object_file(&fixture.args).unwrap();
+            assert_eq!(report["representation"], "encrypted");
+            let mut source =
+                FileBlockSource::open(fixture.args.out.as_ref().unwrap(), chunk_size).unwrap();
+            let blocks = source.block_count();
+            let read = remanence_format::read_encrypted_rem_object(
+                &mut source,
+                chunk_size,
+                blocks,
+                &primary,
+            )
+            .unwrap();
+            for (index, payload) in fixture.payloads.iter().enumerate() {
+                assert_eq!(
+                    &read.object.entry(&format!("m{index:03}.bin")).unwrap().data,
+                    payload
+                );
+            }
+        }
+    }
+
     #[test]
     fn archive_build_map_is_byte_reproducible_with_pinned_ids() {
         let temp = tempfile::Builder::new()
