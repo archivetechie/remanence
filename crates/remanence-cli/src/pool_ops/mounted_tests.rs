@@ -42,7 +42,8 @@ impl SgTransport for Transport {
                 self.fail_allow = false;
                 return Err(ScsiError::TransportError {
                     status: 0,
-                    host_status: 3,
+                    // ALLOW host time-outs retry for up to 900 s (order 1); use another host error to fail ALLOW.
+                    host_status: 0x0007,
                     driver_status: 0,
                     info: 1,
                     sense: vec![],

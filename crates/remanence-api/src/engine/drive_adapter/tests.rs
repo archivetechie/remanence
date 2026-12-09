@@ -231,7 +231,8 @@ impl Transport {
             *fault = None;
             return Err(ScsiError::TransportError {
                 status: 0,
-                host_status: 3,
+                // ALLOW host time-outs retry for up to 900 s (order 1); use another host error to fail ALLOW.
+                host_status: if cdb[0] == 0x1e { 0x0007 } else { 3 },
                 driver_status: 0,
                 info: 1,
                 sense: vec![],
