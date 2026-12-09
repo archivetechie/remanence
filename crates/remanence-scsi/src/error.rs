@@ -2,6 +2,9 @@
 
 use thiserror::Error;
 
+/// Linux SG host-adapter status indicating that the command timed out.
+pub const SG_ERR_DID_TIME_OUT: u16 = 0x0003;
+
 /// Top-level error for all SCSI operations.
 #[derive(Debug, Error)]
 pub enum ScsiError {
@@ -102,4 +105,78 @@ pub enum ScsiError {
     /// about bytes coming back from the device.
     #[error("invalid argument: {0}")]
     InvalidInput(&'static str),
+}
+
+impl ScsiError {
+    /// Whether a transport completion reports a host-adapter timeout.
+    /// Target status, driver status, sense and info do not change this predicate.
+    /// Returns false on targets without Linux transport completions.
+    pub fn is_host_timeout(&self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::TransportError { host_status, .. } => *host_status == SG_ERR_DID_TIME_OUT,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a Linux transport completion can carry a host timeout.
+    #[test]
+    fn host_timeout_rejects_non_transport_errors() {
+        for error in [
+            ScsiError::Cancelled,
+            ScsiError::Truncated { got: 1, need: 2 },
+            ScsiError::InvalidResponse {
+                offset: 0,
+                detail: "test response",
+            },
+            ScsiError::HostCapacityRefused("test allocation"),
+            ScsiError::InvalidInput("test argument"),
+        ] {
+            assert!(!error.is_host_timeout(), "{error:?}");
+        }
+        #[cfg(target_os = "linux")]
+        for error in [
+            ScsiError::Io(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+            ScsiError::CheckCondition {
+                sense: vec![0x70, 0, 2],
+                bytes_transferred: 0,
+            },
+            ScsiError::UnexpectedStatus { status: 0x08 },
+        ] {
+            assert!(!error.is_host_timeout(), "{error:?}");
+        }
+    }
+
+    /// The host code alone decides, regardless of target status, sense or info.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_timeout_uses_only_the_did_time_out_host_code() {
+        assert_eq!(SG_ERR_DID_TIME_OUT, 0x0003);
+        for (status, sense, driver_status, info) in [
+            (0, Vec::new(), 0, 0),
+            (
+                0x02,
+                vec![0x70, 0, 2, 0, 0, 0, 0, 10, 0, 0, 0, 0, 4, 7],
+                8,
+                1,
+            ),
+            (0x08, vec![0xff], 0xffff, u32::MAX),
+        ] {
+            for host_status in [0x0003, 0, 0x0001] {
+                let error = ScsiError::TransportError {
+                    status,
+                    host_status,
+                    driver_status,
+                    info,
+                    sense: sense.clone(),
+                };
+                assert_eq!(error.is_host_timeout(), host_status == 0x0003, "{error:?}");
+            }
+        }
+    }
 }

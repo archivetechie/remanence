@@ -726,7 +726,7 @@ After the last bay, shutdown waits without a time limit for remaining changer
 motion and all closeout, drive-actor and finalization workers.
 The service manager's stop timeout (systemd `TimeoutStopSec`, for example) must
 cover `daemon.shutdown_close_deadline_secs` plus settlement of the longest single
-issued command (TapeIo permits 900 seconds and SPACE 3,600 seconds), plus
+issued command (TapeIo permits 3,600 seconds and SPACE 3,600 seconds), plus
 600 seconds for each uninterrupted ordinary bay wait, since ordinary
 reservation waits run sequentially. Outstanding changer UNLOAD/MOVE work adds
 its configured readiness waits and command timeouts. These are additive bounds,

@@ -5984,7 +5984,7 @@ mod measured_profile_tests {
         }
         // READ preparation flushes even when the response expires.
         model.position = 2;
-        model.set_timeout_for(TimeoutClass::TapeIo);
+        model.set_timeout_for(TimeoutClass::TapeStatus);
         assert_expiry(read(&mut model, false, 12));
         assert_eq!(model.position, 2);
         {
@@ -6005,6 +6005,7 @@ mod measured_profile_tests {
             .unwrap()
             .measured_timings
             .read_at_short_erased_end_ms = 60_000;
+        model.set_timeout_for(TimeoutClass::TapeIo);
         for _ in 0..2 {
             assert_sense(read(&mut model, false, 12), (3, 0x14, 0), Some(12), 0);
             assert_eq!(model.position, 2);
@@ -6047,7 +6048,7 @@ mod measured_profile_tests {
     fn measured_space_eod_sense_expiry_and_false_bop_lifetime() {
         for (class, expires) in [
             (TimeoutClass::Space, false),
-            (TimeoutClass::Positioning, true),
+            (TimeoutClass::TapeStatus, true),
         ] {
             let (world, mut model) = drive(DriveProfile::MeasuredHpLto6);
             lost_tape(&world);
@@ -6122,7 +6123,7 @@ mod measured_profile_tests {
             (1u64, TimeoutClass::Space, false),
             (3, TimeoutClass::Space, false),
             (u64::MAX >> 1, TimeoutClass::Space, false),
-            (3, TimeoutClass::TapeIo, true),
+            (3, TimeoutClass::TapeStatus, true),
         ] {
             let (world, mut model) = drive(DriveProfile::MeasuredHpLto6);
             lost_tape(&world);

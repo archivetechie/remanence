@@ -51,8 +51,8 @@ use remanence_scsi::ScsiError;
 /// thread the tape and seek to BOT, also minutes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeoutClass {
-    /// INQUIRY / VPD handshake commands. Sub-100 ms on real
-    /// hardware; we still allow 5 s for slow / loaded hosts.
+    /// INQUIRY / VPD handshake commands. 60 s matches the drive's
+    /// recommendation for commands that move no tape.
     Inquiry,
     /// READ ELEMENT STATUS. Roughly linear in element count;
     /// 60 s is comfortable for libraries up to a few hundred
@@ -72,30 +72,31 @@ pub enum TimeoutClass {
     /// load/unload plus tape positioning; LTO-9 LOAD can take
     /// several minutes from cold. 600 s.
     LoadUnload,
-    /// PREVENT / ALLOW MEDIUM REMOVAL. A config-only CDB the
-    /// firmware applies immediately. 5 s is generous.
+    /// PREVENT / ALLOW MEDIUM REMOVAL. 60 s matches the drive's
+    /// recommendation for commands that move no tape.
     PreventAllow,
-    /// Block-level READ / WRITE on a loaded tape (Layer 3a). 900 s
-    /// per CDB, matching the normal tape-driver timeout so drive-side
-    /// recovery and buffered destage are not aborted by the host.
+    /// Block-level READ / WRITE on a loaded tape (Layer 3a). 3,600 s
+    /// per CDB covers IBM LTO-9's recommended 2,340 s READ and 1,560 s
+    /// WRITE windows for drive recovery and buffered destage.
     TapeIo,
     /// WRITE FILEMARKS (forces sync to media unless IMMED is set;
-    /// rem doesn't set IMMED). 900 s for drive recovery and destage.
+    /// rem doesn't set IMMED). 3,600 s covers IBM LTO-9's recommended
+    /// 1,680 s window for drive recovery and destage.
     WriteFilemarks,
     /// LOCATE — moves the heads without reading or writing user
-    /// data. 300 s covers the LTO-9
-    /// worst case (~100 s BOT → EOT) plus retries.
+    /// data. 3,600 s covers IBM LTO-9's recommended 2,940 s window.
     Positioning,
     /// SPACE — relative motion or a search for end of data. 3,600 s.
     /// An LTO-6 took about 16 minutes to answer a SPACE that met a lost end-of-data mark.
     Space,
     /// REWIND — a full-tape return to BOT from arbitrary position.
-    /// 600 s.
+    /// 900 s leaves margin above the drive's recommended 600 s.
     Rewind,
-    /// MODE SELECT / MODE SENSE — config CDBs the drive applies
-    /// immediately. 5 s.
+    /// MODE SELECT / MODE SENSE — 60 s matches the drive's
+    /// recommendation for commands that move no tape.
     ModeConfig,
-    /// READ POSITION — short config read, sub-100 ms typical. 5 s.
+    /// READ POSITION — 60 s matches the drive's recommendation for
+    /// commands that move no tape.
     TapeStatus,
 }
 
@@ -104,19 +105,19 @@ impl TimeoutClass {
     /// [`LinuxSgTransport`] passes to `SG_IO`.
     pub fn duration_ms(self) -> u32 {
         match self {
-            Self::Inquiry => 5_000,
-            Self::PreventAllow => 5_000,
-            Self::ModeConfig => 5_000,
-            Self::TapeStatus => 5_000,
-            Self::TapeIo => 900_000,
+            Self::Inquiry => 60_000,
+            Self::PreventAllow => 60_000,
+            Self::ModeConfig => 60_000,
+            Self::TapeStatus => 60_000,
+            Self::TapeIo => 3_600_000,
             Self::ReadElementStatus => 60_000,
             Self::Move => 120_000,
-            Self::WriteFilemarks => 900_000,
-            Self::Positioning => 300_000,
+            Self::WriteFilemarks => 3_600_000,
+            Self::Positioning => 3_600_000,
             Self::Space => 3_600_000,
             Self::InitElementStatus => 600_000,
             Self::LoadUnload => 600_000,
-            Self::Rewind => 600_000,
+            Self::Rewind => 900_000,
         }
     }
 }
@@ -374,10 +375,9 @@ fn foreign_drive_allows_execute_in(cdb: &[u8], foreign_tapealert: bool) -> bool 
 pub struct LinuxSgTransport {
     file: std::fs::File,
     /// Per-CDB timeout in milliseconds (0 = kernel default). The
-    /// initial value is [`TimeoutClass::Inquiry`]'s window, which
-    /// covers `INQUIRY / VPD / RES` for small libraries; callers
-    /// should call [`SgTransport::set_timeout_for`] before each
-    /// slow op (MOVE / INIT / LOAD-UNLOAD).
+    /// opening default is 5 s before a class is set; callers should
+    /// call [`SgTransport::set_timeout_for`] before each command
+    /// to apply its class's window.
     timeout_ms: u32,
     trace: Option<Arc<crate::command_trace::Recorder>>,
     device_index: u64,
@@ -776,7 +776,7 @@ mod tests {
             assert_eq!(start["dir"], dir);
             assert_eq!(start["cdb"], "120000002400");
             assert_eq!(start["requested_bytes"], if dir == "none" { 0 } else { 36 });
-            assert_eq!(start["timeout_ms"], 900_000);
+            assert_eq!(start["timeout_ms"], 3_600_000);
             assert!(start["mono_ns"].as_u64().unwrap() <= done["mono_ns"].as_u64().unwrap());
             assert_eq!(done["outcome"], "Io");
             assert_eq!(done["opcode"], 0x12);
@@ -1297,13 +1297,13 @@ mod tests {
             trace: None,
             device_index: 0,
         };
-        assert_eq!(t.timeout_ms, 5_000);
+        assert_eq!(t.timeout_ms, 60_000);
         t.set_timeout_for(TimeoutClass::Move);
         assert_eq!(t.timeout_ms, 120_000);
         t.set_timeout_for(TimeoutClass::LoadUnload);
         assert_eq!(t.timeout_ms, 600_000);
         t.set_timeout_for(TimeoutClass::PreventAllow);
-        assert_eq!(t.timeout_ms, 5_000);
+        assert_eq!(t.timeout_ms, 60_000);
         t.set_timeout_for(TimeoutClass::Space);
         assert_eq!(t.timeout_ms, 3_600_000);
     }
@@ -1413,12 +1413,12 @@ mod tests {
     fn new_timeout_class_variants_have_documented_durations() {
         // Layer 3a's new timeout classes — pin the numeric mapping
         // so any accidental change to `duration_ms()` shows up here.
-        assert_eq!(TimeoutClass::TapeIo.duration_ms(), 900_000);
-        assert_eq!(TimeoutClass::WriteFilemarks.duration_ms(), 900_000);
-        assert_eq!(TimeoutClass::Positioning.duration_ms(), 300_000);
+        assert_eq!(TimeoutClass::TapeIo.duration_ms(), 3_600_000);
+        assert_eq!(TimeoutClass::WriteFilemarks.duration_ms(), 3_600_000);
+        assert_eq!(TimeoutClass::Positioning.duration_ms(), 3_600_000);
         assert_eq!(TimeoutClass::Space.duration_ms(), 3_600_000);
-        assert_eq!(TimeoutClass::Rewind.duration_ms(), 600_000);
-        assert_eq!(TimeoutClass::ModeConfig.duration_ms(), 5_000);
-        assert_eq!(TimeoutClass::TapeStatus.duration_ms(), 5_000);
+        assert_eq!(TimeoutClass::Rewind.duration_ms(), 900_000);
+        assert_eq!(TimeoutClass::ModeConfig.duration_ms(), 60_000);
+        assert_eq!(TimeoutClass::TapeStatus.duration_ms(), 60_000);
     }
 }

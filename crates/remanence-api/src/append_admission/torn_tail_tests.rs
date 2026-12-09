@@ -194,6 +194,13 @@ fn observe(case: &str) -> Observation {
                 .unwrap()
                 .measured_timings
                 .read_at_short_erased_end_ms = 890_000;
+        } else {
+            world
+                .drive_states
+                .get_mut(&BAY)
+                .unwrap()
+                .measured_timings
+                .read_at_short_erased_end_ms = 3_700_000;
         }
     }
     let world = Arc::new(Mutex::new(world));

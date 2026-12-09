@@ -194,7 +194,7 @@ impl VerificationContext {
     }
 
     /// Check immediately before each CDB, including commands inside raw adapters.
-    /// An in-flight command can wait for its timeout: READ 900 seconds (TapeIo),
+    /// An in-flight command can wait for its timeout: READ 3,600 seconds (TapeIo),
     /// SPACE 3,600 seconds (Space), the longest single-command timeout.
     pub fn check_cancelled(&self) -> Result<(), ScsiError> {
         self.notify();

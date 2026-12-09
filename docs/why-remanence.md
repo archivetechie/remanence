@@ -162,10 +162,10 @@ Tape operations take very different times. A changer move on a busy chassis
 can take 8 to 20 seconds, and initializing the element status of a large
 library can take minutes.
 
-Remanence gives each SCSI command a timeout for its class: 5 s for INQUIRY and
-other short status commands, 60 s for READ ELEMENT STATUS, 120 s for MOVE
-MEDIUM, 300 s for LOCATE, 3,600 s for SPACE, 600 s for LOAD and UNLOAD, INITIALIZE ELEMENT
-STATUS and REWIND, and 900 s for tape reads and writes and WRITE FILEMARKS. The
+Remanence gives each SCSI command a timeout for its class: 60 s for INQUIRY and
+other short status commands and READ ELEMENT STATUS, 120 s for MOVE MEDIUM,
+3,600 s for LOCATE, SPACE, tape reads and writes and WRITE FILEMARKS, 900 s for
+REWIND, and 600 s for LOAD, UNLOAD and INITIALIZE ELEMENT STATUS. The
 class is set on the transport before each command is sent. A command that does
 time out is classified as completion-unknown (section 5).
 

@@ -3097,7 +3097,7 @@ fn pipelined_hot_loop_reasserts_tape_io_after_each_tripwire() {
             (0x34, TimeoutClass::TapeStatus),
         ]
     );
-    assert_eq!(TimeoutClass::TapeIo.duration_ms(), 900_000);
+    assert_eq!(TimeoutClass::TapeIo.duration_ms(), 3_600_000);
     assert_eq!(drive.pipelined_write_diagnostics().good_commands, 2);
 }
 
@@ -4263,7 +4263,7 @@ fn reset_and_nexus_loss_unit_attention_use_state_invalidating_class() {
         .expect("timeout log")
         .iter()
         .any(|(cdb, timeout)| cdb[0] == 0x10 && *timeout == TimeoutClass::WriteFilemarks));
-    assert_eq!(TimeoutClass::WriteFilemarks.duration_ms(), 900_000);
+    assert_eq!(TimeoutClass::WriteFilemarks.duration_ms(), 3_600_000);
 }
 
 #[test]
@@ -8144,8 +8144,8 @@ fn timeout_class_durations_match_operational_reality() {
     // window for the slow ops surfaces as a test failure
     // rather than as a real-hardware timeout in production.
     use crate::transport::TimeoutClass;
-    assert_eq!(TimeoutClass::Inquiry.duration_ms(), 5_000);
-    assert_eq!(TimeoutClass::PreventAllow.duration_ms(), 5_000);
+    assert_eq!(TimeoutClass::Inquiry.duration_ms(), 60_000);
+    assert_eq!(TimeoutClass::PreventAllow.duration_ms(), 60_000);
     assert_eq!(TimeoutClass::ReadElementStatus.duration_ms(), 60_000);
     // MSL3040 MOVE is 8-20s in practice; window must allow
     // ~6× the typical so retries don't get torn down.
@@ -8784,4 +8784,290 @@ fn inventory_bytes(library: &Library) -> Vec<u8> {
     let bytes = ((out.len() - 8) as u32).to_be_bytes();
     out[5..8].copy_from_slice(&bytes[1..]);
     out
+}
+
+/// Drive removal scripts exercise the public release routes without a real device.
+#[cfg(target_os = "linux")]
+mod removal_wait_tests {
+    use super::*;
+
+    #[derive(Clone)]
+    enum Reply {
+        Good,
+        Check(Vec<u8>),
+        HostTimeout,
+    }
+
+    impl Reply {
+        fn result(&self, attempt: usize) -> Result<(), ScsiError> {
+            match self {
+                Self::Good => Ok(()),
+                Self::Check(sense) => Err(ScsiError::CheckCondition {
+                    sense: sense.clone(),
+                    bytes_transferred: 0,
+                }),
+                Self::HostTimeout => Err(ScsiError::TransportError {
+                    status: 0x02,
+                    host_status: 0x0003,
+                    driver_status: 0x08,
+                    // Distinguish each attempt so returning an earlier error fails.
+                    info: u32::try_from(attempt).unwrap(),
+                    sense: Vec::new(),
+                }),
+            }
+        }
+    }
+
+    /// Identity reads use FixtureTransport; only no-data answers are scripted here.
+    struct RemovalTransport {
+        identity: FixtureTransport,
+        replies: Arc<Mutex<VecDeque<Reply>>>,
+        commands: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl SgTransport for RemovalTransport {
+        fn execute_in(&mut self, cdb: &[u8], buf: &mut [u8]) -> Result<TransferOutcome, ScsiError> {
+            self.identity.execute_in(cdb, buf)
+        }
+
+        fn execute_none(&mut self, cdb: &[u8]) -> Result<(), ScsiError> {
+            let attempt = {
+                let mut commands = self.commands.lock().unwrap();
+                commands.push(cdb.to_vec());
+                commands.len()
+            };
+            let reply = {
+                let mut replies = self.replies.lock().unwrap();
+                // Keep the final answer forever, including on Drop after a failure.
+                if replies.len() > 1 {
+                    replies.pop_front().unwrap()
+                } else {
+                    replies.front().cloned().unwrap_or(Reply::Good)
+                }
+            };
+            reply.result(attempt)
+        }
+
+        fn execute_out(&mut self, cdb: &[u8], buf: &[u8]) -> Result<TransferOutcome, ScsiError> {
+            self.identity.execute_out(cdb, buf)
+        }
+
+        fn set_timeout_for(&mut self, class: TimeoutClass) {
+            self.identity.set_timeout_for(class);
+        }
+    }
+
+    fn open(
+        replies: impl IntoIterator<Item = Reply>,
+    ) -> (
+        DriveHandle,
+        Arc<Mutex<VecDeque<Reply>>>,
+        Arc<Mutex<Vec<Vec<u8>>>>,
+    ) {
+        let replies = Arc::new(Mutex::new(replies.into_iter().collect()));
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let transport = RemovalTransport {
+            identity: FixtureTransport::new()
+                .with_responses([lto9_inquiry(), vpd80_response("DRV_REMOVAL_WAIT")]),
+            replies: Arc::clone(&replies),
+            commands: Arc::clone(&commands),
+        };
+        let drive = DriveHandle::open_standalone_with_transport(
+            Path::new("/virtual/removal-wait"),
+            Box::new(transport),
+            &StaticAllowlist::new(["DRV_REMOVAL_WAIT"]),
+        )
+        .unwrap();
+        (drive, replies, commands)
+    }
+
+    fn busy() -> Reply {
+        Reply::Check(current_sense(2, 0, 4, 7))
+    }
+
+    fn set_replies(replies: &Mutex<VecDeque<Reply>>, next: impl IntoIterator<Item = Reply>) {
+        *replies.lock().unwrap() = next.into_iter().collect();
+    }
+
+    fn attempts(commands: &Mutex<Vec<Vec<u8>>>) -> usize {
+        commands.lock().unwrap().len()
+    }
+
+    /// Retry attempts preserve the existing per-command audit pairs.
+    #[test]
+    fn allow_waits_for_a_busy_drive_and_audits_each_attempt() {
+        let (mut drive, _, commands) = open([busy(), busy(), Reply::Good]);
+        let audit = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&audit);
+        drive.set_audit_hook(move |event| match event {
+            AuditEvent::Started {
+                operation: AuditOp::AllowRemoval,
+                ..
+            } => {
+                captured.lock().unwrap().push(true);
+            }
+            AuditEvent::Finished {
+                operation: AuditOp::AllowRemoval,
+                ..
+            } => {
+                captured.lock().unwrap().push(false);
+            }
+            _ => {}
+        });
+        let result = drive.allow_medium_removal();
+        assert_eq!(attempts(&commands), 3);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            *commands.lock().unwrap(),
+            vec![remanence_scsi::prevent_allow::build_cdb(false).to_vec(); 3]
+        );
+        assert_eq!(
+            *audit.lock().unwrap(),
+            vec![true, false, true, false, true, false]
+        );
+    }
+
+    /// Expiry returns the final transport error, including its unchanged classification.
+    #[test]
+    fn allow_timeout_returns_the_last_attempt_error_unchanged() {
+        let (mut drive, _, commands) = open([Reply::HostTimeout]);
+        let result = drive.allow_medium_removal();
+        let count = attempts(&commands);
+        assert!(count > 1, "attempts={count}");
+        let error = result.unwrap_err();
+        let expected = Reply::HostTimeout.result(count).unwrap_err();
+        assert_eq!(
+            format!("{:?}", error.kind),
+            format!("{:?}", crate::DriveOpErrorKind::ScsiError(expected))
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "SCSI error on drive: {}",
+                Reply::HostTimeout.result(count).unwrap_err()
+            )
+        );
+
+        // PREVENT supplies today's one-attempt classification for the same completion.
+        let (mut reference, replies, reference_commands) = open([Reply::HostTimeout]);
+        let reference_result = reference.prevent_medium_removal();
+        assert_eq!(attempts(&reference_commands), 1);
+        let reference_error = reference_result.unwrap_err();
+        set_replies(&replies, [Reply::Good]);
+        assert_eq!(error.outcome(), reference_error.outcome());
+    }
+
+    /// Ordinary refusal, no medium, a different qualifier and deferred busy sense stop now.
+    #[test]
+    fn allow_non_retryable_errors_return_after_one_attempt() {
+        let mut deferred = current_sense(2, 0, 4, 7);
+        deferred[0] = 0x71;
+        for sense in [
+            current_sense(5, 0, 0x24, 0),
+            current_sense(2, 0, 0x3a, 0),
+            current_sense(0x0b, 0, 0x4e, 1),
+            deferred,
+        ] {
+            let reply = Reply::Check(sense.clone());
+            let (mut drive, _, commands) = open([reply.clone()]);
+            let result = drive.allow_medium_removal();
+            assert_eq!(attempts(&commands), 1, "sense={sense:02x?}");
+            let error = result.unwrap_err();
+            let expected = reply.result(1).unwrap_err();
+            assert_eq!(
+                format!("{:?}", error.kind),
+                format!("{:?}", crate::DriveOpErrorKind::ScsiError(expected))
+            );
+            assert_eq!(
+                error.completion_evidence().sense.as_deref(),
+                Some(sense.as_slice())
+            );
+            assert_eq!(
+                error.outcome().completion,
+                if sense[0] == 0x71 {
+                    crate::outcome::Completion::Unknown
+                } else {
+                    crate::outcome::Completion::Known
+                }
+            );
+        }
+    }
+
+    /// PREVENT never enters the release wait, even for current busy sense.
+    #[test]
+    fn prevent_busy_returns_after_one_attempt() {
+        let (mut drive, replies, commands) = open([busy()]);
+        let result = drive.prevent_medium_removal();
+        assert_eq!(attempts(&commands), 1);
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.completion_evidence().sense,
+            Some(current_sense(2, 0, 4, 7))
+        );
+        assert_eq!(
+            *commands.lock().unwrap(),
+            vec![remanence_scsi::prevent_allow::build_cdb(true).to_vec()]
+        );
+        set_replies(&replies, [Reply::Good]);
+    }
+
+    /// Only one exhausted wait is spent until a successful ALLOW clears it.
+    #[test]
+    fn exhausted_release_wait_is_not_repeated_and_success_rearms_it() {
+        let (mut drive, replies, commands) = open([Reply::Good]);
+        let result = drive.prevent_medium_removal();
+        assert_eq!(attempts(&commands), 1);
+        assert!(result.is_ok());
+        set_replies(&replies, [busy()]);
+        let before = attempts(&commands);
+        let result = drive.release_medium_removal_guard();
+        let first = attempts(&commands) - before;
+        assert!(first > 1, "attempts={first}");
+        let first_error = result.unwrap_err();
+
+        let before = attempts(&commands);
+        let result = drive.release_medium_removal_guard();
+        assert_eq!(
+            attempts(&commands) - before,
+            1,
+            "second release must not wait"
+        );
+        let error = result.unwrap_err();
+        assert_eq!(error.to_string(), first_error.to_string());
+        assert_eq!(error.outcome(), first_error.outcome());
+
+        set_replies(&replies, [Reply::Good]);
+        let before = attempts(&commands);
+        let result = drive.release_medium_removal_guard();
+        assert_eq!(attempts(&commands) - before, 1);
+        assert!(result.is_ok(), "{result:?}");
+
+        set_replies(&replies, [busy(), Reply::Good]);
+        let before = attempts(&commands);
+        let result = drive.allow_medium_removal();
+        assert_eq!(attempts(&commands) - before, 2);
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// Every allowed ASC/ASCQ pattern retries; the full qualifier ranges are intentional.
+    #[test]
+    fn allow_retries_current_operation_in_progress_sense_patterns() {
+        for (key, asc, ascq) in [
+            (2, 4, 0),
+            (2, 4, 0xff),
+            (0x0b, 0x4e, 0),
+            (0x0b, 0x4b, 0),
+            (0x0b, 0x4b, 0xff),
+        ] {
+            let (mut drive, _, commands) =
+                open([Reply::Check(current_sense(key, 0, asc, ascq)), Reply::Good]);
+            let result = drive.allow_medium_removal();
+            assert_eq!(
+                attempts(&commands),
+                2,
+                "sense={key:02x}/{asc:02x}/{ascq:02x}"
+            );
+            assert!(result.is_ok(), "{result:?}");
+        }
+    }
 }

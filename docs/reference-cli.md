@@ -1898,7 +1898,7 @@ updates publish at most once every five seconds. For a running verification,
 `rem op cancel` returns at once with cancellation requested; verification keeps
 running until its next cancellation check. Once it is reading the tape, it checks
 before each command, so a command already sent settles first: a READ can take up
-to 900 seconds and a SPACE up to 3,600 seconds. Earlier mount and load steps finish
+to 3,600 seconds and a SPACE up to 3,600 seconds. Earlier mount and load steps finish
 their phase first. The catalog records the verdict state and the terminal edition
 digest when available, and `rem catalog tapes` shows them.
 

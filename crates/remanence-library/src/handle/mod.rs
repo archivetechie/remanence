@@ -33,7 +33,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use remanence_scsi::{
     initialize_element_status as init_cdb, inquiry, move_medium as move_medium_cdb, vpd,
@@ -1569,6 +1569,7 @@ impl LibraryHandle {
             expected_position: None,
             position_generation: 0,
             removal_guard: None,
+            removal_wait_exhausted: false,
             bytes_since_position_check: 0,
             position_check_bytes: tape_io.position_check_bytes,
             staging_ring_buffers: tape_io.staging_ring_buffers,
@@ -2218,6 +2219,8 @@ pub struct DriveHandle {
     append_admission: Option<(tape_io::AppendProof, u64, std::sync::Weak<()>)>,
     /// Owned release obligation, discharged before this handle closes.
     removal_guard: Option<MediumRemovalGuard>,
+    /// An exhausted ALLOW wait is not repeated until an ALLOW succeeds.
+    removal_wait_exhausted: bool,
     /// Bytes advanced since the last tripwire READ POSITION.
     bytes_since_position_check: u64,
     /// Tripwire cadence for arithmetic cursor checks. Zero disables
@@ -2251,6 +2254,18 @@ pub struct DriveHandle {
 /// Owned PREVENT obligation. DriveHandle releases it in Drop while its
 /// transport and audit hook are alive; mounted release uses the same path.
 struct MediumRemovalGuard;
+
+/// Pause between ALLOW attempts while the drive is still busy.
+#[cfg(not(test))]
+const REMOVAL_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const REMOVAL_RETRY_INTERVAL: Duration = Duration::from_millis(1);
+
+/// One release wait budget per handle until a successful ALLOW clears it.
+#[cfg(not(test))]
+const REMOVAL_WAIT_BUDGET: Duration = Duration::from_secs(900);
+#[cfg(test)]
+const REMOVAL_WAIT_BUDGET: Duration = Duration::from_millis(200);
 
 impl Drop for DriveHandle {
     fn drop(&mut self) {
@@ -2478,6 +2493,7 @@ impl DriveHandle {
             expected_position: None,
             position_generation: 0,
             removal_guard: None,
+            removal_wait_exhausted: false,
             bytes_since_position_check: 0,
             position_check_bytes: tape_io.position_check_bytes,
             staging_ring_buffers: tape_io.staging_ring_buffers,
@@ -2586,7 +2602,45 @@ impl DriveHandle {
         } else {
             AuditOp::AllowRemoval
         };
-        self.issue_drive_control(&cdb, op, TimeoutClass::TapeStatus)
+        let started = Instant::now();
+        loop {
+            match self.issue_drive_control(&cdb, op, TimeoutClass::TapeStatus) {
+                Ok(()) => {
+                    if !prevent {
+                        self.removal_wait_exhausted = false;
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    if prevent || self.removal_wait_exhausted {
+                        return Err(error);
+                    }
+                    let remaining = REMOVAL_WAIT_BUDGET.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        self.removal_wait_exhausted = true;
+                        return Err(error);
+                    }
+                    if !(matches!(&error.kind, crate::DriveOpErrorKind::ScsiError(e) if e.is_host_timeout())
+                        || error
+                            .completion_evidence()
+                            .current_sense()
+                            .is_some_and(|s| {
+                                matches!(
+                                    (s.key, s.asc, s.ascq),
+                                    (0x02, 0x04, _) | (0x0b, 0x4e, 0x00) | (0x0b, 0x4b, _)
+                                )
+                            }))
+                    {
+                        return Err(error);
+                    }
+                    std::thread::sleep(REMOVAL_RETRY_INTERVAL.min(remaining));
+                    if started.elapsed() >= REMOVAL_WAIT_BUDGET {
+                        self.removal_wait_exhausted = true;
+                        return Err(error);
+                    }
+                }
+            }
+        }
     }
 
     /// Snapshot of the drive's metadata at the time of open.

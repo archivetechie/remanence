@@ -876,6 +876,14 @@ fn assert_measured_refusal(
 fn measured_post_erase_put_timeout_refuses_twice() {
     let f = repaired_fixture();
     let world = measured_repaired(&f);
+    world
+        .lock()
+        .unwrap()
+        .drive_states
+        .get_mut(&BAY)
+        .unwrap()
+        .measured_timings
+        .read_at_short_erased_end_ms = 3_700_000;
     let path = f.root.join("fresh-measured-timeout.bin");
     std::fs::write(&path, b"fresh measured timeout request\n").unwrap();
     for _ in 0..2 {
@@ -883,6 +891,17 @@ fn measured_post_erase_put_timeout_refuses_twice() {
         let output = command(&f.root, &world, &["put", path.to_str().unwrap()], None);
         assert_measured_refusal(&f, &world, &output, true);
     }
+}
+
+/// The measured 923 s READ now returns current medium-error sense inside TapeIo.
+#[test]
+fn measured_post_erase_default_read_returns_in_limit_sense() {
+    let f = repaired_fixture();
+    let world = measured_repaired(&f);
+    let path = f.root.join("fresh-measured-default.bin");
+    std::fs::write(&path, b"fresh measured default request\n").unwrap();
+    let output = command(&f.root, &world, &["put", path.to_str().unwrap()], None);
+    assert_measured_refusal(&f, &world, &output, false);
 }
 
 #[test]
