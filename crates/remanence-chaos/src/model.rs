@@ -6814,6 +6814,7 @@ mod measured_profile_tests {
             .torn_read_bytes = Some(91_484);
         let mut bytes = vec![0xa5; 262_144];
         for _ in 0..2 {
+            bytes.fill(0xa5);
             locate(&mut model, 5);
             let err = read_requested(&mut model, false, 262_144, &mut bytes).unwrap_err();
             assert_sense(err, (3, 0x11, 0), Some(170_660), 91_484);
@@ -7277,8 +7278,10 @@ mod measured_profile_tests {
                 assert_sense(read(&mut model, false, 4), (3, 0x15, 2), None, 0);
                 match fault {
                     RewriteFault::CutInsideStretch { .. } => {
-                        locate(&mut model, REPAIR_C - 5);
-                        read_record(&mut model, &original[(REPAIR_C - 5) as usize]);
+                        locate(&mut model, 0);
+                        for record in &original[..=(REPAIR_C - 5) as usize] {
+                            read_record(&mut model, record);
+                        }
                         for at in REPAIR_C - 4..REPAIR_C {
                             locate(&mut model, at);
                             assert_sense(read(&mut model, false, 4), (3, 0x11, 0), None, 0);
@@ -7297,6 +7300,87 @@ mod measured_profile_tests {
                     assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
                 } else {
                     read_torn_end(&mut model, profile);
+                }
+            }
+        }
+    }
+
+    /// Rewrite cuts retain or discard a real tail, with matching durable byte counts.
+    #[test]
+    fn rewrite_four_cuts_with_records_after_the_rewrite_point() {
+        for profile in [DriveProfile::MeasuredHpLto6, DriveProfile::Generic] {
+            for fault in [
+                RewriteFault::CutBeforeWrite,
+                RewriteFault::CutInsideStretch { damaged: 3 },
+                RewriteFault::CutAfterStretch,
+                RewriteFault::CutAfterBoth,
+            ] {
+                let (world, mut model) = repair_drive(profile);
+                let (original, written_bytes) = {
+                    let mut world = world.lock().unwrap();
+                    let tape = world.tapes.get_mut(TAPE).unwrap();
+                    tape.records
+                        .extend([Record::Block(vec![0xe1; 4]), Record::Block(vec![0xe2; 4])]);
+                    recompute_written_bytes(tape);
+                    (tape.records.clone(), tape.written_bytes)
+                };
+                arm_rewrite(&world, fault);
+                assert_expiry(rewrite(&mut model).unwrap_err());
+                {
+                    let world = world.lock().unwrap();
+                    let tape = &world.tapes[TAPE];
+                    match fault {
+                        RewriteFault::CutBeforeWrite => {
+                            assert_eq!(tape.records, original);
+                            assert_eq!(tape.written_bytes, written_bytes);
+                        }
+                        RewriteFault::CutInsideStretch { .. } | RewriteFault::CutAfterStretch => {
+                            assert_eq!(tape.records, original[..REPAIR_C as usize]);
+                            assert_eq!(tape.missing_eod_sense, Some((3, 0x14, 0)));
+                        }
+                        RewriteFault::CutAfterBoth => {
+                            assert_eq!(tape.records.len(), REPAIR_C as usize);
+                            assert_eq!(tape.records.last(), Some(&Record::Filemark));
+                            assert_eq!(
+                                tape.records[..(REPAIR_C - 1) as usize],
+                                original[..(REPAIR_C - 1) as usize]
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                    assert_eq!(tape.durable_frontier, tape.records.len());
+                    let data_bytes: u64 = tape
+                        .records
+                        .iter()
+                        .map(|record| match record {
+                            Record::Block(bytes) => bytes.len() as u64,
+                            Record::ZeroBlock(len) => u64::from(*len),
+                            Record::Filemark => 0,
+                        })
+                        .sum();
+                    assert_eq!(tape.written_bytes, data_bytes);
+                }
+                if profile == DriveProfile::Generic {
+                    assert_sense(
+                        none(&mut model, &[0; 6]).unwrap_err(),
+                        (6, 0x29, 0),
+                        None,
+                        0,
+                    );
+                }
+                none(&mut model, &[0; 6]).unwrap();
+                locate(&mut model, REPAIR_C);
+                match fault {
+                    RewriteFault::CutBeforeWrite => {
+                        read_record(&mut model, &original[REPAIR_C as usize]);
+                    }
+                    RewriteFault::CutInsideStretch { .. } | RewriteFault::CutAfterStretch => {
+                        read_torn_end(&mut model, profile);
+                    }
+                    RewriteFault::CutAfterBoth => {
+                        assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
+                    }
+                    _ => unreachable!(),
                 }
             }
         }
@@ -7730,17 +7814,46 @@ mod measured_profile_tests {
             assert!(locked.tapes[TAPE].unreadable_records.is_empty());
         }
         let original = world.lock().unwrap().tapes[TAPE].records.clone();
+        let mut bytes = vec![0xa5; 262_144];
+        locate(&mut model, REPAIR_C);
+        assert_sense(
+            read_requested(&mut model, false, 262_144, &mut bytes).unwrap_err(),
+            (3, 0x14, 0),
+            None,
+            0,
+        );
+        assert!(bytes.iter().all(|&b| b == 0xa5));
+        assert_eq!(model.position, u64::from(REPAIR_C));
+        assert_sense(read(&mut model, false, 4), (3, 0x15, 2), None, 0);
+        locate(&mut model, REPAIR_C);
+        assert_sense(
+            read_requested(&mut model, false, 262_144, &mut bytes).unwrap_err(),
+            (3, 0x14, 0),
+            None,
+            0,
+        );
+        locate(&mut model, REPAIR_C);
+        model.set_timeout_for(TimeoutClass::TapeStatus);
+        assert_sense(
+            read_requested(&mut model, false, 262_144, &mut bytes).unwrap_err(),
+            (3, 0x14, 0),
+            None,
+            0,
+        );
+        model.set_timeout_for(TimeoutClass::Inquiry);
         rewrite(&mut model).unwrap();
         assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
         locate(&mut model, REPAIR_C - 11);
         for record in &original[(REPAIR_C - 11) as usize..] {
             read_record(&mut model, record);
         }
+        assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
         none(&mut model, &[1, 0, 0, 0, 0, 0]).unwrap();
         locate(&mut model, REPAIR_C - 11);
         for record in &original[(REPAIR_C - 11) as usize..] {
             read_record(&mut model, record);
         }
+        assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
         none(&mut model, &[0x1b, 0, 0, 0, 0, 0]).unwrap();
         none(&mut model, &[0x1b, 0, 0, 0, 1, 0]).unwrap();
         none(&mut model, &[0; 6]).unwrap();
@@ -7768,5 +7881,25 @@ mod measured_profile_tests {
         assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
         model.set_timeout_for(TimeoutClass::PreventAllow);
         none(&mut model, &[0x1e, 0, 0, 0, 0, 0]).unwrap();
+    }
+
+    /// A default Generic rewrite survives a cut before any intervening motion.
+    #[test]
+    fn generic_default_rewrite_power_cut_before_motion() {
+        let (world, mut model) = repair_drive(DriveProfile::Generic);
+        rewrite(&mut model).unwrap();
+        world
+            .lock()
+            .unwrap()
+            .power_cut(BAY, REPAIR_C as usize)
+            .unwrap();
+        assert_sense(
+            none(&mut model, &[0; 6]).unwrap_err(),
+            (6, 0x29, 0),
+            None,
+            0,
+        );
+        locate(&mut model, REPAIR_C);
+        assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
     }
 }
