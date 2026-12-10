@@ -1563,20 +1563,63 @@ mod recovery_permit_tests {
     /// D: installer refusals retain append authority; successful installs replace recovery authority.
     #[test]
     fn d_installer_checks_and_replaces() {
-        let fixture = seeded_fixture(1)
-            .with_responses([rp_long_response(0x04, 0, 0), rp_long_response(0, 0, 0)]);
+        /// Compare the entire installed proof and watermark, plus the session's identity.
+        fn assert_kept_admission(
+            drive: &DriveHandle,
+            saved: &Option<(super::super::AppendProof, u64, std::sync::Weak<()>)>,
+        ) {
+            match (saved, &drive.append_admission) {
+                (Some((before, watermark, session)), Some((after, current_watermark, current))) => {
+                    assert_eq!(after.position_proved, before.position_proved);
+                    assert_eq!(after.tape_uuid, before.tape_uuid);
+                    assert_eq!(after.partition, before.partition);
+                    assert_eq!(after.lba, before.lba);
+                    assert_eq!(after.identity_generation, before.identity_generation);
+                    assert_eq!(current_watermark, watermark);
+                    assert!(current.ptr_eq(session));
+                }
+                (None, None) => {}
+                _ => panic!("installer refusal changed the installed append admission"),
+            }
+        }
+
+        let fixture = seeded_fixture(1).with_responses([
+            rp_long_response(0x04, 0, 0),
+            rp_long_response(0, 0, 0),
+            rp_long_response(0x04, 0, 0),
+            rp_long_response(0, 0, 0),
+        ]);
         let (recording, log) = RecordingTransport::new(fixture);
         let (mut drive, _) = fenced_drive_over(Box::new(recording));
+        drive.position().unwrap();
+        let old = drive.identity_generation();
+        // A real LONU report invalidates identity; re-observe before admitting append.
+        assert!(
+            drive
+                .position_report()
+                .unwrap()
+                .logical_object_number_unknown
+        );
+        assert!(drive.identity_generation() > old);
         drive.position().unwrap();
         let generation = drive.identity_generation();
         let session = drive
             .install_append_admission(Proof([7; 16], 0, 0, generation))
             .unwrap();
+        let saved_admission = drive.append_admission.clone();
+        let error = drive
+            .install_recovery_permit(Proof([7; 16], 0, 0, old))
+            .unwrap_err();
+        assert_identity(error, old, generation);
+        assert!(drive.transport.recovery_permit().is_none());
+        assert_kept_admission(&drive, &saved_admission);
+        drive.check_append_admission().unwrap();
         let error = drive
             .install_recovery_permit(Proof([7; 16], 0, 0, generation + 1))
             .unwrap_err();
         assert_identity(error, generation + 1, generation);
         assert!(drive.transport.recovery_permit().is_none());
+        assert_kept_admission(&drive, &saved_admission);
         drive.check_append_admission().unwrap();
         // LONU removes the known cursor; the installed admission itself remains.
         assert!(
@@ -1587,6 +1630,7 @@ mod recovery_permit_tests {
         );
         assert!(drive.known_position().is_none());
         let saved_admission = drive.append_admission.clone();
+        let admitted_generation = generation;
         let generation = drive.identity_generation();
         let error = drive
             .install_recovery_permit(Proof([7; 16], 0, 0, generation))
@@ -1596,13 +1640,19 @@ mod recovery_permit_tests {
             if message == "recovery permit requires a proved position")
         );
         assert!(drive.transport.recovery_permit().is_none());
-        assert!(drive
-            .append_admission
-            .as_ref()
-            .unwrap()
-            .2
-            .ptr_eq(&saved_admission.as_ref().unwrap().2));
+        assert_kept_admission(&drive, &saved_admission);
+        assert_identity(
+            drive.check_append_admission().unwrap_err(),
+            admitted_generation,
+            generation,
+        );
         drive.position().unwrap();
+        // LONU made the preceding admission stale; install a current one for position refusals.
+        drop(session);
+        let session = drive
+            .install_append_admission(Proof([7; 16], 0, 0, generation))
+            .unwrap();
+        let saved_admission = drive.append_admission.clone();
         for (partition, lba) in [(0, 5), (1, 0)] {
             let error = drive
                 .install_recovery_permit(Proof([7; 16], partition, lba, generation))
@@ -1612,12 +1662,8 @@ mod recovery_permit_tests {
                 if message == "recovery permit position mismatch")
             );
             assert!(drive.transport.recovery_permit().is_none());
-            assert!(drive
-                .append_admission
-                .as_ref()
-                .unwrap()
-                .2
-                .ptr_eq(&saved_admission.as_ref().unwrap().2));
+            assert_kept_admission(&drive, &saved_admission);
+            drive.check_append_admission().unwrap();
         }
         drive
             .install_recovery_permit(Proof([7; 16], 0, 0, generation))
@@ -1634,6 +1680,7 @@ mod recovery_permit_tests {
             Some(([8; 16], 0, 0, generation))
         );
         let armed = drive.transport.recovery_permit();
+        let saved_admission = drive.append_admission.clone();
         let error = drive
             .install_recovery_permit(Proof([9; 16], 0, 5, generation))
             .unwrap_err();
@@ -1642,6 +1689,10 @@ mod recovery_permit_tests {
             if message == "recovery permit position mismatch")
         );
         assert_eq!(drive.transport.recovery_permit(), armed);
+        assert_kept_admission(&drive, &saved_admission);
+        assert!(matches!(drive.check_append_admission().unwrap_err().kind,
+            TapeIoErrorKind::OperationFailed(ref message)
+            if message == "media write refused: missing append admission"));
         let error = drive
             .install_append_admission(Proof([9; 16], 0, 5, generation))
             .unwrap_err();
@@ -1650,6 +1701,10 @@ mod recovery_permit_tests {
             if message == "append admission position mismatch")
         );
         assert_eq!(drive.transport.recovery_permit(), armed);
+        assert_kept_admission(&drive, &saved_admission);
+        assert!(matches!(drive.check_append_admission().unwrap_err().kind,
+            TapeIoErrorKind::OperationFailed(ref message)
+            if message == "media write refused: missing append admission"));
         assert_eq!(opcode_count(&log, 0x10), 0);
         drop(session);
     }
@@ -1701,6 +1756,108 @@ mod recovery_permit_tests {
         assert_eq!(opcode_count(&log, 0x10), 1);
         assert!(drive.transport.recovery_permit().is_none());
         assert_eq!(control.fence_transactions(), 1);
+    }
+
+    /// A failed motion must force a device position before the armed filemark can dispatch.
+    #[cfg(target_os = "linux")]
+    fn assert_failed_motion_forgets_position(
+        opcode: u8,
+        sense: Vec<u8>,
+        command: impl FnOnce(&mut DriveHandle) -> Result<(), TapeIoError>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fixture = FixtureTransport::new().with_responses([
+            lto9_inquiry(),
+            vpd80_response("DRV_FENCE"),
+            rp_long_response(0, 0, 10),
+            rp_long_response(0, 0, 10),
+            rp_long_response(0, 0, 11),
+        ]);
+        let transport = FailNone {
+            inner: fixture,
+            opcode,
+            error: Some(ScsiError::CheckCondition {
+                sense: sense.clone(),
+                bytes_transferred: 0,
+            }),
+        };
+        let (recording, log) = RecordingTransport::new(transport);
+        let (mut drive, control) = fenced_drive_over(Box::new(recording));
+        arm(&mut drive);
+        let armed = drive.transport.recovery_permit();
+        let generation = drive.identity_generation();
+        assert_eq!(drive.known_position().unwrap().lba, 10);
+        let filemark_finishes = std::sync::Arc::new(AtomicUsize::new(0));
+        let captured = filemark_finishes.clone();
+        drive.set_audit_hook(move |event| {
+            if matches!(
+                event,
+                crate::AuditEvent::Finished {
+                    operation: crate::AuditOp::TapeWriteFilemarks { .. },
+                    ..
+                }
+            ) {
+                captured.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let error = command(&mut drive).unwrap_err();
+        assert!(matches!(error.kind, TapeIoErrorKind::CheckCondition(
+            ScsiError::CheckCondition { sense: ref actual, bytes_transferred: 0 })
+            if *actual == sense));
+        assert_eq!(opcode_count(&log, opcode), 1);
+        let result = drive.write_filemarks(1);
+        assert!(
+            result.is_err(),
+            "failed command must block the filemark; dispatched {} opcode 0x10 CDBs",
+            opcode_count(&log, 0x10)
+        );
+        assert_invalid(
+            result.unwrap_err(),
+            "drive position is unknown after a completion-unknown transport error or reset; \
+             call position(), locate(), rewind(), or space() before the next data command",
+        );
+        assert!(drive.known_position().is_none());
+        assert_eq!(opcode_count(&log, 0x10), 0);
+        assert_eq!(filemark_finishes.load(Ordering::SeqCst), 0);
+        assert_eq!(control.fence_transactions(), 0);
+        assert_eq!(drive.transport.recovery_permit(), armed);
+        assert_eq!(drive.identity_generation(), generation);
+        assert_eq!(drive.position().unwrap().lba, 10);
+        drive.write_filemarks(1).unwrap();
+        assert_eq!(opcode_count(&log, 0x10), 1);
+        assert_eq!(filemark_finishes.load(Ordering::SeqCst), 1);
+        assert_eq!(control.fence_transactions(), 1);
+        assert!(drive.transport.recovery_permit().is_none());
+    }
+
+    /// T1: LOCATE past EOD can move the head despite a definite BLANK CHECK failure.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t1_failed_locate_forgets_position() {
+        assert_failed_motion_forgets_position(0x92, fixed_sense(8, 0, 5), |drive| {
+            drive.locate(15).map(|_| ())
+        });
+    }
+
+    /// T2: use SPACE for the medium error; the existing forwarder injects no-data failures.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t2_failed_space_forgets_position() {
+        assert_failed_motion_forgets_position(0x11, fixed_sense(3, 0x11, 0), |drive| {
+            drive.space(1, super::super::SpaceKind::Blocks).map(|_| ())
+        });
+    }
+
+    /// T5: the deferred SPACE error funnel must also forget the cached cursor.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t5_failed_pipelined_space_forgets_position() {
+        assert_failed_motion_forgets_position(0x11, fixed_sense(3, 0x11, 0), |drive| {
+            drive
+                .space_pipelined(1, super::super::SpaceKind::Blocks)
+                .map(|_| ())
+        });
     }
 
     /// P10/U4: identical wire bytes on the pipelined method cannot use the permit.

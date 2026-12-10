@@ -1315,6 +1315,14 @@ impl super::DriveHandle {
     }
 
     fn finish_tape_error(&mut self, operation: AuditOp, err: &TapeIoError) {
+        // A failed command may move the head beyond the cached cursor (LOCATE
+        // past EOD returns BLANK CHECK at EOD); require a fresh device position.
+        // Filemark refusals moved nothing; dispatch already consumes the permit.
+        if self.transport.recovery_permit().is_some()
+            && !matches!(operation, AuditOp::TapeWriteFilemarks { .. })
+        {
+            self.forget_position();
+        }
         // A usable variable-WRITE failure may still leave acceptance unproved.
         // Keep its typed sense error, while the command evidence invalidates trust.
         let uncertain = matches!(operation, AuditOp::TapeWrite { .. })
@@ -1364,6 +1372,14 @@ impl super::DriveHandle {
     }
 
     fn defer_pipeline_error_audit(&mut self, operation: AuditOp, err: &TapeIoError) {
+        // A failed command may move the head beyond the cached cursor (LOCATE
+        // past EOD returns BLANK CHECK at EOD); require a fresh device position.
+        // Filemark refusals moved nothing; dispatch already consumes the permit.
+        if self.transport.recovery_permit().is_some()
+            && !matches!(operation, AuditOp::TapeWriteFilemarks { .. })
+        {
+            self.forget_position();
+        }
         if matches!(
             err,
             crate::TapeIoError {
