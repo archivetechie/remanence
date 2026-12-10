@@ -2334,6 +2334,25 @@ impl DriveHandle {
             (Err(ready), Err(position))
                 if matches!(ready.kind, crate::TapeIoErrorKind::NoMedium)
                     && matches!(position.kind, crate::TapeIoErrorKind::NoMedium) => {}
+            // Startup establishes a coherent observed state for either intent direction.
+            (Err(ready), Err(position))
+                if matches!(
+                    ready.completion_evidence().current_sense(),
+                    Some(remanence_scsi::DecodedSense {
+                        key: 0x02,
+                        asc: 0x04,
+                        ascq: 0x02,
+                        ..
+                    })
+                ) && matches!(
+                    position.completion_evidence().current_sense(),
+                    Some(remanence_scsi::DecodedSense {
+                        key: 0x02,
+                        asc: 0x04,
+                        ascq: 0x02,
+                        ..
+                    })
+                ) => {}
             _ => {
                 return Err(format!(
                 "startup TUR/READ POSITION did not establish inventory: {ready:?}; {position:?}"
@@ -2998,12 +3017,41 @@ impl DriveHandle {
                     .map(|()| lock_drive_shared(&self.shared).inventory.clone())
             }
             DriveKey::Standalone { .. } => {
-                let ready = self.test_unit_ready();
+                let mut ready = self.test_unit_ready();
+                // Clear one current medium-change/reset attention, then decide on
+                // the second TUR without retrying another attention.
+                if ready.as_ref().is_err_and(|error| {
+                    matches!(
+                        error.completion_evidence().current_sense(),
+                        Some(remanence_scsi::DecodedSense {
+                            key: 0x06,
+                            asc: 0x28,
+                            ascq: 0x00,
+                            ..
+                        }) | Some(remanence_scsi::DecodedSense {
+                            key: 0x06,
+                            asc: 0x29,
+                            ..
+                        })
+                    )
+                }) {
+                    ready = self.test_unit_ready();
+                }
                 let position = self.position_report();
                 match (&ready, &position) {
                     (Ok(()), Ok(position)) if !position.logical_object_number_unknown => Ok(None),
                     (Err(ready), Err(position)) if matches!(ready.kind, crate::TapeIoErrorKind::NoMedium)
                         && matches!(position.kind, crate::TapeIoErrorKind::NoMedium) => Ok(None),
+                    // A known UNLOAD may settle with the cartridge still present but unthreaded.
+                    (Err(ready), Err(position))
+                        if matches!(pending.command, crate::motion::MotionCommand::Unload(_))
+                            && matches!(
+                                ready.completion_evidence().current_sense(),
+                                Some(remanence_scsi::DecodedSense { key: 0x02, asc: 0x04, ascq: 0x02, .. })
+                            ) && matches!(
+                                position.completion_evidence().current_sense(),
+                                Some(remanence_scsi::DecodedSense { key: 0x02, asc: 0x04, ascq: 0x02, .. })
+                            ) => Ok(None),
                     _ => Err(format!("standalone TUR/READ POSITION did not establish inventory: {ready:?}; {position:?}")),
                 }
             }

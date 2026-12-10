@@ -1657,6 +1657,8 @@ mod recovery_permit_tests {
     /// P2: recovery writes require the exact proved position before any audit or CDB.
     #[test]
     fn p2_wrong_position() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let fixture = FixtureTransport::new().with_responses([
             lto9_inquiry(),
             vpd80_response("DRV_FENCE"),
@@ -1670,10 +1672,13 @@ mod recovery_permit_tests {
         arm(&mut drive);
         let armed = drive.transport.recovery_permit();
         assert_eq!(drive.position().unwrap().lba, 15);
-        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events = std::sync::Arc::new(AtomicUsize::new(0));
         let captured = events.clone();
-        drive.set_audit_hook(move |event| captured.lock().unwrap().push(event.clone()));
+        drive.set_audit_hook(move |_| {
+            captured.fetch_add(1, Ordering::SeqCst);
+        });
         let commands = log.borrow().len();
+        let audit_count = events.load(Ordering::SeqCst);
         let error = drive.write_filemarks(1).unwrap_err();
         assert_invalid(
             error,
@@ -1681,8 +1686,9 @@ mod recovery_permit_tests {
         );
         assert_eq!(opcode_count(&log, 0x10), 0);
         assert_eq!(log.borrow().len(), commands);
-        assert!(
-            events.lock().unwrap().is_empty(),
+        assert_eq!(
+            events.load(Ordering::SeqCst),
+            audit_count,
             "position refusal precedes audit"
         );
         assert!(!crate::handle::lock_drive_shared(&drive.shared)
@@ -1700,13 +1706,18 @@ mod recovery_permit_tests {
     /// P10/U4: identical wire bytes on the pipelined method cannot use the permit.
     #[test]
     fn p10_pipelined_route_refused() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let (mut drive, control, log) = fenced_drive(2);
         arm(&mut drive);
         let armed = drive.transport.recovery_permit();
-        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events = std::sync::Arc::new(AtomicUsize::new(0));
         let captured = events.clone();
-        drive.set_audit_hook(move |event| captured.lock().unwrap().push(event.clone()));
+        drive.set_audit_hook(move |_| {
+            captured.fetch_add(1, Ordering::SeqCst);
+        });
         let commands = log.borrow().len();
+        let audit_count = events.load(Ordering::SeqCst);
         let error = drive.write_filemarks_pipelined(1).unwrap_err();
         assert_invalid(
             error,
@@ -1714,8 +1725,9 @@ mod recovery_permit_tests {
         );
         assert_eq!(opcode_count(&log, 0x10), 0);
         assert_eq!(log.borrow().len(), commands);
-        assert!(
-            events.lock().unwrap().is_empty(),
+        assert_eq!(
+            events.load(Ordering::SeqCst),
+            audit_count,
             "pipelined refusal precedes audit"
         );
         assert!(!crate::handle::lock_drive_shared(&drive.shared)
