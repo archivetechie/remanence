@@ -3263,7 +3263,9 @@ fn admit_ended_tail_for_terminal(
     }
 }
 
-/// Preserve the ended-tail fallback and send all other refusals through admission's funnel.
+/// Keep SessionSuffixContradiction and TailBeyondKnownState as ended-tail fallbacks.
+/// Route Io and SuffixIo through admission's funnel; MissingBootstrapFilemark and
+/// Unproved retain failed_precondition with outcome retry metadata and no new fence.
 fn ended_tail_refusal(
     actor: &AuditActor,
     index: &mut CatalogIndex,
@@ -3271,14 +3273,11 @@ fn ended_tail_refusal(
     tape_uuid: [u8; 16],
     error: crate::append_admission::AdmissionError,
 ) -> Result<Option<crate::append_admission::AppendAdmission>, Status> {
-    match error {
-        crate::append_admission::AdmissionError {
-            kind:
-                crate::append_admission::AdmissionErrorKind::SessionSuffixContradiction { .. }
-                | crate::append_admission::AdmissionErrorKind::TailBeyondKnownState { .. },
-            ..
-        } => Ok(None),
-        error => {
+    match &error.kind {
+        crate::append_admission::AdmissionErrorKind::SessionSuffixContradiction { .. }
+        | crate::append_admission::AdmissionErrorKind::TailBeyondKnownState { .. } => Ok(None),
+        crate::append_admission::AdmissionErrorKind::Io(_)
+        | crate::append_admission::AdmissionErrorKind::SuffixIo { .. } => {
             let outcome = crate::append_admission::admission_error_outcome(&error);
             Err(crate::append_admission::daemon_admission_error(
                 actor.clone(),
@@ -3287,6 +3286,13 @@ fn ended_tail_refusal(
                 tape_uuid,
                 error,
                 &outcome,
+            ))
+        }
+        crate::append_admission::AdmissionErrorKind::MissingBootstrapFilemark
+        | crate::append_admission::AdmissionErrorKind::Unproved(_) => {
+            Err(super::restore::attach_outcome_retry(
+                &crate::append_admission::admission_error_outcome(&error),
+                Status::failed_precondition(error.to_string()),
             ))
         }
     }

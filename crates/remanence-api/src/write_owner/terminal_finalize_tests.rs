@@ -231,7 +231,7 @@ fn plr2ar_ended_tail_refusal_uses_admission_funnel() {
     use remanence_library::outcome::{CommandClass, OperationContext, Phase};
     use remanence_library::{TapeIoError, TapeIoErrorKind};
     let uuid = [0x42; 16];
-    let typed = crate::tests::TypedRoot::open();
+    let typed = crate::tests::TypedRoot::open_with_tapes(&[(uuid, "TAIL01L9")]);
     let mut index = typed.catalog().write_handle();
     let runtime = index.library_runtime().unwrap();
     let cfg = crate::write_owner::TerminalWriteConfig {
@@ -271,6 +271,9 @@ fn plr2ar_ended_tail_refusal_uses_admission_funnel() {
         status.metadata().get("remanence-torn-tail").unwrap(),
         "inspect"
     );
+    let fences = index.list_active_tape_io_fences().unwrap();
+    assert!(fences.is_empty(), "{fences:?}");
+    assert!(!index.tape_io_is_fenced(Some(&uuid), None, None).unwrap());
     let beyond = AdmissionError::new(AdmissionErrorKind::TailBeyondKnownState {
         tape_uuid: Uuid::from_bytes(uuid),
         expected_eod_lba: 2,
@@ -281,5 +284,46 @@ fn plr2ar_ended_tail_refusal_uses_admission_funnel() {
         ended_tail_refusal(&AuditActor::System, &mut index, &cfg, uuid, beyond)
             .unwrap()
             .is_none()
+    );
+}
+
+/// A known tape's structural ended-tail refusal preserves its status without fencing.
+fn assert_ended_tail_structural_refusal_does_not_fence(
+    kind: crate::append_admission::AdmissionErrorKind,
+) {
+    let uuid = [0x42; 16];
+    let typed = crate::tests::TypedRoot::open_with_tapes(&[(uuid, "TAIL01L9")]);
+    let mut index = typed.catalog().write_handle();
+    let runtime = index.library_runtime().unwrap();
+    let cfg = crate::write_owner::TerminalWriteConfig {
+        checkpoint_journal_dir: runtime.manifest().tape_root().to_path_buf(),
+        authority: crate::write_owner::TerminalAuthority::Typed(runtime),
+        io_memory: crate::io_memory::IoMemoryReservation::new(1024).unwrap(),
+        mounted_endpoint: None,
+    };
+    let error = crate::append_admission::AdmissionError::new(kind);
+    let message = error.to_string();
+    let status =
+        ended_tail_refusal(&AuditActor::System, &mut index, &cfg, uuid, error).unwrap_err();
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(status.message(), message);
+    let fences = index.list_active_tape_io_fences().unwrap();
+    assert!(fences.is_empty(), "{fences:?}");
+    assert!(!index.tape_io_is_fenced(Some(&uuid), None, None).unwrap());
+}
+
+/// Unproved ended tails refuse terminal finalization without adding a durable fence.
+#[test]
+fn plr2ar_ended_tail_unproved_does_not_fence() {
+    assert_ended_tail_structural_refusal_does_not_fence(
+        crate::append_admission::AdmissionErrorKind::Unproved("unproved ended tail".into()),
+    );
+}
+
+/// A missing bootstrap filemark refuses terminal finalization without fencing.
+#[test]
+fn plr2ar_ended_tail_missing_bootstrap_filemark_does_not_fence() {
+    assert_ended_tail_structural_refusal_does_not_fence(
+        crate::append_admission::AdmissionErrorKind::MissingBootstrapFilemark,
     );
 }

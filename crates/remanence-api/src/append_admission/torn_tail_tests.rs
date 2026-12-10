@@ -249,7 +249,7 @@ struct Observation {
     after: u64,
     events: Vec<serde_json::Value>,
 }
-/// Every tape has an initialized native cursor and no pending parity closeout.
+/// Every tape has an initialized native cursor; the own_* cases carry a pending parity closeout.
 fn observe(case: &str) -> Observation {
     let own = case.starts_with("own_");
     let cursor = if own { 6 } else { 2 };
@@ -714,6 +714,12 @@ fn t8_unscoped_scan() {
 fn t8_other_exclusions() {
     let identity = observe("identity");
     assert!(identity.error.any_torn_tail().is_none(), "identity");
+    assert!(matches!(
+        &identity.error.kind,
+        AdmissionErrorKind::Io(io)
+            if matches!(io.kind, remanence_library::TapeIoErrorKind::IdentityInvalidated { .. })
+                && !io.completion_evidence().committed_contradiction()
+    ));
     let o = observe("first");
     let e = captured(&o);
     let mut read = e.read.clone();
@@ -1152,4 +1158,8 @@ fn plr2ar_cursor_proof() {
     assert!(
         matches!(checkpoint.error.kind, AdmissionErrorKind::Io(ref io) if matches!(io.kind, remanence_library::TapeIoErrorKind::IdentityInvalidated { proved: 0, current: 1 }))
     );
+    assert!(matches!(
+        &checkpoint.error.kind,
+        AdmissionErrorKind::Io(io) if !io.completion_evidence().committed_contradiction()
+    ));
 }
