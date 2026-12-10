@@ -352,9 +352,29 @@ pub(in crate::handle) struct MediaFencedTransport {
     writable: bool,
     media_write_dispatch_count: u64,
     observer: Option<Box<dyn MediaDispatchObserver>>,
+    recovery_permit: Option<RecoveryPermit>,
     deadline: Option<std::sync::Arc<std::sync::OnceLock<Instant>>>,
     completion_unknown: bool,
     pub(in crate::handle) outcomes: crate::outcome::CommandOutcomes,
+}
+
+/// One torn-end repair write, bound to the reloaded cartridge and proved C-1.
+struct RecoveryPermit {
+    tape_uuid: [u8; 16],
+    partition: u32,
+    lba: u64,
+    identity_generation: u64,
+}
+
+impl fmt::Debug for RecoveryPermit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecoveryPermit")
+            .field("tape_uuid", &self.tape_uuid)
+            .field("partition", &self.partition)
+            .field("lba", &self.lba)
+            .field("identity_generation", &self.identity_generation)
+            .finish()
+    }
 }
 
 impl MediaFencedTransport {
@@ -373,6 +393,7 @@ impl MediaFencedTransport {
             writable: true,
             media_write_dispatch_count: 0,
             observer: None,
+            recovery_permit: None,
             deadline: None,
             completion_unknown: false,
             outcomes: Default::default(),
@@ -391,7 +412,41 @@ impl MediaFencedTransport {
     /// Clear the once-per-load flag at a load boundary (SSC
     /// LOAD/UNLOAD attempt, reset UNIT ATTENTION).
     pub(in crate::handle) fn reset_media_write_fence_for_load_boundary(&mut self) {
+        self.disarm_recovery_permit();
         self.invalidate_identity();
+    }
+
+    /// Replace the single-use authority after the handle validates its proof.
+    pub(in crate::handle) fn arm_recovery_permit(
+        &mut self,
+        tape_uuid: [u8; 16],
+        partition: u32,
+        lba: u64,
+        identity_generation: u64,
+    ) {
+        self.recovery_permit = Some(RecoveryPermit {
+            tape_uuid,
+            partition,
+            lba,
+            identity_generation,
+        });
+    }
+
+    /// Revoke recovery authority at an append admission or load boundary.
+    pub(in crate::handle) fn disarm_recovery_permit(&mut self) {
+        self.recovery_permit = None;
+    }
+
+    /// Inspect the armed boundary without consuming its authority.
+    pub(in crate::handle) fn recovery_permit(&self) -> Option<([u8; 16], u32, u64, u64)> {
+        self.recovery_permit.as_ref().map(|permit| {
+            (
+                permit.tape_uuid,
+                permit.partition,
+                permit.lba,
+                permit.identity_generation,
+            )
+        })
     }
 
     /// Invalidate proof without wrapping into a previously issued generation.
@@ -667,6 +722,19 @@ impl MediaFencedTransport {
             }
             self.check_identity_generation(self.write_identity_generation)
                 .map_err(MediaDispatchError::NotDispatched)?;
+            if let Some((_, _, _, generation)) = self.recovery_permit() {
+                if cdb != remanence_scsi::write_filemarks::build_cdb_6(1) {
+                    return Err(MediaDispatchError::NotDispatched(
+                        crate::TapeIoError::pending(crate::TapeIoErrorKind::InvalidRequest(
+                            ScsiError::InvalidInput(
+                                "media-dispatch gate refused a media-modifying CDB while a recovery permit is armed",
+                            ),
+                        )),
+                    ));
+                }
+                self.check_identity_generation(generation)
+                    .map_err(MediaDispatchError::NotDispatched)?;
+            }
         }
         if class == WriteDirectionClass::MediaModifying && !self.fenced_this_load {
             if let Err(fence_error) = self.fence.fence_media_write() {
@@ -703,6 +771,11 @@ impl MediaFencedTransport {
             observer
                 .dispatching(cdb, data_out)
                 .map_err(MediaDispatchError::NotDispatched)?;
+        }
+        // All pre-dispatch refusals retain authority. Any inner answer consumes
+        // it, including a host-capacity refusal; there is no restore path.
+        if class == WriteDirectionClass::MediaModifying {
+            self.recovery_permit.take();
         }
         let (result, gate_error) = match data_out {
             Some(buf) => {
@@ -878,6 +951,7 @@ impl fmt::Debug for MediaFencedTransport {
             .field("inner", &"<dyn SgTransport>")
             .field("fence", &"<dyn MediaWriteFence>")
             .field("fenced_this_load", &self.fenced_this_load)
+            .field("recovery_permit", &self.recovery_permit)
             .finish()
     }
 }

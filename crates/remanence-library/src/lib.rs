@@ -67,9 +67,9 @@ pub use handle::tape_io::{
     MediaReadinessWaitOptions, MediaWriteFence, MediaWriteFenceError, NoCalibrationControl,
     PipelinedReadDiagnostics, PipelinedWriteDiagnostics, PositionAfter, ReadBatchOutcome,
     ReadBuffer, ReadBufferHandoff, ReadDelivery, ReadHandoffOutcome, ReadTerminalFlags,
-    SequencedHandoff, SpaceKind, SpaceResult, TapeConfig, TapeIoError, TapeIoErrorKind,
-    TapePosition, TapePositionReport, VerificationReadCompletion, WormMediaState, WormVerdict,
-    WriteBatchOutcome, WriteFilemarksOutcome, WriteOutcome, WriteUnpositionedOutcome,
+    RecoveryWriteProof, SequencedHandoff, SpaceKind, SpaceResult, TapeConfig, TapeIoError,
+    TapeIoErrorKind, TapePosition, TapePositionReport, VerificationReadCompletion, WormMediaState,
+    WormVerdict, WriteBatchOutcome, WriteFilemarksOutcome, WriteOutcome, WriteUnpositionedOutcome,
     MEDIA_READINESS_MAX_INITIALIZING_LOADS,
 };
 pub use handle::{

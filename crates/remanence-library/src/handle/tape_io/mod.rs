@@ -189,6 +189,21 @@ pub unsafe trait AppendBoundaryProof {
     fn into_boundary(self) -> ([u8; 16], u32, u64, u64);
 }
 
+/// A consumed proof authorizing the torn-end repair's one WRITE FILEMARKS at C-1.
+/// Safe code cannot install an unchecked recovery boundary.
+///
+/// # Safety
+/// Only the torn-end repair's own classification, reload and proof may implement
+/// this contract. Implementors must be opaque, non-cloneable proofs of the exact
+/// partition, C-1 position and unchanged load identity, consumed immediately on
+/// that same exclusively held drive without intervening media or positioning
+/// operations. A fabricated proof permits one irreversible WRITE FILEMARKS inside
+/// committed data. This contract protects media integrity.
+pub unsafe trait RecoveryWriteProof {
+    /// Consume the proof, yielding tape UUID, partition, LBA C-1 and load generation.
+    fn into_recovery_boundary(self) -> ([u8; 16], u32, u64, u64);
+}
+
 impl super::DriveHandle {
     /// Start a new append session without inheriting an earlier session's proof.
     pub fn clear_append_admission(&mut self) {
@@ -234,6 +249,7 @@ impl super::DriveHandle {
             self.media_write_dispatch_count(),
             std::sync::Arc::downgrade(&session),
         ));
+        self.transport.disarm_recovery_permit();
         Ok(AppendSession {
             tape_uuid,
             partition,
@@ -241,6 +257,37 @@ impl super::DriveHandle {
             identity_generation,
             _session: session,
         })
+    }
+
+    /// Install the repair's consumed proof for one synchronous filemark at C-1.
+    /// Success replaces any recovery permit and revokes append admission.
+    ///
+    /// ```compile_fail
+    /// fn unchecked(drive: &mut remanence_library::DriveHandle) {
+    ///     let _ = drive.install_recovery_permit(([0; 16], 0, 2, 0));
+    /// }
+    /// ```
+    pub fn install_recovery_permit(
+        &mut self,
+        proof: impl RecoveryWriteProof,
+    ) -> Result<(), TapeIoError> {
+        let (tape_uuid, partition, lba, identity_generation) = proof.into_recovery_boundary();
+        self.transport
+            .check_identity_generation(identity_generation)?;
+        let position = self.known_position().ok_or_else(|| {
+            crate::TapeIoError::new(crate::TapeIoErrorKind::OperationFailed(
+                "recovery permit requires a proved position".into(),
+            ))
+        })?;
+        if position.partition != partition || position.lba != lba {
+            return Err(crate::TapeIoError::new(
+                crate::TapeIoErrorKind::OperationFailed("recovery permit position mismatch".into()),
+            ));
+        }
+        self.transport
+            .arm_recovery_permit(tape_uuid, partition, lba, identity_generation);
+        self.append_admission = None;
+        Ok(())
     }
 
     /// Re-prove C after read-back or recovery motion, retaining the session's
@@ -3629,6 +3676,19 @@ impl super::DriveHandle {
                 ));
             }
 
+            if let Some((_, partition, lba, _)) = self.transport.recovery_permit() {
+                if !self
+                    .known_position()
+                    .is_some_and(|position| position.partition == partition && position.lba == lba)
+                {
+                    return Err(crate::TapeIoError::pending(
+                        crate::TapeIoErrorKind::InvalidRequest(ScsiError::InvalidInput(
+                            "write_filemarks: a recovery permit is armed and the drive is not at its position",
+                        )),
+                    ));
+                }
+            }
+
             let op = AuditOp::TapeWriteFilemarks {
                 bay: self.bay_address(),
                 count,
@@ -3778,6 +3838,13 @@ impl super::DriveHandle {
                 return Err(crate::TapeIoError::pending(
                     crate::TapeIoErrorKind::InvalidRequest(ScsiError::InvalidInput(
                         "write_filemarks: count exceeds WRITE FILEMARKS(6) 24-bit max",
+                    )),
+                ));
+            }
+            if self.transport.recovery_permit().is_some() {
+                return Err(crate::TapeIoError::pending(
+                    crate::TapeIoErrorKind::InvalidRequest(ScsiError::InvalidInput(
+                        "write_filemarks_pipelined: a recovery permit is armed",
                     )),
                 ));
             }
