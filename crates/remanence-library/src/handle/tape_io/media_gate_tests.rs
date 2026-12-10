@@ -1278,6 +1278,9 @@ mod recovery_permit_tests {
         arm(&mut drive);
         let armed = drive.transport.recovery_permit();
         for shape in 0..7 {
+            if shape > 0 {
+                drive.position().unwrap();
+            }
             let error = match shape {
                 0 => drive.write_block(&[0; 64]).unwrap_err(),
                 1 => drive.write_block_batch(&[0; 512], 512).unwrap_err(),
@@ -1298,6 +1301,9 @@ mod recovery_permit_tests {
             assert_eq!(opcode_count(&log, 0x10), 0);
             assert_eq!(control.fence_transactions(), 0);
             assert_eq!(drive.transport.recovery_permit(), armed);
+            if shape == 0 {
+                assert!(drive.known_position().is_none());
+            }
         }
         for cdb in [[0x10, 2, 0, 0, 1, 0], [0x10, 0, 0, 0, 1, 1]] {
             let error = drive.transport.dispatch_media_none(&cdb).unwrap_err();
