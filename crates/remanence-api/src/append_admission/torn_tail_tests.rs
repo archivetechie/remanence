@@ -1,4 +1,4 @@
-//! PLR-2a-1: frozen base observations and evidence proofs on measured model media.
+//! PLR-2a: frozen funnel observations and recognised READ evidence on measured media.
 use super::*;
 use remanence_chaos::model::{
     DeviceRole, DriveProfile, ModelTransport, Record, SharedVirtualWorld, VirtualTape, VirtualWorld,
@@ -82,6 +82,136 @@ fn named_file(index: u64, blocks: usize, complete: bool, expected: &str) -> Tail
         synchronized_filemark: false,
     }
 }
+/// One committed parity object leaves closeout due at C=6 before the failed READ.
+fn closeout_commit() -> remanence_state::authority::AuthorityCommit {
+    use remanence_state::{
+        NativeObjectFileProjectionInput, NativeObjectInstanceProjectionInput,
+        NativeObjectProjectionInput,
+    };
+    use sha2::Digest;
+    const PAYLOAD: &[u8] = b"checkpoint selection test payload";
+    let object_uuid = uuid::Uuid::from_bytes([0x51; 16]);
+    let content_sha256 = sha2::Sha256::digest(PAYLOAD).to_vec();
+    let fixture = remanence_state::CommitFixture {
+        ordinal: 1,
+        committed_object_count: 1,
+        eod_partition: 0,
+        eod_lba: 6,
+        tape_uuid: UUID,
+        batch_id: [0x42; 16],
+        next_tape_file_number: 2,
+        block_size: SIZE,
+        objects: vec![remanence_state::ObjectProjectionFixture {
+            object: NativeObjectProjectionInput {
+                object_id: object_uuid.to_string(),
+                caller_object_id: Some("checkpoint-selection-test".to_string()),
+                body_format: "rem-object-v1".to_string(),
+                logical_size_bytes: Some(PAYLOAD.len() as u64),
+                content_hash: Some(content_sha256.clone()),
+                metadata_hash: Some(vec![0x22; 32]),
+                created_at_utc: Some("2026-07-21T00:00:00Z".to_string()),
+            },
+            files: vec![NativeObjectFileProjectionInput {
+                object_id: object_uuid.to_string(),
+                file_id: "checkpoint-selection-file".to_string(),
+                path: "payload.bin".to_string(),
+                size_bytes: PAYLOAD.len() as u64,
+                file_sha256: content_sha256,
+                first_chunk_lba: Some(1),
+                chunk_count: 1,
+                mtime: Some("0".to_string()),
+                executable: Some(false),
+            }],
+            instance: NativeObjectInstanceProjectionInput {
+                object_id: object_uuid.to_string(),
+                tape_uuid: UUID,
+                tape_file_number: 1,
+                first_body_lba: 2,
+                first_parity_data_ordinal: Some(0),
+                protected_until_ordinal: Some(0),
+                status: "committed".to_string(),
+                representation: remanence_state::OBJECT_INSTANCE_REPRESENTATION_PLAINTEXT
+                    .to_string(),
+                recipient_epoch_ids: None,
+                metadata_frame_len: None,
+                plaintext_digest: Some(vec![0x33; 32]),
+                stored_digest: Some(vec![0x33; 32]),
+            },
+            block_size: SIZE,
+            block_count: 3,
+            fresh_tape: true,
+            total_committed_ordinals: 3,
+            object_recovery_row: remanence_state::ObjectRecoveryFixture {
+                tape_file_number: 1,
+                stored_block_count: 3,
+                object_id: object_uuid.to_string().into_bytes(),
+                representation: remanence_state::ObjectRecoveryFixtureRepresentation::Plaintext {
+                    manifest_first_chunk_lba: 1,
+                    manifest_size_bytes: 1,
+                    manifest_chunk_count: 1,
+                    manifest_sha256: [0x44; 32],
+                },
+            },
+        }],
+        scheme: Some(remanence_parity::default_scheme()),
+        object_tape_file_bundles: Vec::new(),
+        barrier_bundle: None,
+        terminal_finalization: None,
+        sealed_after_write: false,
+        seal_due: None,
+    };
+    let mut report: remanence_state::authority::AuthorityCommit = (&fixture).into();
+    report.session_id = Some([0x61; 16]);
+    report.check = Some((
+        remanence_parity::CheckValue(7),
+        remanence_parity::CheckProvenance::OriginalWrite,
+    ));
+    report
+        .object_files
+        .push(remanence_parity::authority::FilePublication {
+            purpose: remanence_parity::authority::FilePurpose::Object,
+            files: vec![remanence_parity::TapeFileEntry {
+                tape_file_number: 1,
+                kind: remanence_parity::TapeFileKind::Object,
+                block_count: 3,
+                physical_start_hint: Some(2),
+                object_id: Some(report.payloads[0].object.object_id.clone()),
+                first_parity_data_ordinal: Some(0),
+                epoch_id: None,
+                protected_ordinal_start: None,
+                protected_ordinal_end_exclusive: None,
+                canonical_metadata_hash: None,
+                object_recovery_row: Some(report.payloads[0].object_recovery_row.clone()),
+            }],
+            protected: 0,
+            total: 3,
+            cursor: None,
+            check: None,
+            seal_due: None,
+        });
+    report
+}
+
+/// Encode the partial epoch's deterministic closeout, including its footer.
+fn sidecar() -> remanence_parity::EncodedSidecarTapeFile {
+    let scheme = remanence_parity::default_scheme();
+    remanence_parity::encode_sidecar_tape_file(
+        &remanence_parity::SidecarDescriptor {
+            tape_uuid: UUID,
+            epoch_id: 0,
+            k: scheme.data_blocks_per_stripe,
+            m: scheme.parity_blocks_per_stripe,
+            stripes_per_epoch: 1,
+            block_size: SIZE,
+            protected_ordinal_start: 0,
+            protected_ordinal_end_exclusive: 3,
+        },
+        &vec![vec![0x33; SIZE as usize]; scheme.parity_blocks_per_stripe as usize],
+        vec![0; 3],
+    )
+    .unwrap()
+}
+
 /// MED-01 goes through the production chaos transport, with its durable event log.
 fn injected_transport(inner: ModelTransport, root: &Path, case: &str) -> Box<dyn SgTransport> {
     let path = root.join("fault.sqlite");
@@ -121,10 +251,17 @@ struct Observation {
 }
 /// Every tape has an initialized native cursor and no pending parity closeout.
 fn observe(case: &str) -> Observation {
+    let own = case.starts_with("own_");
+    let cursor = if own { 6 } else { 2 };
+    let encoded = sidecar();
+    let scheme = own.then(remanence_parity::default_scheme);
     let bootstrap = crate::build_tape_bootstrap(
         UUID,
         SIZE,
-        remanence_parity::ParityConfig::None,
+        scheme.clone().map_or(
+            remanence_parity::ParityConfig::None,
+            remanence_parity::ParityConfig::Scheme,
+        ),
         "2026-11-23T00:00:00Z",
         "PLR-2a-1",
     );
@@ -132,14 +269,24 @@ fn observe(case: &str) -> Observation {
     remanence_parity::bootstrap::write_bootstrap_block(&bootstrap, &mut boot).unwrap();
     let mut records = vec![Record::Block(boot.clone()), Record::Filemark];
     let mut files = Vec::new();
-    if matches!(case, "after_file" | "named_second") {
+    if own {
+        records.extend((0..3).map(|_| Record::Block(vec![0; SIZE as usize])));
+        records.push(Record::Filemark);
+    }
+    if matches!(case, "after_file" | "named_second" | "beyond_named") {
         let full = plain(1);
         files.push(named_file(0, full.len(), true, ID));
         records.extend(full.into_iter().map(Record::Block));
         records.push(Record::Filemark);
     }
+    if case == "beyond_named" {
+        records.extend(plain(1).into_iter().map(Record::Block));
+        records.push(Record::Filemark);
+    }
     let blocks = match case {
-        "first" | "named_empty" | "repaired" | "expired" | "ended_empty" => vec![],
+        "first" | "named_empty" | "repaired" | "expired" | "ended_empty" | "own_empty" => vec![],
+        "own_prefix" => encoded.blocks[..2].to_vec(),
+        "own_mark" | "beyond_sidecar" => encoded.blocks.clone(),
         "plain" | "different_plain" => plain(SIZE as usize + 100)[..2].to_vec(),
         "cap" => plain(4 * 1024 * 1024 + SIZE as usize)[..19].to_vec(),
         "short_record" => {
@@ -166,8 +313,15 @@ fn observe(case: &str) -> Observation {
             | "expired"
             | "ended_empty"
             | "beyond"
+            | "beyond_named"
+            | "beyond_sidecar"
     );
-    if ended && !matches!(case, "ended_empty" | "beyond") {
+    if ended
+        && !matches!(
+            case,
+            "ended_empty" | "beyond" | "beyond_named" | "beyond_sidecar"
+        )
+    {
         files.push(named_file(
             files.len() as u64,
             blocks.len(),
@@ -176,6 +330,9 @@ fn observe(case: &str) -> Observation {
         ));
     }
     records.extend(blocks.into_iter().map(Record::Block));
+    if matches!(case, "own_mark" | "beyond_sidecar") {
+        records.push(Record::Filemark);
+    }
     let mut tape = VirtualTape::empty(64 * 1024 * 1024, SIZE);
     tape.records = records;
     let mut world = VirtualWorld::single_drive("PLR", BAY, "PLR-DRIVE", 0x400, 0);
@@ -203,6 +360,9 @@ fn observe(case: &str) -> Observation {
                 .read_at_short_erased_end_ms = 3_700_000;
         }
     }
+    if matches!(case, "cursor_session" | "cursor_checkpoint") {
+        world.drive_states.get_mut(&BAY).unwrap().read_sense_at = Some((cursor - 1, (3, 0x11, 0)));
+    }
     let world = Arc::new(Mutex::new(world));
     let temp = tempfile::tempdir().unwrap();
     let inner = ModelTransport::new(world.clone(), DeviceRole::Drive { bay: BAY });
@@ -229,7 +389,7 @@ fn observe(case: &str) -> Observation {
     lease
         .publish_initialized(
             SIZE,
-            None,
+            scheme,
             remanence_parity::CommitCursor {
                 partition: 0,
                 lba: 2,
@@ -253,6 +413,11 @@ fn observe(case: &str) -> Observation {
             },
         )
         .unwrap();
+    if own {
+        let report = closeout_commit();
+        lease.stage_report(&report).unwrap();
+        lease.complete_report(&report).unwrap();
+    }
     if ended {
         lease
             .end_session(
@@ -265,7 +430,7 @@ fn observe(case: &str) -> Observation {
             .unwrap();
     }
     let snapshot = lease.freeze().unwrap();
-    assert!(!snapshot.tape_summary().closeout_due());
+    assert_eq!(snapshot.tape_summary().closeout_due(), own);
     if case == "unscoped" {
         drive.locate(2).unwrap();
     }
@@ -273,9 +438,13 @@ fn observe(case: &str) -> Observation {
     let before = drive.identity_generation();
     let error = if case == "unscoped" {
         crate::catalogless_restore::scan_append_suffix_observed(
-            &mut drive, &UUID, SIZE, 2, None, None, true, None,
+            &mut drive, &UUID, SIZE, 2, None, None, true, None, false,
         )
         .unwrap_err()
+    } else if case == "cursor_checkpoint" {
+        let ctx = context(UUID, SIZE, 0, cursor);
+        let eod = ctx.boundary;
+        admit_append_boundary(&mut drive, AppendAuthority::Checkpoint { eod }, ctx).unwrap_err()
     } else if case == "identity" {
         admit_append_boundary(
             &mut drive,
@@ -288,9 +457,9 @@ fn observe(case: &str) -> Observation {
             &mut drive,
             AppendAuthority::Session {
                 snapshot: &snapshot,
-                closeout: None,
+                closeout: own.then_some(&encoded),
             },
-            context(UUID, SIZE, 0, 2),
+            context(UUID, SIZE, 0, cursor),
         )
         .unwrap_err()
     };
@@ -339,7 +508,7 @@ fn baseline_funnel_observations() {
             "different_plain" => ("tape identity invalidated: proved generation 0, current generation 1; re-establish media proof before writing; admission evidence: phase=probe; kind=io; step_target_lba=2; opcode=0x08; sense=03/11/00; sense_timing=current; host_status=unavailable; host_bytes_transferred=0; bytes_transferred=0; proof_elapsed_ms=<ms> (probe start to returned error)", &[146, 52, 8, 52, 52, 8, 8, 8], 1),
             "named_empty" => ("tape identity invalidated: proved generation 0, current generation 1; re-establish media proof before writing; admission evidence: phase=probe; kind=io; step_target_lba=2; opcode=0x08; sense=03/11/00; sense_timing=current; host_status=unavailable; host_bytes_transferred=0; bytes_transferred=0; proof_elapsed_ms=<ms> (probe start to returned error)", &[146, 52, 8, 52, 52, 8], 1),
             "repaired" => ("tape identity invalidated: proved generation 0, current generation 1; re-establish media proof before writing; admission evidence: phase=probe; kind=io; step_target_lba=2; opcode=0x08; sense=03/14/00; sense_timing=current; host_status=unavailable; host_bytes_transferred=0; bytes_transferred=0; proof_elapsed_ms=<ms> (probe start to returned error)", &[146, 52, 8, 52, 52, 8], 1),
-            "expired" => ("tape identity invalidated: proved generation 0, current generation 3; re-establish media proof before writing; admission evidence: phase=probe; kind=io; step_target_lba=2; opcode=0x08; sense=unavailable; sense_timing=unavailable; host_status=0x0003; host_bytes_transferred=unavailable; bytes_transferred=unavailable; proof_elapsed_ms=<ms> (probe start to returned error)", &[146, 52, 8, 52, 52, 8], 3),
+            "expired" => ("the drive did not answer the READ at LBA 2 within its time limit; tape identity invalidated: proved generation 0, current generation 3; re-establish media proof before writing; admission evidence: phase=probe; kind=io; step_target_lba=2; opcode=0x08; sense=unavailable; sense_timing=unavailable; host_status=0x0003; host_bytes_transferred=unavailable; bytes_transferred=unavailable; proof_elapsed_ms=<ms> (probe start to returned error)", &[146, 52, 8, 52, 52, 8], 3),
             "deferred" => ("append suffix at LBA 2: transport error (completion unknown): SCSI check condition (bytes_transferred=0): sense=[71, 00, 03, 00, 00, 00, 00, 18, 00, 00, 00, 00, 11, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00]", &[146, 52, 8, 52], 3),
             "moved" => ("append suffix at LBA 2: drive rejected the command: SCSI check condition (bytes_transferred=1): sense=[70, 00, 03, 00, 00, 00, 00, 18, 00, 00, 00, 00, 11, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00]", &[146, 52, 8, 52], 1),
             "unscoped" => ("drive rejected the command: SCSI check condition (bytes_transferred=0): sense=[f0, 00, 03, 00, 04, 00, 00, 18, 00, 00, 00, 00, 11, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00]", &[8, 8, 8], 1),
@@ -415,6 +584,17 @@ fn captured(o: &Observation) -> &TornTailEvidence {
         "missing torn-tail evidence: {}",
         o.error
     );
+    match &o.error.kind {
+        AdmissionErrorKind::SuffixIo { .. } => {}
+        AdmissionErrorKind::Io(io) => {
+            assert!(matches!(
+                io.kind,
+                remanence_library::TapeIoErrorKind::IdentityInvalidated { .. }
+            ));
+            assert!(!io.completion_evidence().committed_contradiction());
+        }
+        other => panic!("recognition changed the refusal kind: {other:?}"),
+    }
     o.error.torn_tail().unwrap()
 }
 #[test]
@@ -439,6 +619,7 @@ fn t3_scan_delimiters() {
     let e = captured(&o);
     assert_eq!(e.delimiters, [9]);
     assert_eq!(e.site, Some(TornTailSite::OpenScan));
+    assert_eq!(e.recognised, Recognised::TornEnd);
     assert_eq!((e.file_start_lba, e.blocks_read, e.failing_lba), (9, 2, 11));
     assert_eq!(e.cursor.unwrap().lba, 2);
     assert!(e.aligned);
@@ -450,6 +631,7 @@ fn t4b_named_delimiters() {
     let e = captured(&o);
     assert_eq!(e.delimiters, [9]);
     assert_eq!(e.site, Some(TornTailSite::NamedFile { index: 1 }));
+    assert_eq!(e.recognised, Recognised::TornEnd);
     assert_eq!((e.file_start_lba, e.blocks_read, e.failing_lba), (9, 2, 11));
     assert_eq!(e.cursor.unwrap().lba, 2);
     assert!(e.aligned);
@@ -475,7 +657,15 @@ fn t7_repaired_end() {
     let sense = e.read.decoded.unwrap();
     assert_eq!((sense.key, sense.asc, sense.ascq), (3, 0x14, 0));
     let expired = observe("expired");
-    assert!(expired.error.any_torn_tail().is_none());
+    let e = captured(&expired);
+    assert_eq!(e.recognised, Recognised::Timeout);
+    assert_eq!(e.site, Some(TornTailSite::NamedFile { index: 0 }));
+    assert_eq!(e.cursor, Some(context(UUID, SIZE, 0, 2).boundary));
+    assert_eq!((e.file_start_lba, e.blocks_read, e.failing_lba), (2, 0, 2));
+    assert!(expired
+        .error
+        .to_string()
+        .starts_with("the drive did not answer the READ at LBA 2 within its time limit; "));
 }
 #[test]
 fn t8_deferred_and_transferred_controls() {
@@ -496,8 +686,20 @@ fn t8_deferred_and_transferred_controls() {
             assert_eq!(read.completion, Completion::Known);
             assert_eq!(read.transferred_bytes, Some(1));
         }
-        assert!(!torn_tail_read(&read));
-        assert!(o.error.any_torn_tail().is_none());
+        if case == "deferred" {
+            assert!(!torn_tail_read(&read));
+            assert!(o.error.any_torn_tail().is_none());
+        } else {
+            assert!(torn_tail_read(&read));
+            let e = captured(&o);
+            assert_eq!(e.site, Some(TornTailSite::OpenFirstRead));
+            assert_eq!(e.recognised, Recognised::TornEnd);
+            assert_eq!(e.cursor, Some(context(UUID, SIZE, 0, 2).boundary));
+            assert_eq!((e.file_start_lba, e.blocks_read, e.failing_lba), (2, 0, 2));
+            assert!(e.head.blocks.is_empty());
+            assert!(e.aligned);
+            assert_eq!(e.read.transferred_bytes, Some(1));
+        }
     }
 }
 #[test]
@@ -510,15 +712,15 @@ fn t8_unscoped_scan() {
 }
 #[test]
 fn t8_other_exclusions() {
-    for case in ["identity", "ended_empty", "beyond"] {
-        let o = observe(case);
-        assert!(o.error.any_torn_tail().is_none(), "{case}");
-    }
+    let identity = observe("identity");
+    assert!(identity.error.any_torn_tail().is_none(), "identity");
     let o = observe("first");
     let e = captured(&o);
     let mut read = e.read.clone();
-    read.transferred_bytes = None;
-    assert!(!torn_tail_read(&read));
+    for bytes in [Some(0), Some(1), None] {
+        read.transferred_bytes = bytes;
+        assert!(torn_tail_read(&read), "{bytes:?}");
+    }
     read.transferred_bytes = Some(0);
     read.opcode = Some(0x11);
     assert!(!torn_tail_read(&read));
@@ -812,5 +1014,142 @@ fn fr1_open_scan_keeps_short_record() {
     assert_eq!(
         e.head.blocks, expected,
         "kept bytes must include the short record at its returned length"
+    );
+}
+
+/// Both predicates describe primary READs only; transfer accounting is retained.
+#[test]
+fn plr2ar_predicates() {
+    use remanence_library::outcome::{Completion, CompletionEvidence};
+    let o = observe("first");
+    let mut read = captured(&o).read.clone();
+    for bytes in [Some(0), Some(1), None] {
+        read.transferred_bytes = bytes;
+        assert!(torn_tail_read(&read));
+        assert!(!timed_out_read(&read));
+    }
+    let mut timeout = CompletionEvidence::unknown();
+    timeout.opcode = Some(0x08);
+    timeout.host_status = Some(0x0003);
+    assert_eq!(timeout.completion, Completion::Unknown);
+    assert!(timed_out_read(&timeout));
+    assert!(!torn_tail_read(&timeout));
+    timeout.host_status = Some(0);
+    assert!(!timed_out_read(&timeout));
+    timeout.host_status = Some(0x0003);
+    timeout.opcode = Some(0x11);
+    assert!(!timed_out_read(&timeout));
+    timeout.opcode = Some(0x08);
+    timeout.completion = Completion::Known;
+    assert!(!timed_out_read(&timeout));
+}
+
+/// Admission completes both the matched prefix and post-filemark eod records.
+#[test]
+fn plr2ar_own_closeout_reads() {
+    let encoded = sidecar();
+    for (case, count, marked) in [
+        ("own_prefix", 2, false),
+        ("own_empty", 0, false),
+        ("own_mark", encoded.blocks.len(), true),
+    ] {
+        let o = observe(case);
+        let e = captured(&o);
+        assert!(matches!(o.error.kind, AdmissionErrorKind::Io(_)));
+        assert_eq!(e.site, Some(TornTailSite::OwnCloseout));
+        assert_eq!(e.recognised, Recognised::TornEnd);
+        assert_eq!(e.cursor, Some(context(UUID, SIZE, 0, 6).boundary));
+        assert!(e.aligned);
+        if marked {
+            let end = 6 + count as u64 + 1;
+            assert_eq!(
+                (e.file_start_lba, e.blocks_read, e.failing_lba),
+                (end, 0, end)
+            );
+            assert!(e.head.blocks.is_empty());
+            assert_eq!(e.delimiters, [end]);
+        } else {
+            assert_eq!(
+                (e.file_start_lba, e.blocks_read, e.failing_lba),
+                (6, count as u64, 6 + count as u64)
+            );
+            assert_eq!(e.head.blocks, encoded.blocks[..count]);
+            assert!(e.delimiters.is_empty());
+            if count > 0 {
+                assert_eq!(
+                    e.head.kind,
+                    Some(remanence_parity::TapeFileKind::ParitySidecar)
+                );
+            }
+        }
+    }
+}
+
+/// Ended sessions attach both at empty EOD and after named/unnamed suffix files.
+#[test]
+fn plr2ar_ended_reads() {
+    for case in ["ended_empty", "beyond", "beyond_named", "beyond_sidecar"] {
+        let o = observe(case);
+        let e = captured(&o);
+        assert_eq!(e.recognised, Recognised::TornEnd);
+        assert_eq!(e.cursor, Some(context(UUID, SIZE, 0, 2).boundary));
+        assert!(e.aligned);
+        if case == "ended_empty" {
+            assert!(matches!(o.error.kind, AdmissionErrorKind::Io(_)));
+            assert_eq!(e.site, Some(TornTailSite::EndedEod));
+            assert_eq!((e.file_start_lba, e.blocks_read, e.failing_lba), (2, 0, 2));
+            assert!(e.head.blocks.is_empty());
+            assert!(e.delimiters.is_empty());
+        } else {
+            let named_end = if case == "beyond_named" { 9 } else { 2 };
+            assert!(
+                matches!(o.error.kind, AdmissionErrorKind::SuffixIo {start_lba, ..} if start_lba == named_end)
+            );
+            assert_eq!(e.site, Some(TornTailSite::EndedScan));
+            if case == "beyond_sidecar" {
+                let end = 2 + sidecar().blocks.len() as u64 + 1;
+                assert_eq!(e.delimiters, [end]);
+                assert_eq!(
+                    (e.file_start_lba, e.blocks_read, e.failing_lba),
+                    (end, 0, end)
+                );
+                assert!(e.head.blocks.is_empty());
+            } else {
+                assert_eq!(e.head.blocks, remo());
+                let start = if case == "beyond_named" { 16 } else { 2 };
+                assert_eq!(
+                    (e.file_start_lba, e.blocks_read, e.failing_lba),
+                    (start, 2, start + 2)
+                );
+                assert_eq!(
+                    e.delimiters,
+                    if case == "beyond_named" {
+                        vec![9, 16]
+                    } else {
+                        vec![]
+                    }
+                );
+            }
+        }
+    }
+}
+
+/// Only a session cursor recognises the one-shot damaged predecessor READ.
+#[test]
+fn plr2ar_cursor_proof() {
+    let o = observe("cursor_session");
+    let e = captured(&o);
+    assert!(matches!(o.error.kind, AdmissionErrorKind::Io(_)));
+    assert_eq!(e.site, Some(TornTailSite::CursorProof));
+    assert_eq!(e.recognised, Recognised::DamagedFilemark);
+    assert_eq!(e.cursor, Some(context(UUID, SIZE, 0, 2).boundary));
+    assert_eq!((e.file_start_lba, e.blocks_read, e.failing_lba), (1, 0, 1));
+    assert!(e.head.blocks.is_empty());
+    assert!(e.delimiters.is_empty());
+    assert!(e.aligned);
+    let checkpoint = observe("cursor_checkpoint");
+    assert!(checkpoint.error.any_torn_tail().is_none());
+    assert!(
+        matches!(checkpoint.error.kind, AdmissionErrorKind::Io(ref io) if matches!(io.kind, remanence_library::TapeIoErrorKind::IdentityInvalidated { proved: 0, current: 1 }))
     );
 }

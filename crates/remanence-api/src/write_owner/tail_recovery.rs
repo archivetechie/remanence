@@ -237,11 +237,24 @@ pub(crate) fn supersede_mounted_tail(
             ..
         }) => (Vec::new(), true, false),
         Err(e) if e.torn_tail().is_some() => {
-            use crate::append_admission::{TornTailIdentity, TornTailSite};
+            use crate::append_admission::{Recognised, TornTailIdentity, TornTailSite};
             use remanence_parity::TapeFileKind;
             use remanence_state::tape_log::TailIdentity;
 
             let record = e.torn_tail().expect("guarded torn-tail attachment");
+            match record.recognised {
+                Recognised::TornEnd => {}
+                Recognised::Timeout => {
+                    return Err(failure(
+                        "TornTailIneligible: not a torn end: timeout".into(),
+                    ));
+                }
+                Recognised::DamagedFilemark => {
+                    return Err(failure(
+                        "TornTailIneligible: not a torn end: damaged filemark".into(),
+                    ));
+                }
+            }
             if !record.delimiters.is_empty() {
                 return Err(failure(
                     "CompleteFileAfterCommit: complete file after the committed boundary".into(),
@@ -270,9 +283,13 @@ pub(crate) fn supersede_mounted_tail(
                 .cursor
                 .ok_or_else(|| ineligible("missing committed cursor"))?;
             let site = match record.site {
+                Some(TornTailSite::OwnCloseout) => "own-closeout",
                 Some(TornTailSite::OpenFirstRead) => "open-first-read",
                 Some(TornTailSite::OpenScan) => "open-scan",
                 Some(TornTailSite::NamedFile { .. }) => "named-file",
+                Some(TornTailSite::EndedEod) => "ended-eod",
+                Some(TornTailSite::EndedScan) => "ended-scan",
+                Some(TornTailSite::CursorProof) => "cursor-proof",
                 None => return Err(ineligible("missing inspection site")),
             };
             if last.is_none() {
@@ -283,7 +300,14 @@ pub(crate) fn supersede_mounted_tail(
             }
             let summary = snapshot.tape_summary();
             let mut named_files = Vec::new();
-            let session_id = if named {
+            let session_id = if matches!(
+                record.site,
+                Some(
+                    TornTailSite::NamedFile { .. }
+                        | TornTailSite::EndedEod
+                        | TornTailSite::EndedScan
+                )
+            ) {
                 if summary.open_session.is_some() {
                     return Err(ineligible("named file with an open session"));
                 }

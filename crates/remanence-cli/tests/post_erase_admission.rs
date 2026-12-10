@@ -775,12 +775,19 @@ fn assert_measured_clause(output: &Output, c: u64, expires: bool) {
     .unwrap();
     let error = envelope["error"].as_str().unwrap();
     let without_sentence = error.strip_suffix(". If the drive lost power during a write, `rem tape supersede-tail --acknowledge-tape <label|uuid>`, run with the same drive and state options as this command (such as `--config`, `--device` and `--allow-device`), inspects the tape's suffix at the committed boundary and reports what it finds.");
-    assert_eq!(
+    assert!(
         without_sentence.is_some(),
-        !expires,
-        "only a marked refusal carries inspection guidance"
+        "every recognised refusal carries inspection guidance, including a time-out"
     );
-    let error = without_sentence.unwrap_or(error);
+    let error = without_sentence.unwrap();
+    if expires {
+        assert!(
+            error.contains(&format!(
+                "the drive did not answer the READ at LBA {c} within its time limit; "
+            )),
+            "time-out refusal names its READ and LBA: {error}"
+        );
+    }
     let start = error
         .find("; admission evidence:")
         .expect("admission clause");

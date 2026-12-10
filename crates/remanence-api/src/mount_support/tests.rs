@@ -3737,8 +3737,8 @@ fn plr2a1_baseline_mounted_observations() {
                 tonic::metadata::KeyRef::Ascii(key) => key.as_str(),
                 tonic::metadata::KeyRef::Binary(key) => key.as_str(),
             }).collect();
-            assert_eq!(keys, ["remanence-retry"]);
-            assert!(status.metadata().get("remanence-torn-tail").is_none());
+            assert_eq!(keys, ["remanence-retry", "remanence-torn-tail"]);
+            assert_eq!(status.metadata().get("remanence-torn-tail").unwrap(), "inspect");
         }
     }
 }
@@ -3816,7 +3816,10 @@ fn plr2a2a_fixture(case: &str) -> Plr2a2aFixture {
     let acknowledgement_snapshot = (case == "acknowledged").then(|| lease.freeze().unwrap());
     let mut acknowledged_sequence = None;
     let mut files = vec![];
-    if !matches!(case, "open" | "empty" | "plain-separators") {
+    if !matches!(
+        case,
+        "open" | "empty" | "plain-separators" | "damaged-filemark"
+    ) {
         files.push(TailFile {
             tape_file_number: next_file,
             identity: if case == "torn-prefix" {
@@ -4004,7 +4007,7 @@ fn plr2a2a_fixture(case: &str) -> Plr2a2aFixture {
         let mut w = world.lock().unwrap();
         let tape = w.tapes.get_mut("HAND").unwrap();
         assert_eq!(tape.records.len() as u64, cursor);
-        if case != "empty" {
+        if !matches!(case, "empty" | "timeout") {
             tape.records.extend([
                 Record::Block(block(if case == "foreign" {
                     PLR2A2A_SECOND
@@ -4025,6 +4028,20 @@ fn plr2a2a_fixture(case: &str) -> Plr2a2aFixture {
         w.drive_states.get_mut(&BAY).unwrap().profile =
             remanence_chaos::model::DriveProfile::MeasuredHpLto6;
         w.power_cut_during_write(BAY, keep).unwrap();
+        if case == "damaged-filemark" {
+            w.drive_states.get_mut(&BAY).unwrap().read_sense_at = Some((cursor - 1, (3, 0x11, 0)));
+        }
+        if case == "timeout" {
+            let tape = w.tapes.get_mut("HAND").unwrap();
+            tape.missing_eod_sense = None;
+            tape.short_erased_end = Some(cursor as usize);
+            assert_eq!(tape.records.len() as u64, cursor);
+            w.drive_states
+                .get_mut(&BAY)
+                .unwrap()
+                .measured_timings
+                .read_at_short_erased_end_ms = 3_700_000;
+        }
     }
     Plr2a2aFixture {
         root,
@@ -4215,6 +4232,23 @@ fn plr2a2a_t4_confirmation_refused() {
         error.message().starts_with("SupersedeInspectionOnly:"),
         "{error}"
     );
+}
+
+/// Recognised time-outs and predecessor damage stop before torn-end eligibility checks.
+#[test]
+fn plr2a2a_plr2ar_recognised_refusals() {
+    for (case, message) in [
+        (
+            "damaged-filemark",
+            "TornTailIneligible: not a torn end: damaged filemark",
+        ),
+        ("timeout", "TornTailIneligible: not a torn end: timeout"),
+    ] {
+        let mut f = plr2a2a_fixture(case);
+        let error = plr2a2a_call(&mut f, false).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{case}");
+        assert_eq!(error.message(), message, "{case}");
+    }
 }
 
 /// Compare all received recovery/fence decisions while allowing actor mount bookkeeping.

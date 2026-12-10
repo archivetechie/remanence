@@ -221,3 +221,65 @@ tape_catalog_dir="{0}/cache"
         "finalizing"
     );
 }
+
+/// Ended-tail I/O keeps the inspection marker; a known extra tail remains a fallback.
+#[test]
+fn plr2ar_ended_tail_refusal_uses_admission_funnel() {
+    use crate::append_admission::{
+        AdmissionError, AdmissionErrorKind, TornTailEvidence, TornTailSite,
+    };
+    use remanence_library::outcome::{CommandClass, OperationContext, Phase};
+    use remanence_library::{TapeIoError, TapeIoErrorKind};
+    let uuid = [0x42; 16];
+    let typed = crate::tests::TypedRoot::open();
+    let mut index = typed.catalog().write_handle();
+    let runtime = index.library_runtime().unwrap();
+    let cfg = crate::write_owner::TerminalWriteConfig {
+        checkpoint_journal_dir: runtime.manifest().tape_root().to_path_buf(),
+        authority: crate::write_owner::TerminalAuthority::Typed(runtime),
+        io_memory: crate::io_memory::IoMemoryReservation::new(1024).unwrap(),
+        mounted_endpoint: None,
+    };
+    let source = TapeIoError::new_with_context(
+        TapeIoErrorKind::CheckCondition(remanence_scsi::ScsiError::CheckCondition {
+            sense: vec![0x70, 0, 3, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x11, 0, 0, 0, 0, 0],
+            bytes_transferred: 0,
+        }),
+        CommandClass::Read,
+        OperationContext {
+            phase: Phase::Admission,
+            ..Default::default()
+        },
+    );
+    let record =
+        TornTailEvidence::partial(2, 0, true, vec![], vec![], source.completion_evidence());
+    let mut error = AdmissionError::new(AdmissionErrorKind::SuffixIo {
+        start_lba: 2,
+        source,
+    })
+    .with_torn_tail(record);
+    error.complete_torn_tail(
+        TornTailSite::EndedScan,
+        crate::append_admission::context(uuid, 262144, 0, 2).boundary,
+        &[],
+    );
+    let status =
+        ended_tail_refusal(&AuditActor::System, &mut index, &cfg, uuid, error).unwrap_err();
+    assert!(crate::append_admission::status_marks_torn_tail(&status));
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        status.metadata().get("remanence-torn-tail").unwrap(),
+        "inspect"
+    );
+    let beyond = AdmissionError::new(AdmissionErrorKind::TailBeyondKnownState {
+        tape_uuid: Uuid::from_bytes(uuid),
+        expected_eod_lba: 2,
+        found: vec!["object beyond the named tail".into()],
+        object_ids: vec![],
+    });
+    assert!(
+        ended_tail_refusal(&AuditActor::System, &mut index, &cfg, uuid, beyond)
+            .unwrap()
+            .is_none()
+    );
+}

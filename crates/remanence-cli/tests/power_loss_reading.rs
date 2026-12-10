@@ -708,8 +708,8 @@ fn new_put_finalize_and_supersede_refuse_missing_mark() {
                 );
             } else {
                 assert!(
-                    error.contains("tape identity invalidated"),
-                    "supersede-tail refused by identity invalidation: {error}"
+                    error.contains("SupersedeInspectionOnly: --confirm-supersede cannot discard a torn tail in this build"),
+                    "supersede-tail refuses confirmation after inspecting the ended tail: {error}"
                 );
             }
         }
@@ -1126,8 +1126,8 @@ fn measured_new_put_finalize_and_supersede_refuse_missing_mark() {
                 );
             } else {
                 assert!(
-                    error.contains("tape identity invalidated"),
-                    "supersede-tail refused by identity invalidation: {error}"
+                    error.contains("SupersedeInspectionOnly: --confirm-supersede cannot discard a torn tail in this build"),
+                    "supersede-tail refuses confirmation after inspecting the ended tail: {error}"
                 );
             }
         }

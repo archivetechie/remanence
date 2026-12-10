@@ -847,6 +847,7 @@ fn crash_prefix_can_be_identical_for_distinct_object_identities() {
             None,
             true,
             Some(&tail),
+            false,
         )
         .unwrap();
         let files: Vec<_> = tail.files().unwrap().collect::<Result<_, _>>().unwrap();
@@ -859,7 +860,7 @@ fn crash_prefix_can_be_identical_for_distinct_object_identities() {
         assert_eq!(files[0].known_blocks, 1);
         f.drive.locate(2).unwrap();
         super::session_suffix::named_file(&mut f.drive, &UUID, SIZE, &files[0]).unwrap();
-        super::session_suffix::eod(&mut f.drive, SIZE).unwrap();
+        super::session_suffix::eod(&mut f.drive, SIZE, 3).unwrap();
         for extra in [Record::Block(vec![0; SIZE as usize]), Record::Filemark] {
             f.world
                 .lock()
@@ -1669,7 +1670,7 @@ fn own_closeout_prefix_consumes_every_block_and_proves_eod() {
                     }
                 }
                 f.drive.locate(2).unwrap();
-                let result = super::session_suffix::own_closeout(&mut f.drive, &encoded, SIZE);
+                let result = super::session_suffix::own_closeout(&mut f.drive, &encoded, SIZE, 2);
                 assert_eq!(
                     result.is_ok(),
                     !extra && (!mark || count == encoded.len()),

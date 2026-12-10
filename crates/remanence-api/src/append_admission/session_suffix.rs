@@ -13,7 +13,34 @@ fn contradiction(detail: &str) -> AdmissionError {
     )
 }
 
-pub(super) fn eod(drive: &mut DriveHandle, size: u32) -> Result<(), AdmissionError> {
+/// Keep a recognised failed READ's prefix without changing its Io refusal kind.
+fn read_refusal(
+    e: remanence_library::TapeIoError,
+    start: u64,
+    count: u64,
+    aligned: bool,
+    head: Vec<Vec<u8>>,
+) -> AdmissionError {
+    let read = &e.outcome().evidence;
+    let record = if super::torn_tail_read(read) || super::timed_out_read(read) {
+        let mut record =
+            super::TornTailEvidence::partial(start, count, aligned, Vec::new(), head, read.clone());
+        if super::timed_out_read(read) {
+            record.recognised = super::Recognised::Timeout;
+        }
+        Some(record)
+    } else {
+        None
+    };
+    let error = AdmissionError::from(e);
+    match record {
+        Some(record) => error.with_torn_tail(record),
+        None => error,
+    }
+}
+
+/// Prove physical EOD at the supplied LBA, keeping recognised READ evidence.
+pub(super) fn eod(drive: &mut DriveHandle, size: u32, lba: u64) -> Result<(), AdmissionError> {
     let mut block = vec![0; size as usize];
     match drive.read_block(&mut block) {
         Err(e) if e.is_physical_eod() => Ok(()),
@@ -22,7 +49,7 @@ pub(super) fn eod(drive: &mut DriveHandle, size: u32) -> Result<(), AdmissionErr
             ..
         })
         | Ok(_) => Err(contradiction("unexpected file after named suffix")),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(read_refusal(e, lba, 0, true, Vec::new())),
     }
 }
 
@@ -32,14 +59,20 @@ pub(super) fn own_closeout(
     drive: &mut DriveHandle,
     blocks: &[Vec<u8>],
     size: u32,
+    start: u64,
 ) -> Result<(u64, bool, [u8; 32]), AdmissionError> {
     let mut block = vec![0; size as usize];
     let mut digest = Sha256::new();
     let mut count = 0;
+    let mut head = Vec::new();
+    let mut kept_bytes = 0;
+    let mut aligned = true;
     for expected in blocks {
         match drive.read_block(&mut block) {
             Err(e) if e.is_physical_eod() => return Ok((count, false, digest.finalize().into())),
             Ok(n) if n == expected.len() && block[..n] == expected[..] => {
+                super::TornTailEvidence::keep_block(&mut head, &mut kept_bytes, count, &block[..n]);
+                aligned &= n == size as usize;
                 digest.update(&block);
                 count += 1;
             }
@@ -52,7 +85,7 @@ pub(super) fn own_closeout(
                     "closeout sidecar differs from checked encoding",
                 ))
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(read_refusal(e, start, count, aligned, head)),
         }
     }
     match drive.read_block(&mut block) {
@@ -61,11 +94,17 @@ pub(super) fn own_closeout(
             kind: remanence_library::TapeIoErrorKind::FilemarkEncountered,
             ..
         }) => {
-            eod(drive, size)?;
+            let lba = start + count + 1;
+            eod(drive, size, lba).map_err(|mut error| {
+                if let Some(record) = &mut error.torn_tail {
+                    record.delimiters.push(lba);
+                }
+                error
+            })?;
             Ok((count, true, digest.finalize().into()))
         }
         Ok(_) => Err(contradiction("closeout sidecar exceeds encoded length")),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(read_refusal(e, start, count, aligned, head)),
     }
 }
 
@@ -108,10 +147,12 @@ pub(super) fn named_file(
             }) => break true,
             Err(e) if e.is_physical_eod() => break false,
             Err(e) => {
-                let read = super::torn_tail_read(&e.outcome().evidence)
-                    .then(|| e.outcome().evidence.clone());
+                let read = (super::torn_tail_read(&e.outcome().evidence)
+                    || super::timed_out_read(&e.outcome().evidence))
+                .then(|| e.outcome().evidence.clone());
                 let mut error = AdmissionError::from(e);
                 if let Some(read) = read {
+                    let timeout = super::timed_out_read(&read);
                     let mut record = super::TornTailEvidence::partial(
                         start,
                         count,
@@ -120,6 +161,9 @@ pub(super) fn named_file(
                         kept_head,
                         read,
                     );
+                    if timeout {
+                        record.recognised = super::Recognised::Timeout;
+                    }
                     record.head.observe_named(uuid, size, &file.identity);
                     error = error.with_torn_tail(record);
                 }

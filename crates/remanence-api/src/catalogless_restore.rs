@@ -466,6 +466,7 @@ pub(crate) fn scan_append_suffix(
         prefix,
         inspect_all,
         None,
+        false,
     )
 }
 
@@ -481,6 +482,7 @@ pub(crate) fn scan_append_suffix_observed(
     prefix: Option<&remanence_parity::TerminalPrefixPlan>,
     inspect_all: bool,
     tail: Option<&crate::write_owner::session_tail::SessionTail>,
+    attach: bool,
 ) -> Result<AppendSuffix, crate::append_admission::AdmissionError> {
     use remanence_parity::TapeFileKind;
     use remanence_state::tape_log::{TailFilemark, TailIdentity};
@@ -508,7 +510,7 @@ pub(crate) fn scan_append_suffix_observed(
                     if head.is_empty() {
                         head.extend_from_slice(&block[..n]);
                     }
-                    if tail.is_some() {
+                    if attach {
                         crate::append_admission::TornTailEvidence::keep_block(
                             &mut kept_head,
                             &mut kept_bytes,
@@ -540,6 +542,9 @@ pub(crate) fn scan_append_suffix_observed(
                         }
                         lba = spaced.position_after.lba;
                         if spaced.units_traversed == 1 {
+                            if attach {
+                                delimiters.push(lba);
+                            }
                             break false;
                         }
                         match drive.read_block(&mut block) {
@@ -566,23 +571,28 @@ pub(crate) fn scan_append_suffix_observed(
                     ..
                 }) => {
                     lba = lba.checked_add(1).ok_or("suffix LBA overflow")?;
-                    if tail.is_some() {
+                    if attach {
                         delimiters.push(lba);
                     }
                     break false;
                 }
                 Err(e) if e.is_physical_eod() => break true,
                 Err(e) => {
-                    let read = (tail.is_some()
-                        && crate::append_admission::torn_tail_read(&e.outcome().evidence))
+                    let read = (attach
+                        && (crate::append_admission::torn_tail_read(&e.outcome().evidence)
+                            || crate::append_admission::timed_out_read(&e.outcome().evidence)))
                     .then(|| e.outcome().evidence.clone());
                     let mut error = crate::append_admission::AdmissionError::new(
                         crate::append_admission::AdmissionErrorKind::Io(e),
                     );
                     if let Some(read) = read {
+                        let timeout = crate::append_admission::timed_out_read(&read);
                         let mut record = crate::append_admission::TornTailEvidence::partial(
                             start, blocks, aligned, delimiters, kept_head, read,
                         );
+                        if timeout {
+                            record.recognised = crate::append_admission::Recognised::Timeout;
+                        }
                         record.head.observe_open(tape_uuid, size);
                         error = error.with_torn_tail(record);
                     }

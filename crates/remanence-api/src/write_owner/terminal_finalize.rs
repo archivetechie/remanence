@@ -2043,7 +2043,15 @@ pub(super) fn finalize_terminal_with_parity_journal(
     let named_tail = if prefix_already_journaled || !rewritable {
         None
     } else {
-        admit_ended_tail_for_terminal(checkpoint, drive, selected, prefix.start_lba)?
+        admit_ended_tail_for_terminal(
+            &spec.actor,
+            index,
+            cfg,
+            checkpoint,
+            drive,
+            selected,
+            prefix.start_lba,
+        )?
     };
     let prefix_evidence = if named_tail.is_some() {
         TerminalPrefixReconcileEvidence::TornRewritable
@@ -2391,6 +2399,9 @@ pub(super) fn finish_terminal_tail(
         && parity_progress_from_state(authority.intent.progress).next_component_index() == Some(0)
     {
         admit_ended_tail_for_terminal(
+            &authority.spec.actor,
+            authority.index,
+            cfg,
             authority.checkpoint,
             drive,
             selected,
@@ -3205,6 +3216,9 @@ const fn manual_finalize_progress_name(
 /// terminal plan. Try its exact suffix before interpreting bytes as a partially
 /// written plan; an open crash owner never takes this alternative.
 fn admit_ended_tail_for_terminal(
+    actor: &AuditActor,
+    index: &mut CatalogIndex,
+    cfg: &impl super::terminal_types::TerminalConfig,
     checkpoint: &mut remanence_state::TapeAuthorityLease,
     drive: &mut DriveHandle,
     selected: &SelectedTape,
@@ -3245,16 +3259,36 @@ fn admit_ended_tail_for_terminal(
             }
             Ok(Some(admission))
         }
-        Err(crate::append_admission::AdmissionError {
+        Err(error) => ended_tail_refusal(actor, index, cfg, selected.tape_uuid, error),
+    }
+}
+
+/// Preserve the ended-tail fallback and send all other refusals through admission's funnel.
+fn ended_tail_refusal(
+    actor: &AuditActor,
+    index: &mut CatalogIndex,
+    cfg: &impl super::terminal_types::TerminalConfig,
+    tape_uuid: [u8; 16],
+    error: crate::append_admission::AdmissionError,
+) -> Result<Option<crate::append_admission::AppendAdmission>, Status> {
+    match error {
+        crate::append_admission::AdmissionError {
             kind:
                 crate::append_admission::AdmissionErrorKind::SessionSuffixContradiction { .. }
                 | crate::append_admission::AdmissionErrorKind::TailBeyondKnownState { .. },
             ..
-        }) => Ok(None),
-        Err(error) => Err(super::restore::attach_outcome_retry(
-            &crate::append_admission::admission_error_outcome(&error),
-            Status::failed_precondition(error.to_string()),
-        )),
+        } => Ok(None),
+        error => {
+            let outcome = crate::append_admission::admission_error_outcome(&error);
+            Err(crate::append_admission::daemon_admission_error(
+                actor.clone(),
+                index,
+                &cfg.terminal_config(),
+                tape_uuid,
+                error,
+                &outcome,
+            ))
+        }
     }
 }
 

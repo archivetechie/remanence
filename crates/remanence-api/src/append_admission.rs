@@ -55,9 +55,21 @@ pub(crate) struct AppendContext {
 /// Diagnostic location of the failing forward READ, completed only by admission.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TornTailSite {
+    OwnCloseout,
     OpenFirstRead,
     OpenScan,
     NamedFile { index: usize },
+    EndedEod,
+    EndedScan,
+    CursorProof,
+}
+
+/// The READ failure recognised at the committed boundary or its suffix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Recognised {
+    TornEnd,
+    Timeout,
+    DamagedFilemark,
 }
 
 /// Identity decided from the kept prefix, without accepting the complete file.
@@ -90,6 +102,7 @@ pub(crate) struct TornTailHead {
 /// A partial attachment has no site or cursor until it returns through the funnel.
 #[derive(Debug)]
 pub(crate) struct TornTailEvidence {
+    pub(crate) recognised: Recognised,
     pub(crate) site: Option<TornTailSite>,
     pub(crate) cursor: Option<TapePosition>,
     pub(crate) file_start_lba: u64,
@@ -126,6 +139,7 @@ impl TornTailEvidence {
         read: remanence_library::outcome::CompletionEvidence,
     ) -> Self {
         Self {
+            recognised: Recognised::TornEnd,
             site: None,
             cursor: None,
             file_start_lba: start,
@@ -206,12 +220,19 @@ impl TornTailHead {
     }
 }
 
-/// Only the primary known READ completion with accounted zero bytes is evidence.
+/// A primary known READ with current medium damage recognises a torn end,
+/// including a failure that transferred part of a block.
 pub(crate) fn torn_tail_read(read: &remanence_library::outcome::CompletionEvidence) -> bool {
     read.opcode == Some(0x08)
         && read.completion == remanence_library::outcome::Completion::Known
         && read.current_medium_damage()
-        && read.transferred_bytes == Some(0)
+}
+
+/// Recognise only the host's READ time limit, with unknown command completion.
+pub(crate) fn timed_out_read(read: &remanence_library::outcome::CompletionEvidence) -> bool {
+    read.opcode == Some(0x08)
+        && read.completion == remanence_library::outcome::Completion::Unknown
+        && read.host_status == Some(remanence_scsi::error::SG_ERR_DID_TIME_OUT)
 }
 
 /// Admission failures retain the failed probe even after restoration issues other commands.
@@ -228,6 +249,16 @@ impl std::fmt::Debug for AdmissionError {
 }
 impl std::fmt::Display for AdmissionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(record) = self
+            .torn_tail()
+            .filter(|r| r.recognised == Recognised::Timeout)
+        {
+            write!(
+                f,
+                "the drive did not answer the READ at LBA {} within its time limit; ",
+                record.failing_lba
+            )?;
+        }
         self.kind.fmt(f)?;
         if let Some(evidence) = &self.evidence {
             std::fmt::Display::fmt(evidence, f)?;
@@ -241,7 +272,7 @@ impl std::error::Error for AdmissionError {
     }
 }
 impl AdmissionError {
-    /// Attach the evidence owned by one of the three eligible READ arms.
+    /// Attach the evidence owned by an eligible READ arm.
     pub(crate) fn with_torn_tail(mut self, record: TornTailEvidence) -> Self {
         self.torn_tail = Some(Box::new(record));
         self
@@ -589,7 +620,15 @@ pub(crate) fn admit_append_boundary(
                 }
                 AppendAuthority::Terminal { .. } | AppendAuthority::Session { .. } => {
                     probe_target = Some(ctx.boundary.lba);
-                    prove_position(drive, ctx.boundary, ctx.block_size, generation)?;
+                    prove_position(drive, ctx.boundary, ctx.block_size, generation).map_err(
+                        |error| {
+                            cursor_proof_refusal(
+                                error,
+                                ctx.boundary,
+                                matches!(authority, AppendAuthority::Session { .. }),
+                            )
+                        },
+                    )?;
                     ctx.boundary
                 }
             };
@@ -599,7 +638,12 @@ pub(crate) fn admit_append_boundary(
                 // tail. Every attempted proof restores C before trying another row.
                 if let Some(encoded) = closeout {
                     probe_target = Some(boundary.lba);
-                    match session_suffix::own_closeout(drive, &encoded.blocks, ctx.block_size) {
+                    match session_suffix::own_closeout(
+                        drive,
+                        &encoded.blocks,
+                        ctx.block_size,
+                        boundary.lba,
+                    ) {
                         Ok((count, mark, digest)) if count > 0 => {
                             if let Some(tail) = &recovered_tail {
                                 use remanence_state::tape_log::{TailFilemark, TailIdentity};
@@ -634,9 +678,16 @@ pub(crate) fn admit_append_boundary(
                             ..
                         }) => {
                             probe_target = Some(boundary.lba);
-                            prove_position(drive, boundary, ctx.block_size, generation)?;
+                            prove_position(drive, boundary, ctx.block_size, generation)
+                                .map_err(|error| cursor_proof_refusal(error, ctx.boundary, true))?;
                         }
-                        Err(e) => return Err(e),
+                        Err(mut e) => {
+                            if let Some(record) = &mut e.torn_tail {
+                                record.head.observe_open(&ctx.tape_uuid, ctx.block_size);
+                            }
+                            e.complete_torn_tail(TornTailSite::OwnCloseout, ctx.boundary, &[]);
+                            return Err(e);
+                        }
                     }
                 }
                 if summary.open_session.is_none() {
@@ -684,7 +735,16 @@ pub(crate) fn admit_append_boundary(
                         })?;
                     if !reached_eod {
                         probe_target = Some(named_end);
-                        match session_suffix::eod(drive, ctx.block_size) {
+                        match session_suffix::eod(drive, ctx.block_size, named_end).map_err(
+                            |mut e| {
+                                e.complete_torn_tail(
+                                    TornTailSite::EndedEod,
+                                    ctx.boundary,
+                                    &named_delimiters,
+                                );
+                                e
+                            },
+                        ) {
                             Err(AdmissionError {
                                 kind: AdmissionErrorKind::Unproved(_),
                                 ..
@@ -704,7 +764,14 @@ pub(crate) fn admit_append_boundary(
                                     },
                                     ctx.block_size,
                                     generation,
-                                )?;
+                                )
+                                .map_err(|error| {
+                                    cursor_proof_refusal(
+                                        error,
+                                        ctx.boundary,
+                                        named_end == boundary.lba,
+                                    )
+                                })?;
                                 probe_target = Some(named_end);
                                 let suffix = scan_append_suffix_observed(
                                     drive,
@@ -715,15 +782,30 @@ pub(crate) fn admit_append_boundary(
                                     ctx.terminal_prefix.as_ref(),
                                     true,
                                     None,
+                                    true,
                                 )
                                 .map_err(|error| match error {
                                     AdmissionError {
                                         kind: AdmissionErrorKind::Io(source),
+                                        torn_tail,
                                         ..
-                                    } => AdmissionError::new(AdmissionErrorKind::SuffixIo {
-                                        start_lba: named_end,
-                                        source,
-                                    }),
+                                    } => {
+                                        let mut error =
+                                            AdmissionError::new(AdmissionErrorKind::SuffixIo {
+                                                start_lba: named_end,
+                                                source,
+                                            });
+                                        error.torn_tail = torn_tail;
+                                        error.complete_torn_tail(
+                                            TornTailSite::EndedScan,
+                                            ctx.boundary,
+                                            &named_delimiters,
+                                        );
+                                        if let Some(record) = &mut error.torn_tail {
+                                            record.delimiters.sort_unstable();
+                                        }
+                                        error
+                                    }
                                     other => other,
                                 })?;
                                 let mut found = suffix.objects.clone();
@@ -773,34 +855,41 @@ pub(crate) fn admit_append_boundary(
                 }) => {}
                 Err(source) => {
                     let read = (recovered_tail.is_some()
-                        && torn_tail_read(&source.outcome().evidence))
+                        && (torn_tail_read(&source.outcome().evidence)
+                            || timed_out_read(&source.outcome().evidence)))
                     .then(|| source.outcome().evidence.clone());
                     let mut error = AdmissionError::new(AdmissionErrorKind::SuffixIo {
                         start_lba: boundary.lba,
                         source,
                     });
                     if let Some(read) = read {
-                        error = error.with_torn_tail(TornTailEvidence::partial(
+                        let timeout = timed_out_read(&read);
+                        let mut record = TornTailEvidence::partial(
                             boundary.lba,
                             0,
                             true,
                             Vec::new(),
                             Vec::new(),
                             read,
-                        ));
-                        error
-                            .torn_tail
-                            .as_mut()
-                            .expect("attached in this arm")
-                            .head
-                            .observe_open(&ctx.tape_uuid, ctx.block_size);
+                        );
+                        if timeout {
+                            record.recognised = Recognised::Timeout;
+                        }
+                        record.head.observe_open(&ctx.tape_uuid, ctx.block_size);
+                        error = error.with_torn_tail(record);
                         error.complete_torn_tail(TornTailSite::OpenFirstRead, ctx.boundary, &[]);
                     }
                     return Err(error);
                 }
             };
             probe_target = Some(boundary.lba);
-            prove_position(drive, boundary, ctx.block_size, generation)?;
+            prove_position(drive, boundary, ctx.block_size, generation).map_err(|error| {
+                cursor_proof_refusal(
+                    error,
+                    ctx.boundary,
+                    matches!(authority, AppendAuthority::Session { .. }),
+                )
+            })?;
             let plan = match &authority {
                 AppendAuthority::Terminal { plan } => Some(*plan),
                 _ => None,
@@ -815,6 +904,7 @@ pub(crate) fn admit_append_boundary(
                 ctx.terminal_prefix.as_ref(),
                 ctx.inspect_all || recovered_tail.is_some(),
                 recovered_tail.as_ref(),
+                recovered_tail.is_some(),
             )
             .map_err(|error| match error {
                 AdmissionError {
@@ -983,6 +1073,33 @@ pub(crate) fn admit_append_boundary(
         error.finish();
         error
     })
+}
+
+/// Keep damage to C's predecessor filemark only for a session's cursor proof.
+/// LOCATE, READ POSITION and time-outs retain their ordinary refusal.
+fn cursor_proof_refusal(
+    mut error: AdmissionError,
+    boundary: TapePosition,
+    session_cursor: bool,
+) -> AdmissionError {
+    if !session_cursor {
+        return error;
+    }
+    let Some(predecessor) = boundary.lba.checked_sub(1) else {
+        return error;
+    };
+    let AdmissionErrorKind::Io(source) = &error.kind else {
+        return error;
+    };
+    let read = source.completion_evidence();
+    if torn_tail_read(&read) {
+        let mut record =
+            TornTailEvidence::partial(predecessor, 0, true, Vec::new(), Vec::new(), read);
+        record.recognised = Recognised::DamagedFilemark;
+        error = error.with_torn_tail(record);
+        error.complete_torn_tail(TornTailSite::CursorProof, boundary, &[]);
+    }
+    error
 }
 
 fn prove_position(
