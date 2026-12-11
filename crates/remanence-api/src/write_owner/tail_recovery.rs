@@ -30,6 +30,314 @@ fn inspection_line(value: &str) -> String {
     line
 }
 
+// The production stretch protects at least 64 MiB and 256 physical positions.
+// Test support is enabled only by dev-dependencies under workspace resolver 2.
+#[cfg(not(any(test, feature = "test-support")))]
+const STRETCH_POSITIONS: u64 = 256;
+#[cfg(any(test, feature = "test-support"))]
+const STRETCH_POSITIONS: u64 = 2;
+#[cfg(not(any(test, feature = "test-support")))]
+const STRETCH_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(any(test, feature = "test-support"))]
+const STRETCH_BYTES: u64 = 0;
+
+/// One catalogue placement, retained even when its failure must defer to tape evidence.
+struct InspectionStretch {
+    count: u64,
+    first: Option<u64>,
+    placement: Result<Vec<PlacedFile>, String>,
+}
+
+/// A committed file's data interval excludes its trailing filemark.
+struct PlacedFile {
+    start: u64,
+    mark: u64,
+    number: u64,
+    name: String,
+}
+
+impl InspectionStretch {
+    /// Compute the stretch and catalogue-only placement once, before either rule.
+    fn new(index: &remanence_state::CatalogIndex, uuid: &[u8; 16], c: u64, size: u32) -> Self {
+        let (positions, bytes) = (STRETCH_POSITIONS, STRETCH_BYTES);
+        #[cfg(test)]
+        let (positions, bytes) = if super::tests::PLR2I_PRODUCTION_STRETCH.get() {
+            (256, 64 * 1024 * 1024)
+        } else {
+            (positions, bytes)
+        };
+        let count = positions.max(bytes.div_ceil(u64::from(size)));
+        let first = (c > count + 1).then(|| c - count);
+        let placement = (|| {
+            let files = index.list_tape_files(uuid).map_err(|e| e.to_string())?;
+            let mut placed = Vec::new();
+            for file in &files {
+                let start =
+                    super::restore::derive_physical_file_start_lba(&files, file.tape_file_number)
+                        .ok_or_else(|| {
+                        format!(
+                            "catalogue cannot place file {} before LBA {c}",
+                            file.tape_file_number
+                        )
+                    })?;
+                if start >= c {
+                    break;
+                }
+                let mark = start
+                    .checked_add(file.block_count)
+                    .ok_or_else(|| format!("catalogue file placement overflows before LBA {c}"))?;
+                let name = match &file.object_id {
+                    Some(id) => format!("object {id}"),
+                    None => format!("{} file {}", file.kind, file.tape_file_number),
+                };
+                placed.push(PlacedFile {
+                    start,
+                    mark,
+                    number: file.tape_file_number,
+                    name,
+                });
+            }
+            if placed.last().and_then(|f| f.mark.checked_add(1)) != Some(c) {
+                return Err(format!(
+                    "catalogue's last file does not end at committed boundary LBA {c}"
+                ));
+            }
+            Ok(placed)
+        })();
+        Self {
+            count,
+            first,
+            placement,
+        }
+    }
+
+    /// Only data blocks intersecting the stretch name a file, never its mark alone.
+    fn wire(&self, files: &[PlacedFile]) -> crate::pb::TornTailStretch {
+        crate::pb::TornTailStretch {
+            first_position: self.first,
+            position_count: Some(self.count),
+            files: files
+                .iter()
+                .filter(|f| f.start < f.mark && f.mark > self.first.expect("non-bootstrap stretch"))
+                .map(|f| crate::pb::TornTailStretchFile {
+                    name: inspection_line(&f.name),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Format evidence for a refusal without parsing or classifying sense text.
+fn inspection_answer(error: &remanence_library::TapeIoError) -> String {
+    let evidence = error.completion_evidence();
+    if crate::append_admission::timed_out_read(&evidence) {
+        "no answer within its time limit".into()
+    } else if let Some(s) = evidence.current_sense() {
+        format!("{:02x}/{:02x}/{:02x}", s.key, s.asc, s.ascq)
+    } else {
+        error.to_string()
+    }
+}
+
+/// A command that says too little about the saved stretch or torn end fails closed.
+fn unclassified(command: &str, lba: u64, answer: impl std::fmt::Display) -> tonic::Status {
+    tonic::Status::failed_precondition(format!(
+        "TornTailUnclassified: {command} at LBA {lba} answered {answer}; nothing was written."
+    ))
+}
+
+/// Every inspection LOCATE must return the exact partition and position requested.
+fn inspection_locate(
+    drive: &mut DriveHandle,
+    partition: u32,
+    lba: u64,
+) -> Result<(), tonic::Status> {
+    match drive.locate(lba) {
+        Ok(p) if p.partition == partition && p.lba == lba => Ok(()),
+        Ok(p) => Err(unclassified(
+            "LOCATE",
+            lba,
+            format!("position {}:{}", p.partition, p.lba),
+        )),
+        Err(e) => Err(unclassified("LOCATE", lba, inspection_answer(&e))),
+    }
+}
+
+/// Rule 0 reads each saved physical position once; future repair adds digests here.
+fn inspect_saved_stretch(
+    drive: &mut DriveHandle,
+    partition: u32,
+    c: u64,
+    size: u32,
+    stretch: &InspectionStretch,
+) -> Result<(), tonic::Status> {
+    use remanence_library::TapeIoErrorKind;
+    let Some(first) = stretch.first else {
+        return Ok(());
+    };
+    inspection_locate(drive, partition, first)?;
+    let mut buffer = vec![0; size as usize];
+    for lba in first..c {
+        match drive.read_block(&mut buffer) {
+            Ok(n) if n == size as usize && lba != c - 1 => {}
+            Ok(n) => return Err(tonic::Status::failed_precondition(format!(
+                "TornTailIneligible: saved position at LBA {lba} answered a block of {n} bytes; expected {}",
+                if lba == c - 1 { "the committed filemark" } else { "a whole block or filemark" }
+            ))),
+            Err(e) if matches!(e.kind, TapeIoErrorKind::FilemarkEncountered) => {}
+            Err(e) if matches!(e.kind, TapeIoErrorKind::ReadBufferTooSmall { .. }) => {
+                return Err(tonic::Status::failed_precondition(format!("TornTailIneligible: saved block at LBA {lba} has another length: {e}")));
+            }
+            Err(e) => {
+                let evidence = e.completion_evidence();
+                if evidence.current_medium_damage() || e.is_physical_eod() || crate::append_admission::timed_out_read(&evidence) {
+                    let kind = match &stretch.placement {
+                        Err(_) => "block or filemark",
+                        Ok(files) if lba == c - 1 || files.iter().any(|f| f.mark == lba) => "filemark",
+                        Ok(_) => "block",
+                    };
+                    return Err(tonic::Status::failed_precondition(format!(
+                        "TornTailDamagedStretch: the saved {kind} at LBA {lba} did not read ({}); nothing was written. Copy the tape's files elsewhere, then retire it with rem tape retire (which refuses while parity closeout is due). If supersede-tail already ran on this cartridge since it was loaded, reload it and run supersede-tail again.", inspection_answer(&e)
+                    )));
+                }
+                return Err(unclassified("READ", lba, inspection_answer(&e)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rule 1 keeps one READ and at most one SPACE; None hands off to existing admission.
+fn inspect_torn_end(
+    drive: &mut DriveHandle,
+    uuid: &[u8; 16],
+    size: u32,
+    cursor: remanence_library::TapePosition,
+    snapshot: &remanence_state::tape_log::authority::AuthoritySnapshot,
+    stretch: &InspectionStretch,
+) -> Result<
+    Option<(
+        crate::append_admission::TornTailEvidence,
+        crate::pb::TornTailShape,
+    )>,
+    tonic::Status,
+> {
+    use crate::append_admission::{TornTailEvidence, TornTailIdentity, TornTailSite};
+    use crate::pb::TornTailShape;
+    use remanence_library::{SpaceKind, TapeIoErrorKind};
+    use remanence_parity::TapeFileKind;
+    let c = cursor.lba;
+    inspect_saved_stretch(drive, cursor.partition, c, size, stretch)?;
+    if stretch.first.is_none() {
+        inspection_locate(drive, cursor.partition, c)?;
+    }
+    let mut bytes = vec![0; size as usize];
+    let (moved, whole, read) = match drive.read_block(&mut bytes) {
+        Ok(n) if n == size as usize => {
+            let read = drive
+                .last_command_outcome()
+                .ok_or_else(|| unclassified("READ", c, "no completion evidence"))?
+                .evidence
+                .clone();
+            (n, true, read)
+        }
+        Ok(n) => return Err(unclassified("READ", c, format!("a block of {n} bytes"))),
+        Err(e) if e.is_physical_eod() || matches!(e.kind, TapeIoErrorKind::FilemarkEncountered) => {
+            return Ok(None)
+        }
+        Err(e) => {
+            let read = e.completion_evidence();
+            if !matches!(e.kind, TapeIoErrorKind::ReadBufferTooSmall { .. })
+                && read.current_medium_damage()
+                && read.transferred_bytes.is_some_and(|n| n <= u64::from(size))
+            {
+                (
+                    read.transferred_bytes.expect("known byte count") as usize,
+                    false,
+                    read,
+                )
+            } else {
+                return Err(unclassified("READ", c, inspection_answer(&e)));
+            }
+        }
+    };
+    bytes.truncate(moved);
+    let mut record = TornTailEvidence::partial(
+        c,
+        u64::from(whole),
+        true,
+        vec![],
+        if moved == 0 { vec![] } else { vec![bytes] },
+        read,
+    );
+    record.cursor = Some(cursor);
+    record.failing_lba = c;
+    let summary = snapshot.tape_summary();
+    let named = summary.open_session.is_none()
+        && summary
+            .last_session_end
+            .as_ref()
+            .is_some_and(|e| e.tail_file_count > 0);
+    record.site = Some(if summary.open_session.is_some() {
+        TornTailSite::OpenFirstRead
+    } else {
+        TornTailSite::EndedEod
+    });
+    if moved == 0 {
+        return Ok(Some((record, TornTailShape::NothingReadable)));
+    }
+    record.head.observe_open(uuid, size);
+    if record.head.kind == Some(TapeFileKind::ParitySidecar) {
+        return Err(tonic::Status::failed_precondition(
+            "TornTailForeignHead: parity sidecar at the committed boundary",
+        ));
+    }
+    if named {
+        let mut first = true;
+        snapshot
+            .visit_session_tail(&mut |file| {
+                if first {
+                    record.head.observe_named(uuid, size, &file.identity);
+                    first = false;
+                }
+                Ok(())
+            })
+            .map_err(crate::status_from_state_error)?;
+        record.site = Some(TornTailSite::NamedFile { index: 0 });
+        if let TornTailIdentity::Differs { reason } = &record.head.identity {
+            return Err(tonic::Status::failed_precondition(format!(
+                "TornTailForeignHead: {}",
+                inspection_line(reason)
+            )));
+        }
+    } else if record.head.bootstrap_magic == Some(true) {
+        return Err(tonic::Status::failed_precondition(
+            "TornTailForeignHead: bootstrap header at the committed boundary",
+        ));
+    }
+    if !whole {
+        inspection_locate(drive, cursor.partition, c)?;
+    }
+    match drive.space(1, SpaceKind::Filemarks) {
+        Ok(s) if s.units_traversed == 1 => Ok(None),
+        Ok(s)
+            if s.stopped_at_boundary
+                && s.units_traversed == 0
+                && drive.last_command_outcome().is_some_and(|o| {
+                    o.evidence.opcode == Some(0x11)
+                        && o.evidence
+                            .current_sense()
+                            .is_some_and(|s| (s.key, s.asc, s.ascq) == (8, 0, 5))
+                }) =>
+        {
+            Ok(Some((record, TornTailShape::TornFile)))
+        }
+        Err(e) if e.is_end_of_data_not_found(0x11) => Ok(Some((record, TornTailShape::TornFile))),
+        Ok(s) => Err(unclassified("SPACE", c, format!("{s:?}"))),
+        Err(e) => Err(unclassified("SPACE", c, inspection_answer(&e))),
+    }
+}
+
 /// Explicit recovery shared by standalone ownership and the library drive actor.
 /// Confirmation, rescan, source publication, and mutation all retain the same exclusive lease.
 #[allow(clippy::too_many_arguments)]
@@ -215,11 +523,295 @@ pub(crate) fn supersede_mounted_tail(
         .is_some_and(|ack| {
             ack.session_id.is_none() && ack.preview_digest.is_none() && ack.tail_file_count == 0
         });
-    let (found, missing_filemark, already_recovered) = match admit_append_boundary(
-        drive,
-        authority(),
-        make_context(),
-    ) {
+    let summary = snapshot.tape_summary();
+    let stretch = last
+        .as_ref()
+        .filter(|last| {
+            summary.open_session.is_some()
+                || summary.last_session_end.as_ref().is_some_and(|end| {
+                    end.cursor.partition == last.cursor.partition
+                        && end.cursor.lba == last.cursor.lba
+                })
+        })
+        .map(|last| InspectionStretch::new(index, &tape_uuid, last.cursor.lba, size));
+    let inspected = if let Some(stretch) = &stretch {
+        inspect_torn_end(
+            drive,
+            &tape_uuid,
+            size,
+            remanence_library::TapePosition {
+                lba: last.as_ref().expect("committed file").cursor.lba,
+                partition: last.as_ref().expect("committed file").cursor.partition,
+                beginning_of_partition: false,
+                end_of_partition: false,
+                block_position_end_of_warning: false,
+            },
+            &snapshot,
+            stretch,
+        )?
+    } else {
+        None
+    };
+    let admission = if inspected.is_none() {
+        Some(admit_append_boundary(drive, authority(), make_context()))
+    } else {
+        None
+    };
+    let record = inspected.as_ref().map(|(record, _)| record).or_else(|| {
+        admission
+            .as_ref()
+            .and_then(|result| result.as_ref().err())
+            .and_then(|e| e.torn_tail())
+    });
+    if let Some(record) = record {
+        use crate::append_admission::{Recognised, TornTailIdentity, TornTailSite};
+        use remanence_parity::TapeFileKind;
+        use remanence_state::tape_log::TailIdentity;
+        match record.recognised {
+            Recognised::TornEnd => {}
+            Recognised::Timeout => {
+                return Err(failure(
+                    "TornTailIneligible: not a torn end: timeout".into(),
+                ));
+            }
+            Recognised::DamagedFilemark => {
+                return Err(failure(
+                    "TornTailIneligible: not a torn end: damaged filemark".into(),
+                ));
+            }
+        }
+        if !record.delimiters.is_empty() {
+            return Err(failure(
+                    "CompleteFileAfterCommit: complete file after the committed boundary; this build cannot discard complete files. Copy the tape's files elsewhere with rem tape restore --scan (on a drive outside a library), or retire the tape with rem tape retire (which refuses while parity closeout is due), or wait for a build that can discard them.".into(),
+                ));
+        }
+        if stretch.is_some() && inspected.is_none() {
+            return Err(unclassified(
+                "admission",
+                record.failing_lba,
+                "a torn record after rule 1 handed off",
+            ));
+        }
+        if !record.aligned {
+            return Err(failure(
+                "TornTailGeometry: retained prefix is not block aligned".into(),
+            ));
+        }
+        let named = matches!(record.site, Some(TornTailSite::NamedFile { .. }));
+        if named {
+            if let TornTailIdentity::Differs { reason } = &record.head.identity {
+                return Err(failure(format!(
+                    "TornTailForeignHead: {}",
+                    inspection_line(reason)
+                )));
+            }
+        } else if record.head.bootstrap_magic == Some(true) {
+            return Err(failure(
+                "TornTailForeignHead: bootstrap header at the committed boundary".into(),
+            ));
+        }
+        let ineligible = |reason: &str| failure(format!("TornTailIneligible: {reason}"));
+        let cursor = record
+            .cursor
+            .ok_or_else(|| ineligible("missing committed cursor"))?;
+        let site = match record.site {
+            Some(TornTailSite::OwnCloseout) => "own-closeout",
+            Some(TornTailSite::OpenFirstRead) => "open-first-read",
+            Some(TornTailSite::OpenScan) => "open-scan",
+            Some(TornTailSite::NamedFile { .. }) => "named-file",
+            Some(TornTailSite::EndedEod) => "ended-eod",
+            Some(TornTailSite::EndedScan) => "ended-scan",
+            Some(TornTailSite::CursorProof) => "cursor-proof",
+            None => return Err(ineligible("missing inspection site")),
+        };
+        if last.is_none() {
+            return Err(ineligible("fresh or bootstrap authority"));
+        }
+        let inspection_stretch = if let Some(stretch) = &stretch {
+            let summary = snapshot.tape_summary();
+            if summary.open_session.is_none()
+                && summary
+                    .last_session_end
+                    .as_ref()
+                    .is_some_and(|e| e.tail_file_count == 0)
+                && !summary.closeout_due()
+            {
+                return Err(failure(format!("TornTailIneligible: the session ended at LBA {} naming no files after it, as happens after a restore from an older copy of the state; supersede-tail cannot repair it. The tape stays readable and closed for writing. Keep it so, withdraw it with rem tape retire, or start the service from a newer copy of the state directory.", cursor.lba)));
+            }
+            let files = stretch.placement.as_ref().map_err(|e| ineligible(e))?;
+            if stretch.first.is_none() {
+                let names = files
+                    .iter()
+                    .filter(|f| f.number != 0 && f.start < f.mark)
+                    .map(|f| inspection_line(&f.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(failure(format!("TornTailNearBootstrap: the committed boundary at LBA {} is within the tape's first {} positions, where a repair would rewrite the tape's label; files there: {names}. Copy them elsewhere and retire the tape.", cursor.lba, stretch.count)));
+            }
+            Some(stretch.wire(files))
+        } else {
+            None
+        };
+        if repaired_tail {
+            return Err(ineligible("repair pending"));
+        }
+        let summary = snapshot.tape_summary();
+        let mut named_files = Vec::new();
+        let session_id = if matches!(
+            record.site,
+            Some(TornTailSite::NamedFile { .. } | TornTailSite::EndedEod | TornTailSite::EndedScan)
+        ) {
+            if summary.open_session.is_some() {
+                return Err(ineligible("named file with an open session"));
+            }
+            let ending = summary
+                .last_session_end
+                .as_ref()
+                .ok_or_else(|| ineligible("named file without an ended session"))?;
+            if ending.cursor.partition != cursor.partition || ending.cursor.lba != cursor.lba {
+                return Err(ineligible(
+                    "ended session cursor differs from the committed boundary",
+                ));
+            }
+            let mut first_torn_prefix = false;
+            snapshot
+                .visit_session_tail(&mut |file| {
+                    if named_files.is_empty() {
+                        first_torn_prefix = matches!(file.identity, TailIdentity::TornPrefix(_));
+                    }
+                    let name = match &file.identity {
+                        TailIdentity::Object(id) => format!("object {id}"),
+                        TailIdentity::Sidecar(hash) => format!(
+                            "sidecar {}",
+                            hash[..8]
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect::<String>()
+                        ),
+                        TailIdentity::TornPrefix(_) => {
+                            format!("torn-prefix {} blocks", file.known_blocks)
+                        }
+                    };
+                    named_files.push(inspection_line(&name));
+                    Ok(())
+                })
+                .map_err(|error| failure(error.to_string()))?;
+            if first_torn_prefix {
+                return Err(ineligible("first tail file is TornPrefix"));
+            }
+            if ending.synchronized_tail_blocks > 0 {
+                return Err(ineligible("synchronized tail blocks exceed zero"));
+            }
+            if ending
+                .proved_eod
+                .is_some_and(|eod_lba| eod_lba != cursor.lba)
+            {
+                return Err(ineligible("proved EOD differs from the committed boundary"));
+            }
+            // The preceding check returns for every other Some value, leaving only C's LBA.
+            if ending.proved_eod.is_some()
+                && (record.blocks_read > 0
+                    || (inspected.is_some() && !record.head.blocks.is_empty()))
+            {
+                return Err(ineligible(
+                    "proved EOD at the committed boundary contradicts readable blocks",
+                ));
+            }
+            ending.session_id
+        } else {
+            summary
+                .open_session
+                .as_ref()
+                .ok_or_else(|| ineligible("open site without an open session"))?
+                .session_id
+        };
+        if library.contradicted(tape_uuid) {
+            let message = format!(
+                "TornTailContradicted: {}",
+                crate::tape_admission::contradiction_text(tape_uuid, "supersede-tail")
+            );
+            tracing::warn!(%message, "torn-tail inspection refused");
+            return Err(failure(message));
+        }
+        if let Some(ack) = library
+            .supersede_for_session(
+                lib::TapeRef {
+                    uuid: tape_uuid,
+                    incarnation: snapshot.log_reference().1,
+                },
+                session_id,
+            )
+            .map_err(|error| failure(error.to_string()))?
+        {
+            return Err(failure(format!(
+                "TornTailAcknowledged: session acknowledged at tape-log sequence {}",
+                ack.at.sequence
+            )));
+        }
+        if confirmation_supplied {
+            return Err(failure(
+                "SupersedeInspectionOnly: torn-tail inspection cannot confirm a discard".into(),
+            ));
+        }
+        let head = if named {
+            match (&record.head.identity, named_files.first()) {
+                (TornTailIdentity::Matches, Some(first)) => format!("matches {first}"),
+                _ => "unknown".into(),
+            }
+        } else if record.head.blocks.is_empty() {
+            "unknown".into()
+        } else {
+            match record.head.kind {
+                Some(TapeFileKind::ParitySidecar) => "parity-sidecar".into(),
+                Some(TapeFileKind::ParityMap) => "parity-map".into(),
+                Some(TapeFileKind::Bootstrap) => "bootstrap".into(),
+                Some(TapeFileKind::TapeIndexReplica) => "tape-index-replica".into(),
+                Some(TapeFileKind::IndexSeparationExtent) => "index-separation-extent".into(),
+                Some(TapeFileKind::Object) | None => match &record.head.identity {
+                    TornTailIdentity::Object { object_id, .. } => format!("object {object_id}"),
+                    TornTailIdentity::Unrecognised => "unrecognised".into(),
+                    TornTailIdentity::Invalid { reason } => format!("invalid: {reason}"),
+                    _ => "unknown".into(),
+                },
+            }
+        };
+        return Ok(SupersedeResult::InspectionOnly {
+            inspection: crate::pb::TornTailInspection {
+                site: if inspected.is_some() {
+                    "inspection"
+                } else {
+                    site
+                }
+                .into(),
+                cursor_partition: cursor.partition,
+                cursor_lba: cursor.lba,
+                file_start_lba: record.file_start_lba,
+                failing_lba: record.failing_lba,
+                blocks_read: record.blocks_read,
+                read_sense: record
+                    .read
+                    .current_sense()
+                    .map_or_else(String::new, |sense| {
+                        format!("{:02x}/{:02x}/{:02x}", sense.key, sense.asc, sense.ascq)
+                    }),
+                accounted_bytes: record.read.transferred_bytes,
+                host_bytes: record.read.host_transferred_bytes,
+                head: inspection_line(&head),
+                named_files,
+                shape: inspected.as_ref().map_or(0, |(_, shape)| *shape as i32),
+                stretch: inspection_stretch,
+                path: if inspected.is_some() {
+                    crate::pb::SupersedePath::Repair as i32
+                } else {
+                    0
+                },
+            },
+            sequence,
+        });
+    }
+    let (found, missing_filemark, already_recovered) = match admission
+        .expect("hand-off to admission")
+    {
         Err(crate::append_admission::AdmissionError {
             kind: crate::append_admission::AdmissionErrorKind::TailBeyondKnownState { .. },
             ..
@@ -236,212 +828,6 @@ pub(crate) fn supersede_mounted_tail(
             kind: crate::append_admission::AdmissionErrorKind::MissingBootstrapFilemark,
             ..
         }) => (Vec::new(), true, false),
-        Err(e) if e.torn_tail().is_some() => {
-            use crate::append_admission::{Recognised, TornTailIdentity, TornTailSite};
-            use remanence_parity::TapeFileKind;
-            use remanence_state::tape_log::TailIdentity;
-
-            let record = e.torn_tail().expect("guarded torn-tail attachment");
-            match record.recognised {
-                Recognised::TornEnd => {}
-                Recognised::Timeout => {
-                    return Err(failure(
-                        "TornTailIneligible: not a torn end: timeout".into(),
-                    ));
-                }
-                Recognised::DamagedFilemark => {
-                    return Err(failure(
-                        "TornTailIneligible: not a torn end: damaged filemark".into(),
-                    ));
-                }
-            }
-            if !record.delimiters.is_empty() {
-                return Err(failure(
-                    "CompleteFileAfterCommit: complete file after the committed boundary".into(),
-                ));
-            }
-            if !record.aligned {
-                return Err(failure(
-                    "TornTailGeometry: retained prefix is not block aligned".into(),
-                ));
-            }
-            let named = matches!(record.site, Some(TornTailSite::NamedFile { .. }));
-            if named {
-                if let TornTailIdentity::Differs { reason } = &record.head.identity {
-                    return Err(failure(format!(
-                        "TornTailForeignHead: {}",
-                        inspection_line(reason)
-                    )));
-                }
-            } else if record.head.bootstrap_magic == Some(true) {
-                return Err(failure(
-                    "TornTailForeignHead: bootstrap header at the committed boundary".into(),
-                ));
-            }
-            let ineligible = |reason: &str| failure(format!("TornTailIneligible: {reason}"));
-            let cursor = record
-                .cursor
-                .ok_or_else(|| ineligible("missing committed cursor"))?;
-            let site = match record.site {
-                Some(TornTailSite::OwnCloseout) => "own-closeout",
-                Some(TornTailSite::OpenFirstRead) => "open-first-read",
-                Some(TornTailSite::OpenScan) => "open-scan",
-                Some(TornTailSite::NamedFile { .. }) => "named-file",
-                Some(TornTailSite::EndedEod) => "ended-eod",
-                Some(TornTailSite::EndedScan) => "ended-scan",
-                Some(TornTailSite::CursorProof) => "cursor-proof",
-                None => return Err(ineligible("missing inspection site")),
-            };
-            if last.is_none() {
-                return Err(ineligible("fresh or bootstrap authority"));
-            }
-            if repaired_tail {
-                return Err(ineligible("repair pending"));
-            }
-            let summary = snapshot.tape_summary();
-            let mut named_files = Vec::new();
-            let session_id = if matches!(
-                record.site,
-                Some(
-                    TornTailSite::NamedFile { .. }
-                        | TornTailSite::EndedEod
-                        | TornTailSite::EndedScan
-                )
-            ) {
-                if summary.open_session.is_some() {
-                    return Err(ineligible("named file with an open session"));
-                }
-                let ending = summary
-                    .last_session_end
-                    .as_ref()
-                    .ok_or_else(|| ineligible("named file without an ended session"))?;
-                if ending.cursor.partition != cursor.partition || ending.cursor.lba != cursor.lba {
-                    return Err(ineligible(
-                        "ended session cursor differs from the committed boundary",
-                    ));
-                }
-                let mut first_torn_prefix = false;
-                snapshot
-                    .visit_session_tail(&mut |file| {
-                        if named_files.is_empty() {
-                            first_torn_prefix =
-                                matches!(file.identity, TailIdentity::TornPrefix(_));
-                        }
-                        let name = match &file.identity {
-                            TailIdentity::Object(id) => format!("object {id}"),
-                            TailIdentity::Sidecar(hash) => format!(
-                                "sidecar {}",
-                                hash[..8]
-                                    .iter()
-                                    .map(|byte| format!("{byte:02x}"))
-                                    .collect::<String>()
-                            ),
-                            TailIdentity::TornPrefix(_) => {
-                                format!("torn-prefix {} blocks", file.known_blocks)
-                            }
-                        };
-                        named_files.push(inspection_line(&name));
-                        Ok(())
-                    })
-                    .map_err(|error| failure(error.to_string()))?;
-                if first_torn_prefix {
-                    return Err(ineligible("first tail file is TornPrefix"));
-                }
-                if ending.synchronized_tail_blocks > 0 {
-                    return Err(ineligible("synchronized tail blocks exceed zero"));
-                }
-                if ending
-                    .proved_eod
-                    .is_some_and(|eod_lba| eod_lba != cursor.lba)
-                {
-                    return Err(ineligible("proved EOD differs from the committed boundary"));
-                }
-                // The preceding check returns for every other Some value, leaving only C's LBA.
-                if ending.proved_eod.is_some() && record.blocks_read > 0 {
-                    return Err(ineligible(
-                        "proved EOD at the committed boundary contradicts readable blocks",
-                    ));
-                }
-                ending.session_id
-            } else {
-                summary
-                    .open_session
-                    .as_ref()
-                    .ok_or_else(|| ineligible("open site without an open session"))?
-                    .session_id
-            };
-            if library.contradicted(tape_uuid) {
-                let message = format!(
-                    "TornTailContradicted: {}",
-                    crate::tape_admission::contradiction_text(tape_uuid, "supersede-tail")
-                );
-                tracing::warn!(%message, "torn-tail inspection refused");
-                return Err(failure(message));
-            }
-            if let Some(ack) = library
-                .supersede_for_session(
-                    lib::TapeRef {
-                        uuid: tape_uuid,
-                        incarnation: snapshot.log_reference().1,
-                    },
-                    session_id,
-                )
-                .map_err(|error| failure(error.to_string()))?
-            {
-                return Err(failure(format!(
-                    "TornTailAcknowledged: session acknowledged at tape-log sequence {}",
-                    ack.at.sequence
-                )));
-            }
-            if confirmation_supplied {
-                return Err(failure(
-                    "SupersedeInspectionOnly: torn-tail inspection cannot confirm a discard".into(),
-                ));
-            }
-            let head = if named {
-                match (&record.head.identity, named_files.first()) {
-                    (TornTailIdentity::Matches, Some(first)) => format!("matches {first}"),
-                    _ => "unknown".into(),
-                }
-            } else if record.head.blocks.is_empty() {
-                "unknown".into()
-            } else {
-                match record.head.kind {
-                    Some(TapeFileKind::ParitySidecar) => "parity-sidecar".into(),
-                    Some(TapeFileKind::ParityMap) => "parity-map".into(),
-                    Some(TapeFileKind::Bootstrap) => "bootstrap".into(),
-                    Some(TapeFileKind::TapeIndexReplica) => "tape-index-replica".into(),
-                    Some(TapeFileKind::IndexSeparationExtent) => "index-separation-extent".into(),
-                    Some(TapeFileKind::Object) | None => match &record.head.identity {
-                        TornTailIdentity::Object { object_id, .. } => format!("object {object_id}"),
-                        TornTailIdentity::Unrecognised => "unrecognised".into(),
-                        TornTailIdentity::Invalid { reason } => format!("invalid: {reason}"),
-                        _ => "unknown".into(),
-                    },
-                }
-            };
-            return Ok(SupersedeResult::InspectionOnly {
-                inspection: crate::pb::TornTailInspection {
-                    site: site.into(),
-                    cursor_partition: cursor.partition,
-                    cursor_lba: cursor.lba,
-                    file_start_lba: record.file_start_lba,
-                    failing_lba: record.failing_lba,
-                    blocks_read: record.blocks_read,
-                    read_sense: record
-                        .read
-                        .current_sense()
-                        .map_or_else(String::new, |sense| {
-                            format!("{:02x}/{:02x}/{:02x}", sense.key, sense.asc, sense.ascq)
-                        }),
-                    accounted_bytes: record.read.transferred_bytes,
-                    host_bytes: record.read.host_transferred_bytes,
-                    head: inspection_line(&head),
-                    named_files,
-                },
-                sequence,
-            });
-        }
         Err(e) => return Err(failure(e.to_string())),
         Ok(_) if repaired_tail => (Vec::new(), false, false),
         Ok(_) if !suffix_fences.is_empty() || prior_empty_recovery => (Vec::new(), false, true),

@@ -2319,6 +2319,36 @@ message TornTailInspection {
   optional uint64 host_bytes = 9;
   string head = 10;
   repeated string named_files = 11;
+  TornTailShape shape = 12;
+  TornTailStretch stretch = 13;
+  SupersedePath path = 14;
+}
+
+// Physical result of the inspection's bounded READ and mark probe.
+enum TornTailShape {
+  TORN_TAIL_SHAPE_UNSPECIFIED = 0;
+  TORN_TAIL_SHAPE_TORN_FILE = 1;
+  TORN_TAIL_SHAPE_CLOSEOUT_SIDECAR = 2;
+  TORN_TAIL_SHAPE_NOTHING_READABLE = 3;
+}
+
+// Positions include blocks and filemarks; only files with data blocks are named.
+message TornTailStretch {
+  optional uint64 first_position = 1;
+  optional uint64 position_count = 2;
+  repeated TornTailStretchFile files = 3;
+}
+
+message TornTailStretchFile {
+  string name = 1;
+}
+
+// Inspection produces REPAIR; the other paths are reserved for later recovery.
+enum SupersedePath {
+  SUPERSEDE_PATH_UNSPECIFIED = 0;
+  SUPERSEDE_PATH_REPAIR = 1;
+  SUPERSEDE_PATH_COMPLETION = 2;
+  SUPERSEDE_PATH_WHOLE_END = 3;
 }
 
 // Close the current uncovered parity range; an already protected tape is a no-op.

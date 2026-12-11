@@ -341,6 +341,9 @@ mod tests {
         pb::SupersedeTailResponse {
             tape_log_sequence: 41,
             inspection: Some(pb::TornTailInspection {
+                shape: 0,
+                stretch: None,
+                path: 0,
                 site: "open-scan".into(),
                 cursor_partition: 2,
                 cursor_lba: 100,

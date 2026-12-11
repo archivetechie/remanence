@@ -3773,6 +3773,7 @@ struct Plr2a2aFixture {
     cursor: u64,
     sequence: u64,
     acknowledged_sequence: Option<u64>,
+    commands: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 const PLR2A2A_ID: &str = "00000000-0000-4000-8000-000000000001";
 const PLR2A2A_SECOND: &str = "00000000-0000-4000-8000-000000000002";
@@ -3818,7 +3819,7 @@ fn plr2a2a_fixture(case: &str) -> Plr2a2aFixture {
     let mut files = vec![];
     if !matches!(
         case,
-        "open" | "empty" | "plain-separators" | "damaged-filemark"
+        "open" | "empty" | "plain-separators" | "damaged-filemark" | "ended-empty"
     ) {
         files.push(TailFile {
             tape_file_number: next_file,
@@ -3866,6 +3867,17 @@ fn plr2a2a_fixture(case: &str) -> Plr2a2aFixture {
                 .record_session_tail_eod(cursor + u64::from(case == "eod-away"))
                 .unwrap();
         }
+    }
+    if case == "ended-empty" {
+        lease
+            .end_session(
+                [0xc7; 16],
+                "2026-11-23T00:00:01Z".into(),
+                SessionEndReason::CleanClose,
+                None,
+                std::iter::empty(),
+            )
+            .unwrap();
     }
     let snapshot = lease.freeze().unwrap();
     let sequence = snapshot.log_reference().0;
@@ -4007,7 +4019,7 @@ fn plr2a2a_fixture(case: &str) -> Plr2a2aFixture {
         let mut w = world.lock().unwrap();
         let tape = w.tapes.get_mut("HAND").unwrap();
         assert_eq!(tape.records.len() as u64, cursor);
-        if !matches!(case, "empty" | "timeout") {
+        if !matches!(case, "empty" | "timeout" | "ended-empty") {
             tape.records.extend([
                 Record::Block(block(if case == "foreign" {
                     PLR2A2A_SECOND
@@ -4050,6 +4062,7 @@ fn plr2a2a_fixture(case: &str) -> Plr2a2aFixture {
         cursor,
         sequence,
         acknowledged_sequence,
+        commands: Arc::new(Mutex::new(Vec::new())),
     }
 }
 
@@ -4095,10 +4108,15 @@ fn plr2a2a_call(
     };
     let mut drive = DriveHandle::open_standalone_with_transport(
         Path::new(DEVICE),
-        Box::new(ModelTransport::new(
-            f.world.clone(),
-            DeviceRole::Drive { bay: BAY },
-        )),
+        Box::new(Transport {
+            inner: ModelTransport::new(f.world.clone(), DeviceRole::Drive { bay: BAY }),
+            fault: fault(),
+            audit_cut: None,
+            hide_serial: false,
+            commands: Some(f.commands.clone()),
+            cut_after_prevent: false,
+            boundary: None,
+        }),
         &StaticAllowlist::new([DEVICE]),
     )
     .unwrap();
@@ -4114,7 +4132,7 @@ fn plr2a2a_call(
     assert!(
         f.world.lock().unwrap().command_log[commands..]
             .iter()
-            .all(|c| !matches!(c.opcode, 0x0a | 0x10 | 0x19)),
+            .all(|c| !matches!(c.opcode, 0x0a | 0x10 | 0x19 | 0x1b | 0x04)),
         "inspection dispatched a write opcode"
     );
     assert_eq!(
@@ -4133,22 +4151,16 @@ fn plr2a2a_t1_open_inspection() {
         assert!(!response.completed);
         assert_eq!(response.tape_log_sequence, f.sequence);
         let i = response.inspection.unwrap();
-        assert_eq!(
-            i.site,
-            if case == "open" {
-                "open-scan"
-            } else {
-                "open-first-read"
-            }
-        );
+        assert_eq!(i.site, "inspection");
         assert_eq!(i.cursor_partition, 0);
         assert_eq!(i.cursor_lba, f.cursor);
         assert_eq!(i.file_start_lba, f.cursor);
-        assert_eq!(i.blocks_read, if case == "open" { 2 } else { 0 });
-        assert_eq!(i.failing_lba, f.cursor + i.blocks_read);
-        assert_eq!(i.read_sense, "03/11/00");
-        assert_eq!(i.accounted_bytes, Some(0));
-        assert_eq!(i.host_bytes, Some(0));
+        assert_eq!(i.blocks_read, if case == "open" { 1 } else { 0 });
+        assert_eq!(i.failing_lba, f.cursor);
+        assert_eq!(i.read_sense, if case == "open" { "" } else { "03/11/00" });
+        let count = if case == "open" { u64::from(BLOCK) } else { 0 };
+        assert_eq!(i.accounted_bytes, Some(count));
+        assert_eq!(i.host_bytes, Some(count));
         assert_eq!(
             i.head,
             if case == "open" {
@@ -4167,15 +4179,16 @@ fn plr2a2a_t2_named_inspection() {
         let response = plr2a2a_call(&mut f, false).unwrap();
         assert_eq!(response.tape_log_sequence, f.sequence);
         let i = response.inspection.unwrap();
-        assert_eq!(i.site, "named-file");
+        assert_eq!(i.site, "inspection");
         assert_eq!(i.head, format!("matches object {PLR2A2A_ID}"));
         let mut expected = vec![format!("object {PLR2A2A_ID}")];
         if case == "first-cut" {
             expected.push(format!("object {PLR2A2A_SECOND}"));
         }
         assert_eq!(i.named_files, expected);
-        assert_eq!(i.blocks_read, 2);
-        assert_eq!(i.failing_lba, f.cursor + 2);
+        assert_eq!(i.blocks_read, 1);
+        assert_eq!(i.failing_lba, f.cursor);
+        assert!(i.read_sense.is_empty());
     }
 }
 #[test]
@@ -4183,10 +4196,7 @@ fn plr2a2a_t2b_complete_file_refused() {
     let mut f = plr2a2a_fixture("second-cut");
     let error = plr2a2a_call(&mut f, false).unwrap_err();
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-    assert!(
-        error.message().starts_with("CompleteFileAfterCommit:"),
-        "{error}"
-    );
+    assert_eq!(error.message(), PLR2I_COMPLETE_FILE);
 }
 #[test]
 fn plr2a2a_t3_refusals() {
@@ -4240,14 +4250,20 @@ fn plr2a2a_plr2ar_recognised_refusals() {
     for (case, message) in [
         (
             "damaged-filemark",
-            "TornTailIneligible: not a torn end: damaged filemark",
+            "TornTailDamagedStretch: the saved filemark at LBA",
         ),
-        ("timeout", "TornTailIneligible: not a torn end: timeout"),
+        ("timeout", "TornTailUnclassified: READ at LBA"),
     ] {
         let mut f = plr2a2a_fixture(case);
         let error = plr2a2a_call(&mut f, false).unwrap_err();
         assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{case}");
-        assert_eq!(error.message(), message, "{case}");
+        assert!(error.message().starts_with(message), "{case}: {error}");
+        if case == "damaged-filemark" {
+            assert!(error.message().contains(&format!("LBA {}", f.cursor - 1)));
+        } else {
+            assert!(error.message().contains(&format!("LBA {}", f.cursor)));
+            assert!(error.message().contains("no answer within its time limit"));
+        }
     }
 }
 
@@ -4334,8 +4350,9 @@ fn plr2a2a_t6_standalone_inspection() {
     let inspection = response
         .inspection
         .expect("standalone actor must retain inspection");
-    assert_eq!(inspection.site, "open-scan");
-    assert_eq!(inspection.blocks_read, 2);
+    assert_eq!(inspection.site, "inspection");
+    plr2i_assert_wire(&inspection);
+    assert_eq!(inspection.blocks_read, 1);
     assert!(response.found.is_empty());
     assert!(response.required_confirmation.is_empty());
     assert!(!response.completed);
@@ -4416,6 +4433,10 @@ fn plr2a2a_t1d_plaintext_line_separators() {
         "inspection head contains a Unicode line separator: {:?}",
         inspection.head
     );
+    assert_eq!(inspection.site, "inspection");
+    assert_eq!(inspection.blocks_read, 1);
+    assert_eq!(inspection.failing_lba, f.cursor);
+    assert!(inspection.read_sense.is_empty());
     assert_eq!(inspection.head, "object left?middle?界");
 }
 
@@ -4444,7 +4465,328 @@ fn plr2a2b_a1_standalone_inspection_skips_confirmation() {
         panic!("expected inspection only")
     };
     assert_eq!(tape_log_sequence, sequence);
-    assert_eq!(inspection.site, "open-scan");
+    assert_eq!(inspection.site, "inspection");
+    plr2i_assert_wire(&inspection);
     assert_eq!(inspection.cursor_lba, cursor);
     actor.finish().unwrap();
+}
+
+const PLR2I_COMPLETE_FILE: &str = "CompleteFileAfterCommit: complete file after the committed boundary; this build cannot discard complete files. Copy the tape's files elsewhere with rem tape restore --scan (on a drive outside a library), or retire the tape with rem tape retire (which refuses while parity closeout is due), or wait for a build that can discard them.";
+
+/// Shared wire assertions for both actor routes and the bounded direct inspection.
+fn plr2i_assert_wire(i: &crate::pb::TornTailInspection) {
+    assert_eq!(i.shape, crate::pb::TornTailShape::TornFile as i32);
+    assert_eq!(i.path, crate::pb::SupersedePath::Repair as i32);
+    let stretch = i.stretch.as_ref().expect("classified stretch");
+    assert_eq!(stretch.first_position, Some(i.cursor_lba - 2));
+    assert_eq!(stretch.position_count, Some(2));
+    assert_eq!(stretch.files.len(), 1);
+    assert!(stretch.files[0].name.starts_with("object "));
+}
+
+/// Keep only inspection commands after the service's mode setup, dropping inline positions.
+fn plr2i_rule_commands(f: &Plr2a2aFixture) -> Vec<Vec<u8>> {
+    let commands = f.commands.lock().unwrap();
+    let mode = commands.iter().rposition(|c| c[0] == 0x15).unwrap();
+    commands[mode + 1..]
+        .iter()
+        .filter(|c| !matches!(c[0], 0x05 | 0x1a | 0x34))
+        .cloned()
+        .collect()
+}
+
+/// Decode LOCATE(16)'s requested position for the command-sequence oracle.
+fn plr2i_located(cdb: &[u8]) -> u64 {
+    assert_eq!(cdb[0], 0x92);
+    u64::from_be_bytes(cdb[4..12].try_into().unwrap())
+}
+
+#[test]
+fn plr2i_a_whole_block() {
+    let mut f = plr2a2a_fixture("open");
+    let i = plr2a2a_call(&mut f, false).unwrap().inspection.unwrap();
+    plr2i_assert_wire(&i);
+    assert_eq!(i.site, "inspection");
+    assert_eq!(i.blocks_read, 1);
+    assert_eq!(i.failing_lba, f.cursor);
+    assert!(i.read_sense.is_empty());
+    assert_eq!(i.head, format!("object {PLR2A2A_ID}"));
+    let files = f.state.catalog().list_tape_files(&UUID).unwrap();
+    let object = files
+        .iter()
+        .find_map(|file| file.object_id.as_ref())
+        .unwrap();
+    assert_eq!(i.stretch.unwrap().files[0].name, format!("object {object}"));
+    let commands = plr2i_rule_commands(&f);
+    assert_eq!(
+        commands.iter().map(|c| c[0]).collect::<Vec<_>>(),
+        [0x92, 8, 8, 8, 0x11]
+    );
+    assert_eq!(plr2i_located(&commands[0]), f.cursor - 2);
+}
+
+#[test]
+fn plr2i_b_partial_block() {
+    let mut f = plr2a2a_fixture("empty");
+    f.world
+        .lock()
+        .unwrap()
+        .tapes
+        .get_mut("HAND")
+        .unwrap()
+        .torn_read_bytes = Some(91_484);
+    let i = plr2a2a_call(&mut f, false).unwrap().inspection.unwrap();
+    plr2i_assert_wire(&i);
+    assert_eq!(i.blocks_read, 0);
+    assert_eq!(i.read_sense, "03/11/00");
+    assert_eq!(i.accounted_bytes, Some(91_484));
+    assert_eq!(i.host_bytes, Some(91_484));
+    assert_eq!(i.failing_lba, f.cursor);
+    let commands = plr2i_rule_commands(&f);
+    assert_eq!(
+        commands.iter().map(|c| c[0]).collect::<Vec<_>>(),
+        [0x92, 8, 8, 8, 0x92, 0x11]
+    );
+    assert_eq!(plr2i_located(&commands[4]), f.cursor);
+}
+
+#[test]
+fn plr2i_b2_partial_block_contradicts_proved_eod() {
+    let mut f = plr2a2a_fixture("eod-here");
+    {
+        let mut w = f.world.lock().unwrap();
+        let tape = w.tapes.get_mut("HAND").unwrap();
+        tape.records.truncate(f.cursor as usize);
+        tape.torn_read_bytes = Some(91_484);
+    }
+    let error = plr2a2a_call(&mut f, false).unwrap_err();
+    assert_eq!(
+        error.message(),
+        "TornTailIneligible: proved EOD at the committed boundary contradicts readable blocks"
+    );
+}
+
+#[test]
+fn plr2i_c_nothing_readable() {
+    let mut f = plr2a2a_fixture("empty");
+    let i = plr2a2a_call(&mut f, false).unwrap().inspection.unwrap();
+    assert_eq!(i.shape, crate::pb::TornTailShape::NothingReadable as i32);
+    assert_eq!(i.blocks_read, 0);
+    assert_eq!(i.failing_lba, f.cursor);
+    assert_eq!(
+        plr2i_rule_commands(&f)
+            .iter()
+            .map(|c| c[0])
+            .collect::<Vec<_>>(),
+        [0x92, 8, 8, 8]
+    );
+}
+
+#[test]
+fn plr2i_d_named_and_empty_ending() {
+    for case in ["named", "first-cut"] {
+        let mut f = plr2a2a_fixture(case);
+        let i = plr2a2a_call(&mut f, false).unwrap().inspection.unwrap();
+        plr2i_assert_wire(&i);
+        assert_eq!(i.head, format!("matches object {PLR2A2A_ID}"));
+        let mut names = vec![format!("object {PLR2A2A_ID}")];
+        if case == "first-cut" {
+            names.push(format!("object {PLR2A2A_SECOND}"));
+        }
+        assert_eq!(i.named_files, names);
+    }
+    let mut f = plr2a2a_fixture("ended-empty");
+    assert_eq!(plr2a2a_call(&mut f,false).unwrap_err().message(),format!("TornTailIneligible: the session ended at LBA {} naming no files after it, as happens after a restore from an older copy of the state; supersede-tail cannot repair it. The tape stays readable and closed for writing. Keep it so, withdraw it with rem tape retire, or start the service from a newer copy of the state directory.",f.cursor));
+    f.world
+        .lock()
+        .unwrap()
+        .tapes
+        .get_mut("HAND")
+        .unwrap()
+        .missing_eod_sense = None;
+    assert_eq!(
+        plr2a2a_call(&mut f, false).unwrap_err().message(),
+        "no foreign tail requires superseding"
+    );
+}
+
+#[test]
+fn plr2i_e_saved_stretch_refusals() {
+    for (offset, sense, name) in [
+        (2, (3, 0x11, 0), "TornTailDamagedStretch:"),
+        (1, (3, 0x11, 0), "TornTailDamagedStretch:"),
+        (2, (6, 0x29, 0), "TornTailUnclassified:"),
+    ] {
+        let mut f = plr2a2a_fixture("open");
+        f.world
+            .lock()
+            .unwrap()
+            .drive_states
+            .get_mut(&BAY)
+            .unwrap()
+            .read_sense_at = Some((f.cursor - offset, sense));
+        let e = plr2a2a_call(&mut f, false).unwrap_err();
+        assert_eq!(e.code(), tonic::Code::FailedPrecondition);
+        assert!(e.message().starts_with(name), "{e}");
+        assert!(
+            e.message().contains(&format!("LBA {}", f.cursor - offset)),
+            "{e}"
+        );
+        assert!(
+            e.message()
+                .contains(if sense.0 == 6 { "06/29/00" } else { "03/11/00" }),
+            "{e}"
+        );
+        let commands = plr2i_rule_commands(&f);
+        assert_eq!(
+            commands.iter().map(|c| c[0]).collect::<Vec<_>>(),
+            if offset == 2 {
+                vec![0x92, 8]
+            } else {
+                vec![0x92, 8, 8]
+            }
+        );
+        assert_eq!(f.commands.lock().unwrap().last().unwrap()[0], 8);
+    }
+}
+
+#[test]
+fn plr2i_f_foreign_bootstrap_and_missing_committed_mark() {
+    let mut f = plr2a2a_fixture("open");
+    {
+        let mut w = f.world.lock().unwrap();
+        let tape = w.tapes.get_mut("HAND").unwrap();
+        tape.records[f.cursor as usize] = tape.records[0].clone();
+    }
+    assert_eq!(
+        plr2a2a_call(&mut f, false).unwrap_err().message(),
+        "TornTailForeignHead: bootstrap header at the committed boundary"
+    );
+    let mut f = plr2a2a_fixture("open");
+    f.world
+        .lock()
+        .unwrap()
+        .tapes
+        .get_mut("HAND")
+        .unwrap()
+        .records[f.cursor as usize - 1] = Record::Block(vec![0; BLOCK as usize]);
+    let e = plr2a2a_call(&mut f, false).unwrap_err();
+    assert!(e.message().starts_with("TornTailIneligible:"), "{e}");
+    assert!(e.message().contains("committed filemark"), "{e}");
+    assert!(
+        e.message().contains(&format!("LBA {}", f.cursor - 1)),
+        "{e}"
+    );
+}
+
+#[test]
+fn plr2i_g_near_bootstrap() {
+    // Reset even if an assertion fails, so the override never escapes this test.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::write_owner::tests::PLR2I_PRODUCTION_STRETCH.set(false);
+        }
+    }
+    crate::write_owner::tests::PLR2I_PRODUCTION_STRETCH.set(true);
+    let _reset = Reset;
+    let mut f = plr2a2a_fixture("empty");
+    let e = plr2a2a_call(&mut f, false).unwrap_err();
+    assert!(e.message().starts_with("TornTailNearBootstrap:"), "{e}");
+    let commands = plr2i_rule_commands(&f);
+    assert_eq!(commands.iter().map(|c| c[0]).collect::<Vec<_>>(), [0x92, 8]);
+    assert_eq!(plr2i_located(&commands[0]), f.cursor);
+    f.world
+        .lock()
+        .unwrap()
+        .tapes
+        .get_mut("HAND")
+        .unwrap()
+        .missing_eod_sense = None;
+    assert_eq!(
+        plr2a2a_call(&mut f, false).unwrap_err().message(),
+        "no foreign tail requires superseding"
+    );
+}
+
+#[test]
+fn plr2i_h_no_committed_file() {
+    let root = tempfile::tempdir().unwrap();
+    let mut state = state(root.path());
+    let world = world();
+    world
+        .lock()
+        .unwrap()
+        .tapes
+        .get_mut("HAND")
+        .unwrap()
+        .records
+        .truncate(1);
+    let mut mount = backend(&mut state, &world, &root.path().join("locks"), fault()).unwrap();
+    let mounted = mount.mount(target()).unwrap();
+    let (mut actor, _reopen) = own_mount!(mount, mounted, state);
+    let start = world.lock().unwrap().command_log.len();
+    let r = actor
+        .supersede_tail(crate::pb::SupersedeTailRequest {
+            tape_uuid: UUID.to_vec(),
+            ack_tape_uuid: UUID.to_vec(),
+            confirm_supersede: None,
+            expected_found: vec![],
+            observed_tape_log_sequence: None,
+        })
+        .unwrap();
+    assert!(r.inspection.is_none());
+    assert_eq!(
+        world.lock().unwrap().command_log[start..]
+            .iter()
+            .map(|c| c.opcode)
+            .collect::<Vec<_>>(),
+        [
+            0, 1, 146, 52, 8, 1, 5, 26, 21, 5, 26, 1, 146, 52, 8, 5, 26, 21, 5, 26, 1, 146, 52, 8,
+            8, 146, 52
+        ]
+    );
+    actor.finish().unwrap();
+}
+
+#[test]
+fn plr2i_i_crossed_filemark() {
+    let mut f = plr2a2a_fixture("second-cut");
+    assert_eq!(
+        plr2a2a_call(&mut f, false).unwrap_err().message(),
+        PLR2I_COMPLETE_FILE
+    );
+}
+
+#[test]
+fn plr2i_j_timeout_unclassified() {
+    let mut f = plr2a2a_fixture("empty");
+    {
+        let mut w = f.world.lock().unwrap();
+        let tape = w.tapes.get_mut("HAND").unwrap();
+        tape.missing_eod_sense = None;
+        tape.short_erased_end = Some(f.cursor as usize);
+        w.drive_states
+            .get_mut(&BAY)
+            .unwrap()
+            .measured_timings
+            .read_at_short_erased_end_ms = 3_700_000;
+    }
+    assert_eq!(plr2a2a_call(&mut f,false).unwrap_err().message(),format!("TornTailUnclassified: READ at LBA {} answered no answer within its time limit; nothing was written.",f.cursor));
+}
+
+#[test]
+fn plr2i_k_each_call_reads_afresh() {
+    let mut f = plr2a2a_fixture("open");
+    for _ in 0..2 {
+        f.commands.lock().unwrap().clear();
+        let i = plr2a2a_call(&mut f, false).unwrap().inspection.unwrap();
+        plr2i_assert_wire(&i);
+        let commands = plr2i_rule_commands(&f);
+        assert_eq!(plr2i_located(&commands[0]), f.cursor - 2);
+        assert_eq!(
+            commands.iter().map(|c| c[0]).collect::<Vec<_>>(),
+            [0x92, 8, 8, 8, 0x11]
+        );
+    }
 }

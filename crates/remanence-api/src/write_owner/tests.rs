@@ -20932,6 +20932,12 @@ struct TypedMagazineFixture {
     _typed: crate::tests::TypedRoot,
 }
 
+#[cfg(test)]
+thread_local! {
+    // The test changes this on the same thread that calls the shared service.
+    pub(crate) static PLR2I_PRODUCTION_STRETCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Exercise the shared supersede service after the standalone actor's preparation.
 /// Returning wire-shaped values exposes both owned outcomes without widening production APIs.
 pub(crate) fn plr2a2a_service(

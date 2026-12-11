@@ -1087,6 +1087,9 @@ mod tests {
         let preview = pb::SupersedeTailResponse {
             tape_log_sequence: 42,
             inspection: Some(pb::TornTailInspection {
+                shape: 0,
+                stretch: None,
+                path: 0,
                 site: "named-file".into(),
                 cursor_partition: 1,
                 cursor_lba: 100,

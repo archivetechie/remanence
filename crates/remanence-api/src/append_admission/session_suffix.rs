@@ -225,7 +225,7 @@ pub(super) fn named_file(
 
 impl super::TornTailHead {
     /// Decide the named identity once at the failed READ, using only retained bytes.
-    fn observe_named(&mut self, uuid: &[u8; 16], size: u32, identity: &TailIdentity) {
+    pub(crate) fn observe_named(&mut self, uuid: &[u8; 16], size: u32, identity: &TailIdentity) {
         use super::TornTailIdentity::{Differs, Matches, Undecided};
         let Some(first) = self.blocks.first() else {
             return;
