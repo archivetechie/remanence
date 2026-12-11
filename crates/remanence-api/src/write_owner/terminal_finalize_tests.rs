@@ -303,10 +303,25 @@ fn assert_ended_tail_structural_refusal_does_not_fence(
     };
     let error = crate::append_admission::AdmissionError::new(kind);
     let message = error.to_string();
+    let expected = crate::write_owner::restore::attach_outcome_retry(
+        &crate::append_admission::admission_error_outcome(&error),
+        Status::failed_precondition(message.clone()),
+    );
+    let expected_retry = expected
+        .metadata()
+        .get("remanence-retry")
+        .expect("outcome carries retry metadata");
     let status =
         ended_tail_refusal(&AuditActor::System, &mut index, &cfg, uuid, error).unwrap_err();
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);
     assert_eq!(status.message(), message);
+    assert_eq!(
+        status
+            .metadata()
+            .get("remanence-retry")
+            .expect("structural refusal retains retry metadata"),
+        expected_retry
+    );
     let fences = index.list_active_tape_io_fences().unwrap();
     assert!(fences.is_empty(), "{fences:?}");
     assert!(!index.tape_io_is_fenced(Some(&uuid), None, None).unwrap());

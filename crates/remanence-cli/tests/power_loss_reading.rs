@@ -707,10 +707,7 @@ fn new_put_finalize_and_supersede_refuse_missing_mark() {
                     "finalize refused by append suffix: {error}"
                 );
             } else {
-                assert!(
-                    error.contains("SupersedeInspectionOnly: --confirm-supersede cannot discard a torn tail in this build"),
-                    "supersede-tail refuses confirmation after inspecting the ended tail: {error}"
-                );
+                assert!(error.contains(&format!("TornTailIneligible: the session ended at LBA {} naming no files after it, as happens after a restore from an older copy of the state; supersede-tail cannot repair it. The tape stays readable and closed for writing. Keep it so, withdraw it with rem tape retire, or start the service from a newer copy of the state directory.", f.fourth_start)), "supersede-tail refuses the empty ended tail: {error}");
             }
         }
     }
@@ -1125,10 +1122,7 @@ fn measured_new_put_finalize_and_supersede_refuse_missing_mark() {
                     "finalize refused by append suffix: {error}"
                 );
             } else {
-                assert!(
-                    error.contains("SupersedeInspectionOnly: --confirm-supersede cannot discard a torn tail in this build"),
-                    "supersede-tail refuses confirmation after inspecting the ended tail: {error}"
-                );
+                assert!(error.contains(&format!("TornTailIneligible: the session ended at LBA {} naming no files after it, as happens after a restore from an older copy of the state; supersede-tail cannot repair it. The tape stays readable and closed for writing. Keep it so, withdraw it with rem tape retire, or start the service from a newer copy of the state directory.", f.fourth_start)), "supersede-tail refuses the empty ended tail: {error}");
             }
         }
     }
@@ -1230,7 +1224,7 @@ fn plr2a2b_u1_json_inspection() {
     );
     let site = value["result"]["inspection"]["site"].as_str().unwrap();
     println!("U1 inspection site={site}");
-    assert!(matches!(site, "open-scan" | "open-first-read"), "{value}");
+    assert_eq!(site, "inspection", "{value}");
 }
 
 #[test]

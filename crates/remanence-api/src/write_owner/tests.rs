@@ -21212,7 +21212,19 @@ async fn plr2a2a_daemon_request(
         assert_eq!(plr2a2a_daemon_recovery_tags(&state), before);
         if let Ok(response) = &result {
             assert_eq!(response.tape_log_sequence, sequence);
-            assert_eq!(response.inspection.as_ref().unwrap().cursor_lba, cursor);
+            let inspection = response.inspection.as_ref().unwrap();
+            assert_eq!(inspection.cursor_lba, cursor);
+            let files = state.catalog().list_tape_files(&TAPE).unwrap();
+            let id = files
+                .iter()
+                .find_map(|file| file.object_id.as_ref())
+                .unwrap();
+            assert_eq!(
+                inspection.stretch.as_ref().unwrap().files,
+                vec![pb::TornTailStretchFile {
+                    name: format!("object {id}")
+                }]
+            );
         }
     }
     result
@@ -21223,8 +21235,15 @@ async fn plr2a2a_t7_daemon_inspection() {
     let inspection = response
         .inspection
         .expect("daemon actor must retain inspection");
-    assert_eq!(inspection.site, "open-scan");
-    assert_eq!(inspection.blocks_read, 2);
+    assert_eq!(inspection.site, "inspection");
+    assert_eq!(inspection.shape, pb::TornTailShape::TornFile as i32);
+    assert_eq!(inspection.path, pb::SupersedePath::Repair as i32);
+    let stretch = inspection.stretch.as_ref().unwrap();
+    assert_eq!(stretch.first_position, Some(inspection.cursor_lba - 2));
+    assert_eq!(stretch.position_count, Some(2));
+    assert_eq!(inspection.failing_lba, inspection.cursor_lba);
+    assert!(inspection.read_sense.is_empty());
+    assert_eq!(inspection.blocks_read, 1);
     assert!(response.found.is_empty());
     assert!(response.required_confirmation.is_empty());
     assert!(!response.completed);

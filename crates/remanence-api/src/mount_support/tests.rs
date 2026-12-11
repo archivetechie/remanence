@@ -4319,6 +4319,14 @@ fn plr2a2a_standalone(confirm: bool) -> Result<crate::pb::SupersedeTailResponse,
     } = plr2a2a_fixture("open");
     let paths = state.paths().clone();
     let library_uuid = state.library_runtime().manifest().library_uuid();
+    let files = state.catalog().list_tape_files(&UUID).unwrap();
+    let id = files
+        .iter()
+        .find_map(|file| file.object_id.as_ref())
+        .unwrap();
+    let stretch_files = vec![crate::pb::TornTailStretchFile {
+        name: format!("object {id}"),
+    }];
     let mut mount = backend(&mut state, &world, &root.path().join("locks"), fault()).unwrap();
     let mounted = mount.mount(target()).unwrap();
     let (mut actor, _reopen) = own_mount!(mount, mounted, state);
@@ -4341,6 +4349,17 @@ fn plr2a2a_standalone(confirm: bool) -> Result<crate::pb::SupersedeTailResponse,
     if let Ok(response) = &result {
         assert_eq!(response.tape_log_sequence, sequence);
         assert_eq!(response.inspection.as_ref().unwrap().cursor_lba, cursor);
+        assert_eq!(
+            response
+                .inspection
+                .as_ref()
+                .unwrap()
+                .stretch
+                .as_ref()
+                .unwrap()
+                .files,
+            stretch_files
+        );
     }
     result
 }
@@ -4451,6 +4470,14 @@ fn plr2a2b_a1_standalone_inspection_skips_confirmation() {
         cursor,
         ..
     } = plr2a2a_fixture("open");
+    let files = state.catalog().list_tape_files(&UUID).unwrap();
+    let id = files
+        .iter()
+        .find_map(|file| file.object_id.as_ref())
+        .unwrap();
+    let stretch_files = vec![crate::pb::TornTailStretchFile {
+        name: format!("object {id}"),
+    }];
     let mut mount = backend(&mut state, &world, &root.path().join("locks"), fault()).unwrap();
     let mounted = mount.mount(target()).unwrap();
     let (mut actor, _reopen) = own_mount!(mount, mounted, state);
@@ -4468,6 +4495,10 @@ fn plr2a2b_a1_standalone_inspection_skips_confirmation() {
     assert_eq!(inspection.site, "inspection");
     plr2i_assert_wire(&inspection);
     assert_eq!(inspection.cursor_lba, cursor);
+    assert_eq!(inspection.blocks_read, 1);
+    assert_eq!(inspection.failing_lba, cursor);
+    assert!(inspection.read_sense.is_empty());
+    assert_eq!(inspection.stretch.as_ref().unwrap().files, stretch_files);
     actor.finish().unwrap();
 }
 
@@ -4557,7 +4588,7 @@ fn plr2i_b2_partial_block_contradicts_proved_eod() {
         let mut w = f.world.lock().unwrap();
         let tape = w.tapes.get_mut("HAND").unwrap();
         tape.records.truncate(f.cursor as usize);
-        tape.torn_read_bytes = Some(91_484);
+        tape.torn_read_bytes = Some(127);
     }
     let error = plr2a2a_call(&mut f, false).unwrap_err();
     assert_eq!(
@@ -4726,16 +4757,13 @@ fn plr2i_h_no_committed_file() {
     let mounted = mount.mount(target()).unwrap();
     let (mut actor, _reopen) = own_mount!(mount, mounted, state);
     let start = world.lock().unwrap().command_log.len();
-    let r = actor
-        .supersede_tail(crate::pb::SupersedeTailRequest {
-            tape_uuid: UUID.to_vec(),
-            ack_tape_uuid: UUID.to_vec(),
-            confirm_supersede: None,
-            expected_found: vec![],
-            observed_tape_log_sequence: None,
-        })
-        .unwrap();
-    assert!(r.inspection.is_none());
+    let r = actor.supersede_tail(crate::pb::SupersedeTailRequest {
+        tape_uuid: UUID.to_vec(),
+        ack_tape_uuid: UUID.to_vec(),
+        confirm_supersede: None,
+        expected_found: vec![],
+        observed_tape_log_sequence: None,
+    });
     assert_eq!(
         world.lock().unwrap().command_log[start..]
             .iter()
@@ -4746,6 +4774,7 @@ fn plr2i_h_no_committed_file() {
             8, 146, 52
         ]
     );
+    assert!(r.unwrap().inspection.is_none());
     actor.finish().unwrap();
 }
 

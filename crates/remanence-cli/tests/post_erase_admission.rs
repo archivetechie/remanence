@@ -990,7 +990,7 @@ fn plr2a2b_u5_named_file_inspection() {
     .unwrap();
     assert_eq!(value["ok"], false);
     assert_eq!(value["status"], "inspection_only");
-    assert_eq!(value["result"]["inspection"]["site"], "named-file");
+    assert_eq!(value["result"]["inspection"]["site"], "inspection");
     println!(
         "U5 inspection site={}",
         value["result"]["inspection"]["site"]
