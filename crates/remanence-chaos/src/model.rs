@@ -117,6 +117,10 @@ pub struct VirtualTape {
     pub missing_eod_sense: Option<(u8, u8, u8)>,
     /// Record boundary left by a successful short ERASE, if still intact.
     pub short_erased_end: Option<usize>,
+    /// Opt-in partial bytes returned by a measured variable READ at a lost mark.
+    pub torn_read_bytes: Option<u32>,
+    /// Physical records that return an unrecovered read error until overwritten.
+    pub unreadable_records: BTreeSet<usize>,
     /// Number of leading records proved durable by a synchronizing command.
     pub durable_frontier: usize,
     /// EOM early-warning threshold in bytes.
@@ -157,6 +161,8 @@ impl VirtualTape {
             durable_frontier: 0,
             missing_eod_sense: None,
             short_erased_end: None,
+            torn_read_bytes: None,
+            unreadable_records: BTreeSet::new(),
             capacity_bytes,
             written_bytes: 0,
             write_protected: false,
@@ -430,11 +436,13 @@ pub enum DriveProfile {
     MeasuredHpLto6,
 }
 
-/// Simulated durations for the measured profile's three timed failure answers.
+/// Simulated durations for the measured profile's timed failure answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MeasuredTimings {
     /// M14: READ at the short-erased end, in milliseconds.
     pub read_at_short_erased_end_ms: u32,
+    /// W18: partial READ at a lost mark, in milliseconds.
+    pub read_at_lost_mark_ms: u32,
     /// M8: SPACE(EOD) at a lost mark from BOT, in milliseconds.
     pub space_eod_missing_mark_ms: u32,
     /// M8's longest SPACE over filemarks, used for every count, in milliseconds.
@@ -445,10 +453,36 @@ impl Default for MeasuredTimings {
     fn default() -> Self {
         Self {
             read_at_short_erased_end_ms: 923_000,
+            read_at_lost_mark_ms: 368_000,
             space_eod_missing_mark_ms: 310_000,
             space_filemarks_missing_mark_ms: 956_000,
         }
     }
+}
+
+/// Opt-in outcomes of rewriting the filemark immediately before a repair end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RewriteFault {
+    /// Power fails before the write changes the tape.
+    CutBeforeWrite,
+    /// The stretch leaves the rewritten mark and preceding records unreadable.
+    CutInsideStretch {
+        /// Number of damaged records before the rewritten filemark.
+        damaged: usize,
+    },
+    /// The stretch lands, but its end-of-data mark does not.
+    CutAfterStretch,
+    /// Both the filemark and end land before power fails.
+    CutAfterBoth,
+    /// Good completion hides a missing end behind the drive's recent-write view.
+    GoodButEndNotWritten,
+    /// Good completion hides a changed block behind the recent-write view.
+    GoodButBlockChanged {
+        /// Distance back from the rewritten filemark to the changed block.
+        back: usize,
+    },
+    /// Good completion defers the end until the next accepted motion.
+    GoodButEndAtNextMotion,
 }
 
 /// Per-drive mechanical, removal-lock and cleaning simulation state.
@@ -497,10 +531,36 @@ pub struct VirtualDriveState {
     /// LOAD and `2` answers it again after that LOAD. Moving the cartridge out of the bay
     /// clears it.
     pub no_medium_until_loads: u32,
+    /// Opt in to one ready-transition attention after each successful SSC LOAD.
+    pub ready_transition_after_load: bool,
+    /// Fault consumed only by a one-filemark rewrite of an existing filemark.
+    pub rewrite_fault: Option<RewriteFault>,
+    /// Opt in to charging later commands for a timed-out command's remaining work.
+    pub busy_after_expiry: bool,
+    /// Milliseconds of abandoned work still occupying the drive.
+    busy_remaining_ms: u32,
+    /// Recent written records, starting at the stored index, followed by cached EOD.
+    rewrite_read_view: Option<(usize, Vec<Record>)>,
+    /// An end that lands only when an accepted motion starts.
+    pending_rewrite_end: bool,
+    /// LOAD's attention remains pending across INQUIRY, behind reset attention.
+    ready_transition_pending: bool,
     /// Reset unit attention remains pending until an eligible command consumes it.
     pub reset_unit_attention: bool,
     /// Reset destroys position knowledge until LOAD, REWIND, or LOCATE completes.
     pub position_unknown: bool,
+}
+
+impl VirtualDriveState {
+    /// A cut resets drive knowledge without applying another tape truncation.
+    fn reset_after_power_cut(&mut self) {
+        self.reset_unit_attention = self.profile == DriveProfile::Generic;
+        self.position_unknown = true;
+        self.ready_transition_pending = false;
+        self.rewrite_read_view = None;
+        self.pending_rewrite_end = false;
+        self.busy_remaining_ms = 0;
+    }
 }
 
 impl VirtualWorld {
@@ -603,14 +663,14 @@ impl VirtualWorld {
             ));
         }
         tape.records.truncate(keep);
+        tape.unreadable_records.retain(|&index| index < keep);
         if tape.short_erased_end != Some(keep) {
             tape.short_erased_end = None;
         }
         tape.durable_frontier = keep;
         recompute_written_bytes(tape);
         let state = self.drive_states.entry(bay).or_default();
-        state.reset_unit_attention = state.profile == DriveProfile::Generic;
-        state.position_unknown = true;
+        state.reset_after_power_cut();
         Ok(())
     }
 
@@ -969,9 +1029,18 @@ impl ModelTransport {
         };
         let mut world = self.world.lock().expect("virtual world lock");
         let state = world.drive_states.entry(bay).or_default();
+        // Abandoned drive work is charged before every command, including INQUIRY.
+        if state.busy_remaining_ms > self.timeout_class.duration_ms() {
+            state.busy_remaining_ms -= self.timeout_class.duration_ms();
+            return Err(host_timeout());
+        }
+        state.busy_remaining_ms = 0;
         // INQUIRY does not consume a pending unit attention.
         if opcode != 0x12 && std::mem::take(&mut state.reset_unit_attention) {
             return Err(check_condition(fixed_sense(0x06, 0x29, 0x00, None, 0), 0));
+        }
+        if opcode != 0x12 && std::mem::take(&mut state.ready_transition_pending) {
+            return Err(current_check_condition((6, 0x28, 0), 0));
         }
         if opcode == 0x34 {
             if let Some((key, asc, ascq)) = state.next_read_position_sense.take() {
@@ -1346,9 +1415,13 @@ impl ModelTransport {
         let measured = state.profile == DriveProfile::MeasuredHpLto6;
         let timings = state.measured_timings;
         let mut read_fault = state.read_sense_at;
+        let read_view = state.rewrite_read_view.clone();
+        let mut timed_duration = None;
         let mut unknown = false;
+        let mut torn_bytes = None;
         let mut success_advance = 0u64;
         let mut error_advance = 0u64;
+        let buffer_len = buf.len();
         let outcome = self.with_loaded_tape(&mut world, |tape| {
             let mut record_at = |index: usize, bytes: u32, residual: usize| {
                 let lba = position + index;
@@ -1358,9 +1431,42 @@ impl ModelTransport {
                         return Err(current_check_condition(sense, bytes));
                     }
                 }
+                if let Some((start, records)) = &read_view {
+                    if let Some(offset) = lba.checked_sub(*start).filter(|&n| n <= records.len()) {
+                        return records.get(offset).ok_or_else(|| {
+                            check_condition(blank_check_eod_sense_with_residual(residual), bytes)
+                        });
+                    }
+                }
+                if tape.unreadable_records.contains(&lba) {
+                    return Err(current_check_condition((3, 0x11, 0), bytes));
+                }
                 tape.records.get(lba).ok_or_else(|| {
                     if let Some(sense) = tape.missing_eod_sense {
                         if measured {
+                            if !fixed && index == 0 && lba == tape.records.len() {
+                                if let Some(n) = tape.torn_read_bytes.filter(|&n| n < transfer_len)
+                                {
+                                    if n as usize > buffer_len {
+                                        return ScsiError::InvalidInput(
+                                            "torn READ buffer too small",
+                                        );
+                                    }
+                                    torn_bytes = Some(n);
+                                    unknown = true;
+                                    timed_duration = Some(timings.read_at_lost_mark_ms);
+                                    return check_condition(
+                                        fixed_sense(
+                                            3,
+                                            0x11,
+                                            0,
+                                            Some(i64::from(transfer_len - n)),
+                                            0,
+                                        ),
+                                        n,
+                                    );
+                                }
+                            }
                             return check_condition(
                                 fixed_sense(3, 0x11, 0, (index == 0).then_some(residual as i64), 0),
                                 bytes,
@@ -1369,11 +1475,8 @@ impl ModelTransport {
                         unknown = index == 0;
                         current_check_condition(sense, bytes)
                     } else if measured && index == 0 && tape.short_erased_end == Some(lba) {
-                        self.timed_failure(
-                            timings.read_at_short_erased_end_ms,
-                            fixed_sense(3, 0x14, 0, Some(residual as i64), 0),
-                            bytes,
-                        )
+                        timed_duration = Some(timings.read_at_short_erased_end_ms);
+                        check_condition(fixed_sense(3, 0x14, 0, Some(residual as i64), 0), bytes)
                     } else {
                         check_condition(blank_check_eod_sense_with_residual(residual), bytes)
                     }
@@ -1460,9 +1563,22 @@ impl ModelTransport {
         });
         let state = world.drive_states.entry(bay).or_default();
         state.read_sense_at = read_fault;
+        if let Some(n) = torn_bytes {
+            buf[..n as usize].fill(0);
+        }
         if unknown {
             state.position_unknown = true;
         }
+        let outcome = match (timed_duration, outcome) {
+            (
+                Some(duration),
+                Err(ScsiError::CheckCondition {
+                    sense,
+                    bytes_transferred,
+                }),
+            ) => Err(self.timed_failure(state, duration, sense, bytes_transferred)),
+            (_, outcome) => outcome,
+        };
         let outcome = match outcome {
             Ok(outcome) => {
                 self.position = self.position.saturating_add(success_advance);
@@ -1521,6 +1637,8 @@ impl ModelTransport {
             {
                 tape.short_erased_end = None;
             }
+            tape.unreadable_records
+                .retain(|&index| index < position.min(tape.records.len()));
             if position < tape.records.len() {
                 tape.records.truncate(position);
                 tape.durable_frontier = tape.durable_frontier.min(position);
@@ -1568,6 +1686,11 @@ impl ModelTransport {
             crossed_eom = tape.written_bytes > tape.capacity_bytes;
             Ok(())
         })?;
+        if records_written > 0 {
+            let state = world.drive_states.entry(self.drive_bay()?).or_default();
+            state.rewrite_read_view = None;
+            state.pending_rewrite_end = false;
+        }
         self.position = self.position.saturating_add(records_written);
         if self.advance_drive_cleaning_state(&mut world)? {
             self.position = 0;
@@ -1579,25 +1702,51 @@ impl ModelTransport {
         }
     }
 
+    /// R2 faults share the ordinary filemark handler and its media bookkeeping.
     fn write_filemarks(&mut self, cdb: &[u8]) -> Result<(), ScsiError> {
         let count = read_u24(cdb, 2).ok_or(ScsiError::InvalidInput("short WRITE FILEMARKS CDB"))?;
         let mut world = self.world.lock().expect("virtual world lock");
         let position = usize::try_from(self.position)
             .map_err(|_| ScsiError::InvalidInput("model position exceeds usize"))?;
-        let measured = world
-            .drive_states
-            .entry(self.drive_bay()?)
-            .or_default()
-            .profile
-            == DriveProfile::MeasuredHpLto6;
+        let bay = self.drive_bay()?;
+        let state = world.drive_states.entry(bay).or_default();
+        let measured = state.profile == DriveProfile::MeasuredHpLto6;
+        let armed_fault = state.rewrite_fault;
+        let mut fault = None;
+        let mut read_view = None;
         self.with_loaded_tape(&mut world, |tape| {
-            if measured
-                && count > 0
-                && tape
-                    .short_erased_end
-                    .is_some_and(|end| position.min(tape.records.len()) <= end)
+            if count == 1 && matches!(tape.records.get(position), Some(Record::Filemark)) {
+                fault = armed_fault;
+            }
+            if fault == Some(RewriteFault::CutBeforeWrite) {
+                return Ok(());
+            }
+            if fault.is_some()
+                || (measured
+                    && count > 0
+                    && tape
+                        .short_erased_end
+                        .is_some_and(|end| position.min(tape.records.len()) <= end))
             {
                 tape.short_erased_end = None;
+            }
+            if count > 0 {
+                tape.unreadable_records
+                    .retain(|&index| index < position.min(tape.records.len()));
+            }
+            if matches!(
+                fault,
+                Some(RewriteFault::CutInsideStretch { .. } | RewriteFault::CutAfterStretch)
+            ) {
+                tape.records.truncate(position + 1);
+                tape.missing_eod_sense = Some((3, 0x14, 0));
+                if let Some(RewriteFault::CutInsideStretch { damaged }) = fault {
+                    tape.unreadable_records
+                        .extend(position.saturating_sub(damaged)..=position);
+                }
+                tape.durable_frontier = tape.records.len();
+                recompute_written_bytes(tape);
+                return Ok(());
             }
             if count > 0 && position < tape.records.len() {
                 tape.records.truncate(position);
@@ -1613,8 +1762,59 @@ impl ModelTransport {
             if cdb[1] & 1 == 0 {
                 tape.durable_frontier = tape.records.len();
             }
+            if matches!(
+                fault,
+                Some(RewriteFault::GoodButEndNotWritten | RewriteFault::GoodButBlockChanged { .. })
+            ) {
+                let start = position.saturating_sub(9);
+                read_view = Some((start, tape.records[start..=position].to_vec()));
+            }
+            match fault {
+                Some(RewriteFault::GoodButEndNotWritten | RewriteFault::GoodButEndAtNextMotion) => {
+                    tape.missing_eod_sense = Some((3, 0x14, 0));
+                }
+                Some(RewriteFault::GoodButBlockChanged { back }) => {
+                    if let Some(record) = position
+                        .checked_sub(back)
+                        .and_then(|i| tape.records.get_mut(i))
+                    {
+                        match record {
+                            Record::Block(bytes) if !bytes.is_empty() => bytes[0] ^= 1,
+                            Record::ZeroBlock(len) if *len > 0 => {
+                                let mut bytes = vec![0; *len as usize];
+                                bytes[0] = 1;
+                                *record = Record::Block(bytes);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
             Ok(())
         })?;
+        let state = world.drive_states.entry(bay).or_default();
+        if count > 0 {
+            state.rewrite_read_view = read_view;
+            state.pending_rewrite_end = fault == Some(RewriteFault::GoodButEndAtNextMotion);
+        }
+        if let Some(fault) = fault {
+            state.rewrite_fault = None;
+            if matches!(
+                fault,
+                RewriteFault::CutBeforeWrite
+                    | RewriteFault::CutInsideStretch { .. }
+                    | RewriteFault::CutAfterStretch
+                    | RewriteFault::CutAfterBoth
+            ) {
+                state.reset_after_power_cut();
+                let barcode = world.loaded_barcode(bay).expect("loaded tape").to_owned();
+                let tape = world.tapes.get_mut(&barcode).expect("loaded tape");
+                tape.durable_frontier = tape.records.len();
+                recompute_written_bytes(tape);
+                return Err(host_timeout());
+            }
+        }
         self.position = self.position.saturating_add(u64::from(count));
         if self.advance_drive_cleaning_state(&mut world)? {
             self.position = 0;
@@ -1664,6 +1864,12 @@ impl ModelTransport {
                 if let Some((key, asc, ascq)) = state.load_senses.pop_front() {
                     return Err(check_condition(fixed_sense(key, asc, ascq, None, 0), 0));
                 }
+            }
+            self.land_pending_end(&mut world, bay);
+            {
+                let state = world.drive_states.entry(bay).or_default();
+                state.rewrite_read_view = None;
+                state.ready_transition_pending = state.ready_transition_after_load;
                 state.initializing_command_required = false;
                 state.no_medium_until_loads = state.no_medium_until_loads.saturating_sub(1);
             }
@@ -1709,6 +1915,8 @@ impl ModelTransport {
             if world.drive_states.entry(bay).or_default().removal_prevented {
                 return Err(check_condition(fixed_sense(0x05, 0x53, 0x02, None, 0), 0));
             }
+            self.land_pending_end(&mut world, bay);
+            world.drive_states.entry(bay).or_default().rewrite_read_view = None;
             if world.loaded_barcode(bay).is_some() {
                 let state = world.drive_states.entry(bay).or_default();
                 if state.unload_leaves_unthreaded {
@@ -1734,6 +1942,8 @@ impl ModelTransport {
             }
             _ => return Err(ScsiError::InvalidInput("short LOCATE CDB")),
         };
+        let bay = self.drive_bay()?;
+        self.land_pending_end(&mut self.world.lock().expect("virtual world lock"), bay);
         self.position = lba;
         Ok(())
     }
@@ -1752,6 +1962,10 @@ impl ModelTransport {
             ),
             _ => return Err(ScsiError::InvalidInput("short SPACE CDB")),
         };
+        if matches!(code, 0 | 1 | 3) {
+            let bay = self.drive_bay()?;
+            self.land_pending_end(&mut self.world.lock().expect("virtual world lock"), bay);
+        }
         match code {
             0 => self.space_blocks(count),
             1 => self.space_filemarks(count),
@@ -1905,15 +2119,18 @@ impl ModelTransport {
     }
 
     /// Simulate expiry without waiting or changing command effects already applied.
-    fn timed_failure(&self, duration_ms: u32, sense: Vec<u8>, bytes: u32) -> ScsiError {
+    fn timed_failure(
+        &self,
+        state: &mut VirtualDriveState,
+        duration_ms: u32,
+        sense: Vec<u8>,
+        bytes: u32,
+    ) -> ScsiError {
         if duration_ms > self.timeout_class.duration_ms() {
-            ScsiError::TransportError {
-                status: 0,
-                host_status: 0x03,
-                driver_status: 0,
-                info: 1,
-                sense: Vec::new(),
+            if state.busy_after_expiry {
+                state.busy_remaining_ms = duration_ms - self.timeout_class.duration_ms();
             }
+            host_timeout()
         } else {
             check_condition(sense, bytes)
         }
@@ -1929,7 +2146,12 @@ impl ModelTransport {
         if duration_ms <= self.timeout_class.duration_ms() {
             state.missing_mark_false_bop = true;
         }
-        self.timed_failure(duration_ms, fixed_sense(3, 0x14, 0, information, 0), 0)
+        self.timed_failure(
+            state,
+            duration_ms,
+            fixed_sense(3, 0x14, 0, information, 0),
+            0,
+        )
     }
 
     /// Short ERASE validates before flushing, then changes the tail under one lock.
@@ -1972,12 +2194,36 @@ impl ModelTransport {
             let position = self.position as usize;
             tape.durable_frontier = tape.records.len();
             tape.records.truncate(position);
+            tape.unreadable_records.retain(|&index| index < position);
             tape.durable_frontier = position;
             recompute_written_bytes(tape);
             tape.missing_eod_sense = None;
             tape.short_erased_end = Some(position);
             Ok(())
-        })
+        })?;
+        let state = world.drive_states.entry(bay).or_default();
+        state.rewrite_read_view = None;
+        state.pending_rewrite_end = false;
+        Ok(())
+    }
+
+    /// An accepted motion lands the deferred rewrite end before inspecting the tape.
+    fn land_pending_end(&self, world: &mut VirtualWorld, bay: u16) {
+        if std::mem::take(
+            &mut world
+                .drive_states
+                .entry(bay)
+                .or_default()
+                .pending_rewrite_end,
+        ) {
+            if let Some(tape) = world
+                .loaded_barcode(bay)
+                .map(str::to_owned)
+                .and_then(|barcode| world.tapes.get_mut(&barcode))
+            {
+                tape.missing_eod_sense = None;
+            }
+        }
     }
 
     /// LOCATE and REWIND alone clear the measured false BOT report.
@@ -2044,7 +2290,12 @@ impl SgTransport for ModelTransport {
         match cdb.first().copied() {
             Some(0x00) => self.test_unit_ready(),
             Some(0x01) => {
-                self.drive_bay()?;
+                let bay = self.drive_bay()?;
+                {
+                    let mut world = self.world.lock().expect("virtual world lock");
+                    self.land_pending_end(&mut world, bay);
+                    world.drive_states.entry(bay).or_default().rewrite_read_view = None;
+                }
                 self.rewind();
                 self.position_known();
                 self.clear_false_bop();
@@ -2292,6 +2543,8 @@ fn take_from_element(world: &mut VirtualWorld, element: u16) -> Result<String, S
         if let Some(state) = world.drive_states.get_mut(&element) {
             state.initializing_command_required = false;
             state.no_medium_until_loads = 0;
+            state.rewrite_read_view = None;
+            state.pending_rewrite_end = false;
         }
         return Ok(barcode);
     }
@@ -2413,6 +2666,17 @@ fn check_forward_space(
         return Err(current_check_condition(sense, 0));
     }
     Ok(())
+}
+
+/// Linux SG DID_TIME_OUT used by simulated expiry and power loss inside R2.
+fn host_timeout() -> ScsiError {
+    ScsiError::TransportError {
+        status: 0,
+        host_status: 0x03,
+        driver_status: 0,
+        info: 1,
+        sense: Vec::new(),
+    }
 }
 
 fn current_check_condition((key, asc, ascq): (u8, u8, u8), bytes: u32) -> ScsiError {
@@ -5939,6 +6203,7 @@ mod measured_profile_tests {
             MeasuredTimings::default(),
             MeasuredTimings {
                 read_at_short_erased_end_ms: 923_000,
+                read_at_lost_mark_ms: 368_000,
                 space_eod_missing_mark_ms: 310_000,
                 space_filemarks_missing_mark_ms: 956_000,
             }
@@ -6508,5 +6773,1133 @@ mod measured_profile_tests {
         none(&mut model, &[0x11, 3, 0, 0, 0, 0]).unwrap();
         assert_eq!(model.position, 5);
         write(&mut model, &[1; 4]).unwrap();
+    }
+    /// Mirror missing_eod_model's standalone opening with this fixture's serial.
+    fn open_handle(world: &SharedVirtualWorld) -> remanence_library::DriveHandle {
+        remanence_library::DriveHandle::open_standalone_with_transport(
+            std::path::Path::new("/virtual/measured-profile"),
+            Box::new(ModelTransport::new(
+                world.clone(),
+                DeviceRole::Drive { bay: BAY },
+            )),
+            &remanence_library::StaticAllowlist::new(["DRIVE"]),
+        )
+        .unwrap()
+    }
+
+    fn read_requested(
+        model: &mut ModelTransport,
+        fixed: bool,
+        count: u32,
+        bytes: &mut [u8],
+    ) -> Result<TransferOutcome, ScsiError> {
+        let count = count.to_be_bytes();
+        model.execute_in(
+            &[8, u8::from(fixed), count[1], count[2], count[3], 0],
+            bytes,
+        )
+    }
+
+    /// W18: the partial failed block leaves relative I/O without a known position.
+    #[test]
+    fn torn_partial_read_residual_expiry_and_position_gate() {
+        let (world, mut model) = drive(DriveProfile::MeasuredHpLto6);
+        lost_tape(&world);
+        world
+            .lock()
+            .unwrap()
+            .tapes
+            .get_mut(TAPE)
+            .unwrap()
+            .torn_read_bytes = Some(91_484);
+        let mut bytes = vec![0xa5; 262_144];
+        for _ in 0..2 {
+            bytes.fill(0xa5);
+            locate(&mut model, 5);
+            let err = read_requested(&mut model, false, 262_144, &mut bytes).unwrap_err();
+            assert_sense(err, (3, 0x11, 0), Some(170_660), 91_484);
+            assert!(bytes[..91_484].iter().all(|&b| b == 0));
+            assert!(bytes[91_484..].iter().all(|&b| b == 0xa5));
+            assert_eq!(model.position, 5);
+            assert_eq!(position(&mut model)[0], 0x0c);
+            assert_sense(read(&mut model, false, 12), (3, 0x15, 2), None, 0);
+            assert_sense(
+                write(&mut model, &[1; 4]).unwrap_err(),
+                (3, 0x15, 2),
+                None,
+                0,
+            );
+            assert_sense(
+                none(&mut model, &[0x11, 1, 0, 0, 1, 0]).unwrap_err(),
+                (3, 0x15, 2),
+                None,
+                0,
+            );
+        }
+        locate(&mut model, 5);
+        model.set_timeout_for(TimeoutClass::TapeStatus);
+        assert_expiry(read_requested(&mut model, false, 262_144, &mut bytes).unwrap_err());
+        assert!(world.lock().unwrap().drive_states[&BAY].position_unknown);
+        none(&mut model, &[1, 0, 0, 0, 0, 0]).unwrap();
+        assert!(!world.lock().unwrap().drive_states[&BAY].position_unknown);
+    }
+
+    /// None, fixed READ, equal/oversize partial counts, and Generic retain old answers.
+    #[test]
+    fn torn_partial_read_is_strictly_opt_in() {
+        for (profile, partial, fixed, expected, info) in [
+            (
+                DriveProfile::MeasuredHpLto6,
+                None,
+                false,
+                (3, 0x11, 0),
+                Some(12),
+            ),
+            (
+                DriveProfile::MeasuredHpLto6,
+                Some(1),
+                true,
+                (3, 0x11, 0),
+                Some(2),
+            ),
+            (
+                DriveProfile::MeasuredHpLto6,
+                Some(12),
+                false,
+                (3, 0x11, 0),
+                Some(12),
+            ),
+            (
+                DriveProfile::MeasuredHpLto6,
+                Some(13),
+                false,
+                (3, 0x11, 0),
+                Some(12),
+            ),
+            (
+                DriveProfile::Generic,
+                Some(91_484),
+                false,
+                (3, 0x14, 0),
+                None,
+            ),
+            (DriveProfile::Generic, None, false, (3, 0x14, 0), None),
+        ] {
+            let (world, mut model) = drive(profile);
+            lost_tape(&world);
+            if profile == DriveProfile::Generic {
+                assert_sense(
+                    none(&mut model, &[0; 6]).unwrap_err(),
+                    (6, 0x29, 0),
+                    None,
+                    0,
+                );
+            }
+            world
+                .lock()
+                .unwrap()
+                .tapes
+                .get_mut(TAPE)
+                .unwrap()
+                .torn_read_bytes = partial;
+            locate(&mut model, 5);
+            model.set_timeout_for(TimeoutClass::TapeStatus);
+            assert_sense(
+                read(&mut model, fixed, if fixed { 2 } else { 12 }),
+                expected,
+                info,
+                0,
+            );
+            assert_eq!(model.position, 5);
+        }
+    }
+
+    /// Unreadable records preserve a fixed READ's good prefix in both profiles.
+    #[test]
+    fn unreadable_record_reads_and_overwrite_cleanup() {
+        for profile in [DriveProfile::Generic, DriveProfile::MeasuredHpLto6] {
+            let (world, mut model) = drive(profile);
+            {
+                let mut world = world.lock().unwrap();
+                let tape = world.tapes.get_mut(TAPE).unwrap();
+                tape.records = vec![
+                    Record::Block(vec![7; 4]),
+                    Record::ZeroBlock(4),
+                    Record::Filemark,
+                ];
+                tape.unreadable_records = [1, 2, 20].into();
+            }
+            locate(&mut model, 1);
+            assert_sense(read(&mut model, false, 4), (3, 0x11, 0), None, 0);
+            assert_eq!(model.position, 1);
+            locate(&mut model, 0);
+            let mut bytes = [0xa5; 12];
+            assert_sense(
+                read_requested(&mut model, true, 3, &mut bytes).unwrap_err(),
+                (3, 0x11, 0),
+                None,
+                4,
+            );
+            assert_eq!(
+                bytes,
+                [7, 7, 7, 7, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5]
+            );
+            assert_eq!(model.position, 1);
+            none(&mut model, &[0x11, 0, 0, 0, 1, 0]).unwrap();
+            assert_eq!(model.position, 2, "SPACE ignores unreadability");
+            locate(&mut model, 0);
+            none(&mut model, &[0x10, 0, 0, 0, 1, 0]).unwrap();
+            assert!(world.lock().unwrap().tapes[TAPE]
+                .unreadable_records
+                .is_empty());
+        }
+    }
+
+    /// Every existing truncation and a WRITE reporting EOM remove stale damage.
+    #[test]
+    fn unreadable_record_cleanup_on_write_erase_and_power_cut() {
+        for action in 0..3 {
+            let (world, mut model) = drive(DriveProfile::MeasuredHpLto6);
+            {
+                let mut world = world.lock().unwrap();
+                let tape = world.tapes.get_mut(TAPE).unwrap();
+                tape.records = vec![Record::ZeroBlock(4); 4];
+                tape.unreadable_records = [0, 1, 2, 9].into();
+                tape.capacity_bytes = 0;
+            }
+            locate(&mut model, 1);
+            match action {
+                0 => {
+                    assert!(write(&mut model, &[7; 4]).is_err());
+                }
+                1 => {
+                    none(&mut model, &[0x19, 0, 0, 0, 0, 0]).unwrap();
+                }
+                _ => {
+                    world
+                        .lock()
+                        .unwrap()
+                        .tapes
+                        .get_mut(TAPE)
+                        .unwrap()
+                        .durable_frontier = 0;
+                    world.lock().unwrap().power_cut(BAY, 1).unwrap();
+                }
+            }
+            assert_eq!(
+                world.lock().unwrap().tapes[TAPE].unreadable_records,
+                [0].into()
+            );
+        }
+    }
+
+    /// LOAD's attention belongs to the next non-INQUIRY, even through DriveHandle.
+    #[test]
+    fn ready_transition_after_load_raw_and_handle() {
+        for profile in [DriveProfile::Generic, DriveProfile::MeasuredHpLto6] {
+            for enabled in [false, true] {
+                let (world, mut model) = drive(profile);
+                world
+                    .lock()
+                    .unwrap()
+                    .drive_states
+                    .get_mut(&BAY)
+                    .unwrap()
+                    .ready_transition_after_load = enabled;
+                none(&mut model, &[0x1b, 0, 0, 0, 0, 0]).unwrap();
+                none(&mut model, &[0x1b, 0, 0, 0, 1, 0]).unwrap();
+                model
+                    .execute_in(&[0x12, 0, 0, 0, 96, 0], &mut [0; 96])
+                    .unwrap();
+                if enabled {
+                    assert_sense(
+                        none(&mut model, &[0; 6]).unwrap_err(),
+                        (6, 0x28, 0),
+                        None,
+                        0,
+                    );
+                }
+                none(&mut model, &[0; 6]).unwrap();
+                none(&mut model, &[0x1e, 0, 0, 0, 1, 0]).unwrap();
+                assert_sense(
+                    none(&mut model, &[0x1b, 0, 0, 0, 0, 0]).unwrap_err(),
+                    (5, 0x53, 2),
+                    None,
+                    0,
+                );
+                none(&mut model, &[0x1e, 0, 0, 0, 0, 0]).unwrap();
+                let mut handle = open_handle(&world);
+                handle.unload().unwrap();
+                handle.load().unwrap();
+                if enabled {
+                    let err = handle.test_unit_ready().unwrap_err();
+                    let evidence = err.completion_evidence();
+                    let sense = evidence.current_sense().unwrap();
+                    assert_eq!((sense.key, sense.asc, sense.ascq), (6, 0x28, 0));
+                }
+                handle.test_unit_ready().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn reload_attention_reset_precedence_and_power_cut_clear() {
+        let (world, mut model) = drive(DriveProfile::Generic);
+        world
+            .lock()
+            .unwrap()
+            .drive_states
+            .get_mut(&BAY)
+            .unwrap()
+            .ready_transition_after_load = true;
+        none(&mut model, &[0x1b, 0, 0, 0, 1, 0]).unwrap();
+        world
+            .lock()
+            .unwrap()
+            .drive_states
+            .get_mut(&BAY)
+            .unwrap()
+            .reset_unit_attention = true;
+        assert_sense(
+            none(&mut model, &[0; 6]).unwrap_err(),
+            (6, 0x29, 0),
+            None,
+            0,
+        );
+        assert_sense(
+            none(&mut model, &[0; 6]).unwrap_err(),
+            (6, 0x28, 0),
+            None,
+            0,
+        );
+        none(&mut model, &[0x1b, 0, 0, 0, 1, 0]).unwrap();
+        world.lock().unwrap().power_cut(BAY, 0).unwrap();
+        assert_sense(
+            none(&mut model, &[0; 6]).unwrap_err(),
+            (6, 0x29, 0),
+            None,
+            0,
+        );
+        none(&mut model, &[0; 6]).unwrap();
+    }
+
+    /// Pins for R2's normal write, including the cold short-erase READ.
+    #[test]
+    fn pins_r2_rewrites_torn_short_erased_and_whole_ends() {
+        for profile in [DriveProfile::Generic, DriveProfile::MeasuredHpLto6] {
+            for end in 0..3 {
+                let (world, mut model) = drive(profile);
+                let records = vec![
+                    Record::Block(vec![1; 4]),
+                    Record::ZeroBlock(4),
+                    Record::Block(vec![3; 4]),
+                    Record::Filemark,
+                ];
+                {
+                    let mut world = world.lock().unwrap();
+                    let tape = world.tapes.get_mut(TAPE).unwrap();
+                    tape.records = records.clone();
+                    tape.missing_eod_sense = (end == 0).then_some((3, 0x14, 0));
+                    tape.short_erased_end = (end == 1).then_some(4);
+                }
+                locate(&mut model, 3);
+                none(&mut model, &[0x10, 0, 0, 0, 1, 0]).unwrap();
+                none(&mut model, &[1, 0, 0, 0, 0, 0]).unwrap();
+                locate(&mut model, 3);
+                assert_sense(read(&mut model, false, 12), (0x80, 0, 1), Some(12), 0);
+                assert_sense(read(&mut model, false, 12), (8, 0, 5), Some(12), 0);
+                assert_eq!(world.lock().unwrap().tapes[TAPE].records, records);
+            }
+        }
+    }
+
+    /// A fully retained measured cut raises no attention; whole EOD SPACE is a boundary.
+    #[test]
+    fn pins_retained_cut_short_erase_read_and_whole_end_space() {
+        let (world, mut model) = drive(DriveProfile::MeasuredHpLto6);
+        world.lock().unwrap().tapes.get_mut(TAPE).unwrap().records =
+            vec![Record::ZeroBlock(4), Record::Filemark];
+        world.lock().unwrap().power_cut(BAY, 2).unwrap();
+        none(&mut model, &[0; 6]).unwrap();
+        locate(&mut model, 2);
+        assert_sense(read(&mut model, false, 12), (8, 0, 5), Some(12), 0);
+        assert_sense(
+            none(&mut model, &[0x11, 1, 0, 0, 1, 0]).unwrap_err(),
+            (8, 0, 5),
+            Some(1),
+            0,
+        );
+        assert_eq!(model.position, 2);
+        let mut handle = open_handle(&world);
+        handle.locate(2).unwrap();
+        let result = handle
+            .space(1, remanence_library::SpaceKind::Filemarks)
+            .unwrap();
+        assert!(result.stopped_at_boundary);
+        assert_eq!(result.position_after.lba, 2);
+        assert_eq!(result.units_traversed, 0);
+        world
+            .lock()
+            .unwrap()
+            .tapes
+            .get_mut(TAPE)
+            .unwrap()
+            .short_erased_end = Some(2);
+        model.set_timeout_for(TimeoutClass::Space);
+        assert_sense(read(&mut model, false, 12), (3, 0x14, 0), Some(12), 0);
+    }
+    const REPAIR_C: u32 = 14;
+
+    /// One data-set-sized prefix ending in the filemark that R2 rewrites.
+    fn repair_drive(profile: DriveProfile) -> (SharedVirtualWorld, ModelTransport) {
+        let (world, model) = drive(profile);
+        let mut locked = world.lock().unwrap();
+        let tape = locked.tapes.get_mut(TAPE).unwrap();
+        tape.records = (0..REPAIR_C - 1)
+            .map(|i| Record::Block(vec![i as u8 + 1; 4]))
+            .collect();
+        tape.records.push(Record::Filemark);
+        tape.missing_eod_sense = Some((3, 0x14, 0));
+        recompute_written_bytes(tape);
+        drop(locked);
+        (world, model)
+    }
+
+    fn arm_rewrite(world: &SharedVirtualWorld, fault: RewriteFault) {
+        world
+            .lock()
+            .unwrap()
+            .drive_states
+            .get_mut(&BAY)
+            .unwrap()
+            .rewrite_fault = Some(fault);
+    }
+
+    fn rewrite(model: &mut ModelTransport) -> Result<(), ScsiError> {
+        locate(model, REPAIR_C - 1);
+        none(model, &[0x10, 0, 0, 0, 1, 0])
+    }
+
+    fn read_record(model: &mut ModelTransport, record: &Record) {
+        match record {
+            Record::Filemark => assert_sense(read(model, false, 4), (0x80, 0, 1), Some(4), 0),
+            Record::Block(block) => {
+                let mut bytes = vec![0xa5; block.len()];
+                assert_eq!(
+                    read_requested(model, false, block.len() as u32, &mut bytes)
+                        .unwrap()
+                        .bytes_transferred,
+                    block.len() as u32
+                );
+                assert_eq!(&bytes, block);
+            }
+            Record::ZeroBlock(n) => {
+                let mut bytes = vec![0xa5; *n as usize];
+                assert_eq!(
+                    read_requested(model, false, *n, &mut bytes)
+                        .unwrap()
+                        .bytes_transferred,
+                    *n
+                );
+                assert!(bytes.iter().all(|&b| b == 0));
+            }
+        }
+    }
+
+    fn read_torn_end(model: &mut ModelTransport, profile: DriveProfile) {
+        if profile == DriveProfile::MeasuredHpLto6 {
+            assert_sense(read(model, false, 4), (3, 0x11, 0), Some(4), 0);
+        } else {
+            assert_sense(read(model, false, 4), (3, 0x14, 0), None, 0);
+        }
+    }
+
+    /// Each cut is a host timeout followed by the profile's reset and an unknown position.
+    #[test]
+    fn rewrite_four_cuts_have_distinct_media_and_reset_effects() {
+        for profile in [DriveProfile::MeasuredHpLto6, DriveProfile::Generic] {
+            for fault in [
+                RewriteFault::CutBeforeWrite,
+                RewriteFault::CutInsideStretch { damaged: 3 },
+                RewriteFault::CutAfterStretch,
+                RewriteFault::CutAfterBoth,
+            ] {
+                let (world, mut model) = repair_drive(profile);
+                let original = world.lock().unwrap().tapes[TAPE].records.clone();
+                world
+                    .lock()
+                    .unwrap()
+                    .tapes
+                    .get_mut(TAPE)
+                    .unwrap()
+                    .short_erased_end = Some(2);
+                if fault == RewriteFault::CutBeforeWrite {
+                    world
+                        .lock()
+                        .unwrap()
+                        .tapes
+                        .get_mut(TAPE)
+                        .unwrap()
+                        .unreadable_records
+                        .insert(99);
+                }
+                arm_rewrite(&world, fault);
+                assert_expiry(rewrite(&mut model).unwrap_err());
+                {
+                    let world = world.lock().unwrap();
+                    let state = &world.drive_states[&BAY];
+                    assert!(state.rewrite_fault.is_none());
+                    assert_eq!(state.reset_unit_attention, profile == DriveProfile::Generic);
+                    assert!(state.position_unknown);
+                    assert!(!state.ready_transition_pending && !state.pending_rewrite_end);
+                    assert_eq!(state.busy_remaining_ms, 0);
+                    assert!(state.rewrite_read_view.is_none());
+                    let tape = &world.tapes[TAPE];
+                    assert_eq!(tape.records, original);
+                    assert_eq!(tape.durable_frontier, REPAIR_C as usize);
+                    assert_eq!(tape.written_bytes, 52);
+                    if fault == RewriteFault::CutBeforeWrite {
+                        assert_eq!(tape.unreadable_records, [99].into());
+                    }
+                    assert_eq!(
+                        tape.short_erased_end,
+                        (fault == RewriteFault::CutBeforeWrite).then_some(2)
+                    );
+                }
+                if profile == DriveProfile::Generic {
+                    assert_sense(
+                        none(&mut model, &[0; 6]).unwrap_err(),
+                        (6, 0x29, 0),
+                        None,
+                        0,
+                    );
+                }
+                none(&mut model, &[0; 6]).unwrap();
+                assert_sense(read(&mut model, false, 4), (3, 0x15, 2), None, 0);
+                match fault {
+                    RewriteFault::CutInsideStretch { .. } => {
+                        locate(&mut model, 0);
+                        for record in &original[..=(REPAIR_C - 5) as usize] {
+                            read_record(&mut model, record);
+                        }
+                        for at in REPAIR_C - 4..REPAIR_C {
+                            locate(&mut model, at);
+                            assert_sense(read(&mut model, false, 4), (3, 0x11, 0), None, 0);
+                            assert_eq!(model.position, u64::from(at));
+                        }
+                    }
+                    _ => {
+                        locate(&mut model, 0);
+                        for record in &original {
+                            read_record(&mut model, record);
+                        }
+                    }
+                }
+                locate(&mut model, REPAIR_C);
+                if fault == RewriteFault::CutAfterBoth {
+                    assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
+                } else {
+                    read_torn_end(&mut model, profile);
+                }
+            }
+        }
+    }
+
+    /// Rewrite cuts retain or discard a real tail, with matching durable byte counts.
+    #[test]
+    fn rewrite_four_cuts_with_records_after_the_rewrite_point() {
+        for profile in [DriveProfile::MeasuredHpLto6, DriveProfile::Generic] {
+            for fault in [
+                RewriteFault::CutBeforeWrite,
+                RewriteFault::CutInsideStretch { damaged: 3 },
+                RewriteFault::CutAfterStretch,
+                RewriteFault::CutAfterBoth,
+            ] {
+                let (world, mut model) = repair_drive(profile);
+                let (original, written_bytes) = {
+                    let mut world = world.lock().unwrap();
+                    let tape = world.tapes.get_mut(TAPE).unwrap();
+                    tape.records
+                        .extend([Record::Block(vec![0xe1; 4]), Record::Block(vec![0xe2; 4])]);
+                    recompute_written_bytes(tape);
+                    (tape.records.clone(), tape.written_bytes)
+                };
+                arm_rewrite(&world, fault);
+                assert_expiry(rewrite(&mut model).unwrap_err());
+                {
+                    let world = world.lock().unwrap();
+                    let tape = &world.tapes[TAPE];
+                    match fault {
+                        RewriteFault::CutBeforeWrite => {
+                            assert_eq!(tape.records, original);
+                            assert_eq!(tape.written_bytes, written_bytes);
+                        }
+                        RewriteFault::CutInsideStretch { .. } | RewriteFault::CutAfterStretch => {
+                            assert_eq!(tape.records, original[..REPAIR_C as usize]);
+                            assert_eq!(tape.missing_eod_sense, Some((3, 0x14, 0)));
+                        }
+                        RewriteFault::CutAfterBoth => {
+                            assert_eq!(tape.records.len(), REPAIR_C as usize);
+                            assert_eq!(tape.records.last(), Some(&Record::Filemark));
+                            assert_eq!(
+                                tape.records[..(REPAIR_C - 1) as usize],
+                                original[..(REPAIR_C - 1) as usize]
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                    assert_eq!(tape.durable_frontier, tape.records.len());
+                    let data_bytes: u64 = tape
+                        .records
+                        .iter()
+                        .map(|record| match record {
+                            Record::Block(bytes) => bytes.len() as u64,
+                            Record::ZeroBlock(len) => u64::from(*len),
+                            Record::Filemark => 0,
+                        })
+                        .sum();
+                    assert_eq!(tape.written_bytes, data_bytes);
+                }
+                if profile == DriveProfile::Generic {
+                    assert_sense(
+                        none(&mut model, &[0; 6]).unwrap_err(),
+                        (6, 0x29, 0),
+                        None,
+                        0,
+                    );
+                }
+                none(&mut model, &[0; 6]).unwrap();
+                locate(&mut model, REPAIR_C);
+                match fault {
+                    RewriteFault::CutBeforeWrite => {
+                        read_record(&mut model, &original[REPAIR_C as usize]);
+                    }
+                    RewriteFault::CutInsideStretch { .. } | RewriteFault::CutAfterStretch => {
+                        read_torn_end(&mut model, profile);
+                    }
+                    RewriteFault::CutAfterBoth => {
+                        assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    /// Nonmatching filemark commands leave the armed fault for the intended rewrite.
+    #[test]
+    fn rewrite_fault_qualifier_and_damage_saturation() {
+        let (world, mut model) = repair_drive(DriveProfile::MeasuredHpLto6);
+        arm_rewrite(
+            &world,
+            RewriteFault::CutInsideStretch {
+                damaged: usize::MAX,
+            },
+        );
+        locate(&mut model, REPAIR_C);
+        none(&mut model, &[0x10, 0, 0, 0, 1, 0]).unwrap();
+        locate(&mut model, 0);
+        none(&mut model, &[0x10, 0, 0, 0, 0, 0]).unwrap();
+        none(&mut model, &[0x10, 0, 0, 0, 1, 0]).unwrap();
+        locate(&mut model, 0);
+        // A data-record rewrite and a count other than one do not consume it.
+        none(&mut model, &[0x10, 0, 0, 0, 2, 0]).unwrap();
+        assert_eq!(
+            world.lock().unwrap().drive_states[&BAY].rewrite_fault,
+            Some(RewriteFault::CutInsideStretch {
+                damaged: usize::MAX
+            })
+        );
+        locate(&mut model, 1);
+        assert_expiry(none(&mut model, &[0x10, 0, 0, 0, 1, 0]).unwrap_err());
+        let world = world.lock().unwrap();
+        assert_eq!(world.tapes[TAPE].records.len(), 2);
+        assert_eq!(world.tapes[TAPE].unreadable_records, [0, 1].into());
+        assert!(world.drive_states[&BAY].rewrite_fault.is_none());
+    }
+
+    /// Guard for order 4: LOCATE keeps a false successful end; REWIND reveals it.
+    #[test]
+    fn rewrite_good_end_not_written_requires_rewind_to_verify() {
+        for profile in [DriveProfile::MeasuredHpLto6, DriveProfile::Generic] {
+            let (world, mut model) = repair_drive(profile);
+            arm_rewrite(&world, RewriteFault::GoodButEndNotWritten);
+            rewrite(&mut model).unwrap();
+            assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
+            locate(&mut model, REPAIR_C - 1);
+            read_record(&mut model, &Record::Filemark);
+            assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
+            // Fixed READs also use the per-record view, preserving their good prefix.
+            locate(&mut model, REPAIR_C - 2);
+            let mut bytes = [0xa5; 12];
+            assert_sense(
+                read_requested(&mut model, true, 3, &mut bytes).unwrap_err(),
+                (0x80, 0, 1),
+                Some(2),
+                4,
+            );
+            assert_eq!(&bytes[..4], &[13; 4]);
+            none(&mut model, &[1, 0, 0, 0, 0, 0]).unwrap();
+            locate(&mut model, REPAIR_C - 1);
+            read_record(&mut model, &Record::Filemark);
+            read_torn_end(&mut model, profile);
+        }
+    }
+
+    /// Guard for order 4: cached data can conceal a changed block until REWIND.
+    #[test]
+    fn rewrite_good_block_changed_requires_rewind_to_verify() {
+        for profile in [DriveProfile::MeasuredHpLto6, DriveProfile::Generic] {
+            for sparse in [false, true] {
+                let (world, mut model) = repair_drive(profile);
+                if sparse {
+                    world.lock().unwrap().tapes.get_mut(TAPE).unwrap().records[11] =
+                        Record::ZeroBlock(4);
+                }
+                let original = world.lock().unwrap().tapes[TAPE].records.clone();
+                arm_rewrite(&world, RewriteFault::GoodButBlockChanged { back: 2 });
+                rewrite(&mut model).unwrap();
+                locate(&mut model, REPAIR_C - 11);
+                for record in &original[(REPAIR_C - 11) as usize..] {
+                    read_record(&mut model, record);
+                }
+                assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
+                none(&mut model, &[1, 0, 0, 0, 0, 0]).unwrap();
+                locate(&mut model, REPAIR_C - 11);
+                for (i, record) in original.iter().enumerate().skip((REPAIR_C - 11) as usize) {
+                    if i == 11 {
+                        let expected = if sparse {
+                            vec![1, 0, 0, 0]
+                        } else {
+                            vec![13, 12, 12, 12]
+                        };
+                        read_record(&mut model, &Record::Block(expected));
+                    } else {
+                        read_record(&mut model, record);
+                    }
+                }
+                assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
+            }
+        }
+    }
+
+    /// Filemarks, empty blocks and out-of-range block-change targets remain unchanged.
+    #[test]
+    fn rewrite_block_change_checks_target_and_view_start_saturates() {
+        for record in [
+            Record::Filemark,
+            Record::Block(vec![]),
+            Record::ZeroBlock(0),
+            Record::ZeroBlock(4),
+        ] {
+            for back in [0, 1, 2, usize::MAX] {
+                let (world, mut model) = drive(DriveProfile::MeasuredHpLto6);
+                world.lock().unwrap().tapes.get_mut(TAPE).unwrap().records =
+                    vec![record.clone(), Record::Filemark];
+                arm_rewrite(&world, RewriteFault::GoodButBlockChanged { back });
+                locate(&mut model, 1);
+                none(&mut model, &[0x10, 0, 0, 0, 1, 0]).unwrap();
+                let world = world.lock().unwrap();
+                let expected = if back == 1 && record == Record::ZeroBlock(4) {
+                    Record::Block(vec![1, 0, 0, 0])
+                } else {
+                    record.clone()
+                };
+                assert_eq!(world.tapes[TAPE].records, [expected, Record::Filemark]);
+                assert_eq!(
+                    world.drive_states[&BAY].rewrite_read_view.as_ref().unwrap(),
+                    &(0, vec![record.clone(), Record::Filemark])
+                );
+            }
+        }
+    }
+
+    /// A cut loses the deferred end; a motion before that cut would have landed it.
+    #[test]
+    fn rewrite_pending_end_power_cut_and_rewind() {
+        for profile in [DriveProfile::MeasuredHpLto6, DriveProfile::Generic] {
+            let (world, mut model) = repair_drive(profile);
+            arm_rewrite(&world, RewriteFault::GoodButEndAtNextMotion);
+            rewrite(&mut model).unwrap();
+            world
+                .lock()
+                .unwrap()
+                .power_cut(BAY, REPAIR_C as usize)
+                .unwrap();
+            if profile == DriveProfile::Generic {
+                assert_sense(
+                    none(&mut model, &[0; 6]).unwrap_err(),
+                    (6, 0x29, 0),
+                    None,
+                    0,
+                );
+            }
+            locate(&mut model, REPAIR_C);
+            read_torn_end(&mut model, profile);
+            let (world, mut model) = repair_drive(profile);
+            arm_rewrite(&world, RewriteFault::GoodButEndAtNextMotion);
+            rewrite(&mut model).unwrap();
+            none(&mut model, &[1, 0, 0, 0, 0, 0]).unwrap();
+            locate(&mut model, REPAIR_C - 1);
+            read_record(&mut model, &Record::Filemark);
+            assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
+        }
+    }
+
+    /// Only accepted motion settles the pending end, before SPACE inspects it.
+    #[test]
+    fn rewrite_pending_end_motion_validation_and_space_order() {
+        for cdb in [
+            vec![1, 0, 0, 0, 0, 0],
+            vec![0x2b, 0, 0, 0, 0, 0, 14, 0, 0, 0],
+            vec![0x92, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 14, 0, 0, 0, 0],
+            vec![0x11, 3, 0, 0, 0, 0],
+            vec![0x91, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            vec![0x1b, 0, 0, 0, 1, 0],
+            vec![0x1b, 0, 0, 0, 0, 0],
+        ] {
+            let (world, mut model) = repair_drive(DriveProfile::MeasuredHpLto6);
+            arm_rewrite(&world, RewriteFault::GoodButEndAtNextMotion);
+            rewrite(&mut model).unwrap();
+            assert!(none(&mut model, &[0x2b]).is_err());
+            assert!(none(&mut model, &[0x11, 7, 0, 0, 0, 0]).is_err());
+            none(&mut model, &[0x1e, 0, 0, 0, 1, 0]).unwrap();
+            assert_sense(
+                none(&mut model, &[0x1b, 0, 0, 0, 0, 0]).unwrap_err(),
+                (5, 0x53, 2),
+                None,
+                0,
+            );
+            none(&mut model, &[0x1e, 0, 0, 0, 0, 0]).unwrap();
+            world
+                .lock()
+                .unwrap()
+                .drive_states
+                .get_mut(&BAY)
+                .unwrap()
+                .load_senses
+                .push_back((6, 0x28, 0));
+            assert_sense(
+                none(&mut model, &[0x1b, 0, 0, 0, 1, 0]).unwrap_err(),
+                (6, 0x28, 0),
+                None,
+                0,
+            );
+            model
+                .execute_in(&[0x12, 0, 0, 0, 96, 0], &mut [0; 96])
+                .unwrap();
+            assert!(world.lock().unwrap().tapes[TAPE]
+                .missing_eod_sense
+                .is_some());
+            assert!(world.lock().unwrap().drive_states[&BAY].pending_rewrite_end);
+            none(&mut model, &cdb).unwrap();
+            assert!(world.lock().unwrap().tapes[TAPE]
+                .missing_eod_sense
+                .is_none());
+            assert!(!world.lock().unwrap().drive_states[&BAY].pending_rewrite_end);
+        }
+        let (world, mut model) = repair_drive(DriveProfile::MeasuredHpLto6);
+        arm_rewrite(&world, RewriteFault::GoodButEndAtNextMotion);
+        rewrite(&mut model).unwrap();
+        assert_sense(
+            none(&mut model, &[0x11, 1, 0, 0, 1, 0]).unwrap_err(),
+            (8, 0, 5),
+            Some(1),
+            0,
+        );
+    }
+
+    /// Every invalidator drops the recent-write view and the deferred end as specified.
+    #[test]
+    fn rewrite_private_state_lifetimes() {
+        for fault in [
+            RewriteFault::GoodButEndNotWritten,
+            RewriteFault::GoodButEndAtNextMotion,
+        ] {
+            for action in 0..9 {
+                let (world, mut model) = repair_drive(DriveProfile::MeasuredHpLto6);
+                arm_rewrite(&world, fault);
+                rewrite(&mut model).unwrap();
+                match action {
+                    0 => {
+                        none(&mut model, &[1, 0, 0, 0, 0, 0]).unwrap();
+                    }
+                    1 => {
+                        none(&mut model, &[0x1b, 0, 0, 0, 1, 0]).unwrap();
+                    }
+                    2 => {
+                        none(&mut model, &[0x1b, 0, 0, 0, 0, 0]).unwrap();
+                    }
+                    3 => {
+                        world
+                            .lock()
+                            .unwrap()
+                            .power_cut(BAY, REPAIR_C as usize)
+                            .unwrap();
+                    }
+                    4 => {
+                        let mut locked = world.lock().unwrap();
+                        assert_eq!(take_from_element(&mut locked, BAY).unwrap(), TAPE);
+                    }
+                    5 | 6 => {
+                        if action == 6 {
+                            world
+                                .lock()
+                                .unwrap()
+                                .tapes
+                                .get_mut(TAPE)
+                                .unwrap()
+                                .capacity_bytes = 0;
+                        }
+                        let result = write(&mut model, &[8; 4]);
+                        assert_eq!(result.is_err(), action == 6);
+                    }
+                    7 => {
+                        none(&mut model, &[0x10, 0, 0, 0, 1, 0]).unwrap();
+                    }
+                    _ => {
+                        none(&mut model, &[0x19, 0, 0, 0, 0, 0]).unwrap();
+                    }
+                }
+                let world = world.lock().unwrap();
+                assert!(world.drive_states[&BAY].rewrite_read_view.is_none());
+                assert!(!world.drive_states[&BAY].pending_rewrite_end);
+                if matches!(action, 3 | 4) {
+                    assert!(world.tapes[TAPE].missing_eod_sense.is_some());
+                }
+            }
+            // Zero-count writes and LOCATE/SPACE/READ keep the cached view.
+            let (world, mut model) = repair_drive(DriveProfile::MeasuredHpLto6);
+            arm_rewrite(&world, fault);
+            rewrite(&mut model).unwrap();
+            none(&mut model, &[0x10, 0, 0, 0, 0, 0]).unwrap();
+            write(&mut model, &[]).unwrap();
+            assert_eq!(
+                world.lock().unwrap().drive_states[&BAY].pending_rewrite_end,
+                fault == RewriteFault::GoodButEndAtNextMotion
+            );
+            if fault == RewriteFault::GoodButEndNotWritten {
+                locate(&mut model, REPAIR_C - 2);
+                none(&mut model, &[0x11, 0, 0, 0, 1, 0]).unwrap();
+                read_record(&mut model, &Record::Filemark);
+                assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
+                assert!(world.lock().unwrap().drive_states[&BAY]
+                    .rewrite_read_view
+                    .is_some());
+            }
+        }
+    }
+
+    /// A timed-out READ leaves 100 seconds of simulated work ahead of ALLOW.
+    #[test]
+    fn busy_after_read_expiry_charges_allow_and_power_cut_clears_it() {
+        for enabled in [false, true] {
+            let (world, mut model) = drive(DriveProfile::MeasuredHpLto6);
+            world
+                .lock()
+                .unwrap()
+                .tapes
+                .get_mut(TAPE)
+                .unwrap()
+                .short_erased_end = Some(0);
+            {
+                let mut world = world.lock().unwrap();
+                let state = world.drive_states.get_mut(&BAY).unwrap();
+                state.busy_after_expiry = enabled;
+                state.measured_timings.read_at_short_erased_end_ms = 3_700_000;
+                state.removal_prevented = true;
+            }
+            model.set_timeout_for(TimeoutClass::TapeIo);
+            assert_expiry(read(&mut model, false, 4));
+            model.set_timeout_for(TimeoutClass::PreventAllow);
+            if enabled {
+                assert_expiry(none(&mut model, &[0x1e, 0, 0, 0, 0, 0]).unwrap_err());
+                let locked = world.lock().unwrap();
+                assert!(locked.drive_states[&BAY].removal_prevented);
+                assert_eq!(locked.drive_states[&BAY].busy_remaining_ms, 40_000);
+            }
+            none(&mut model, &[0x1e, 0, 0, 0, 0, 0]).unwrap();
+            assert!(!world.lock().unwrap().drive_states[&BAY].removal_prevented);
+            model.set_timeout_for(TimeoutClass::TapeIo);
+            assert_expiry(read(&mut model, false, 4));
+            world.lock().unwrap().power_cut(BAY, 0).unwrap();
+            model.set_timeout_for(TimeoutClass::PreventAllow);
+            none(&mut model, &[0x1e, 0, 0, 0, 0, 0]).unwrap();
+            assert_eq!(
+                world.lock().unwrap().drive_states[&BAY].busy_remaining_ms,
+                0
+            );
+        }
+    }
+
+    /// INQUIRY is charged, changer commands are not, and an exact limit runs normally.
+    #[test]
+    fn busy_charging_precedes_attention_and_covers_each_timed_answer() {
+        for kind in 0..3 {
+            let (world, mut model) = drive(DriveProfile::MeasuredHpLto6);
+            {
+                let mut world = world.lock().unwrap();
+                let tape = world.tapes.get_mut(TAPE).unwrap();
+                tape.missing_eod_sense = Some((3, 0x14, 0));
+                if kind == 0 {
+                    tape.torn_read_bytes = Some(1);
+                }
+                let state = world.drive_states.get_mut(&BAY).unwrap();
+                state.busy_after_expiry = true;
+            }
+            model.set_timeout_for(TimeoutClass::TapeStatus);
+            let err = match kind {
+                0 => {
+                    let mut bytes = [0; 4];
+                    read_requested(&mut model, false, 4, &mut bytes).unwrap_err()
+                }
+                1 => none(&mut model, &[0x11, 3, 0, 0, 0, 0]).unwrap_err(),
+                _ => none(&mut model, &[0x11, 1, 0, 0, 1, 0]).unwrap_err(),
+            };
+            assert_expiry(err);
+            let expected = [368_000, 310_000, 956_000][kind] - 60_000;
+            assert_eq!(
+                world.lock().unwrap().drive_states[&BAY].busy_remaining_ms,
+                expected
+            );
+            world
+                .lock()
+                .unwrap()
+                .drive_states
+                .get_mut(&BAY)
+                .unwrap()
+                .reset_unit_attention = true;
+            let mut changer = ModelTransport::new(world.clone(), DeviceRole::Changer);
+            none(&mut changer, &[0; 6]).unwrap();
+            assert_eq!(
+                world.lock().unwrap().drive_states[&BAY].busy_remaining_ms,
+                expected
+            );
+            assert_expiry(
+                model
+                    .execute_in(&[0x12, 0, 0, 0, 96, 0], &mut [0xa5; 96])
+                    .unwrap_err(),
+            );
+            assert!(world.lock().unwrap().drive_states[&BAY].reset_unit_attention);
+            world
+                .lock()
+                .unwrap()
+                .drive_states
+                .get_mut(&BAY)
+                .unwrap()
+                .busy_remaining_ms = 60_000;
+            assert_sense(
+                none(&mut model, &[0; 6]).unwrap_err(),
+                (6, 0x29, 0),
+                None,
+                0,
+            );
+            assert_eq!(
+                world.lock().unwrap().drive_states[&BAY].busy_remaining_ms,
+                0
+            );
+        }
+    }
+
+    /// Generic with all new fields default follows the same scripts without injected effects.
+    #[test]
+    fn generic_default_rewrite_reload_and_expiry_controls() {
+        let (world, mut model) = repair_drive(DriveProfile::Generic);
+        {
+            let locked = world.lock().unwrap();
+            let state = &locked.drive_states[&BAY];
+            assert!(!state.ready_transition_after_load && !state.busy_after_expiry);
+            assert!(state.rewrite_fault.is_none());
+            assert!(locked.tapes[TAPE].torn_read_bytes.is_none());
+            assert!(locked.tapes[TAPE].unreadable_records.is_empty());
+        }
+        let original = world.lock().unwrap().tapes[TAPE].records.clone();
+        let mut bytes = vec![0xa5; 262_144];
+        locate(&mut model, REPAIR_C);
+        assert_sense(
+            read_requested(&mut model, false, 262_144, &mut bytes).unwrap_err(),
+            (3, 0x14, 0),
+            None,
+            0,
+        );
+        assert!(bytes.iter().all(|&b| b == 0xa5));
+        assert_eq!(model.position, u64::from(REPAIR_C));
+        assert_sense(read(&mut model, false, 4), (3, 0x15, 2), None, 0);
+        locate(&mut model, REPAIR_C);
+        assert_sense(
+            read_requested(&mut model, false, 262_144, &mut bytes).unwrap_err(),
+            (3, 0x14, 0),
+            None,
+            0,
+        );
+        locate(&mut model, REPAIR_C);
+        model.set_timeout_for(TimeoutClass::TapeStatus);
+        assert_sense(
+            read_requested(&mut model, false, 262_144, &mut bytes).unwrap_err(),
+            (3, 0x14, 0),
+            None,
+            0,
+        );
+        model.set_timeout_for(TimeoutClass::Inquiry);
+        rewrite(&mut model).unwrap();
+        assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
+        locate(&mut model, REPAIR_C - 11);
+        for record in &original[(REPAIR_C - 11) as usize..] {
+            read_record(&mut model, record);
+        }
+        assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
+        none(&mut model, &[1, 0, 0, 0, 0, 0]).unwrap();
+        locate(&mut model, REPAIR_C - 11);
+        for record in &original[(REPAIR_C - 11) as usize..] {
+            read_record(&mut model, record);
+        }
+        assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
+        none(&mut model, &[0x1b, 0, 0, 0, 0, 0]).unwrap();
+        none(&mut model, &[0x1b, 0, 0, 0, 1, 0]).unwrap();
+        none(&mut model, &[0; 6]).unwrap();
+        world
+            .lock()
+            .unwrap()
+            .power_cut(BAY, REPAIR_C as usize)
+            .unwrap();
+        assert_sense(
+            none(&mut model, &[0; 6]).unwrap_err(),
+            (6, 0x29, 0),
+            None,
+            0,
+        );
+        locate(&mut model, REPAIR_C);
+        assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
+        world
+            .lock()
+            .unwrap()
+            .tapes
+            .get_mut(TAPE)
+            .unwrap()
+            .short_erased_end = Some(REPAIR_C as usize);
+        model.set_timeout_for(TimeoutClass::TapeStatus);
+        assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
+        model.set_timeout_for(TimeoutClass::PreventAllow);
+        none(&mut model, &[0x1e, 0, 0, 0, 0, 0]).unwrap();
+    }
+
+    /// A default Generic rewrite survives a cut before any intervening motion.
+    #[test]
+    fn generic_default_rewrite_power_cut_before_motion() {
+        let (world, mut model) = repair_drive(DriveProfile::Generic);
+        rewrite(&mut model).unwrap();
+        world
+            .lock()
+            .unwrap()
+            .power_cut(BAY, REPAIR_C as usize)
+            .unwrap();
+        assert_sense(
+            none(&mut model, &[0; 6]).unwrap_err(),
+            (6, 0x29, 0),
+            None,
+            0,
+        );
+        locate(&mut model, REPAIR_C);
+        assert_sense(read(&mut model, false, 4), (8, 0, 5), Some(4), 0);
     }
 }
