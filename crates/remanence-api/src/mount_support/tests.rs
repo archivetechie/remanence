@@ -62,6 +62,19 @@ impl Transport {
                 .put_tape_in_drive(BAY, "SWAPPED", None, media([0x82; 16]));
         }
         let mut fault = self.fault.lock().unwrap();
+        // FR1: a valid residual makes key-0 SPACE a successful boundary stop.
+        if *fault == Some(0xfd) && cdb[0] == 0x11 {
+            *fault = None;
+            let mut sense = vec![0; 18];
+            sense[0] = 0xf0;
+            sense[3..7].copy_from_slice(&1u32.to_be_bytes());
+            sense[7] = 10;
+            sense[13] = 2;
+            return Err(ScsiError::CheckCondition {
+                sense,
+                bytes_transferred: 0,
+            });
+        }
         // R6: the transport reports a definite WRITE rejection and zero transferred bytes.
         if *fault == Some(0xfe) && cdb[0] == 0x0a {
             *fault = None;
@@ -3787,7 +3800,27 @@ fn plr2a2a_fixture(case: &str) -> Plr2a2aFixture {
     let world = world();
     set_rollback_bootstrap(&world, crate::ParityConfig::None);
     let mut state = state(root.path());
-    append_for_rollback!(&mut state, &world, root.path(), "PLR-prime").unwrap();
+    if case == "production-stretch" {
+        // A sparse source gives G a real native commit beyond the production
+        // stretch without copying a large payload into the test's source buffer.
+        let (positions, bytes) = crate::write_owner::tests::PRODUCTION_STRETCH;
+        let count = positions.max(bytes.div_ceil(u64::from(BLOCK)));
+        let mut mount = backend(&mut state, &world, &root.path().join("locks"), fault()).unwrap();
+        let mounted = mount.mount(target()).unwrap();
+        let (mut actor, reopen_state) = own_mount!(mount, mounted, state);
+        let request = request(root.path(), "PLR-prime");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.path().join("PLR-prime"))
+            .unwrap()
+            .set_len((count + 4) * u64::from(BLOCK))
+            .unwrap();
+        actor.write_checkpointed(request).unwrap();
+        actor.finish().unwrap();
+        state = reopen_state();
+    } else {
+        append_for_rollback!(&mut state, &world, root.path(), "PLR-prime").unwrap();
+    }
     let authority = remanence_state::TapeAuthority::open(
         state.paths().journal_dir.join("tapes"),
         UUID,
@@ -3819,7 +3852,12 @@ fn plr2a2a_fixture(case: &str) -> Plr2a2aFixture {
     let mut files = vec![];
     if !matches!(
         case,
-        "open" | "empty" | "plain-separators" | "damaged-filemark" | "ended-empty"
+        "open"
+            | "empty"
+            | "plain-separators"
+            | "damaged-filemark"
+            | "ended-empty"
+            | "production-stretch"
     ) {
         files.push(TailFile {
             tape_file_number: next_file,
@@ -4019,7 +4057,10 @@ fn plr2a2a_fixture(case: &str) -> Plr2a2aFixture {
         let mut w = world.lock().unwrap();
         let tape = w.tapes.get_mut("HAND").unwrap();
         assert_eq!(tape.records.len() as u64, cursor);
-        if !matches!(case, "empty" | "timeout" | "ended-empty") {
+        if !matches!(
+            case,
+            "empty" | "timeout" | "ended-empty" | "production-stretch"
+        ) {
             tape.records.extend([
                 Record::Block(block(if case == "foreign" {
                     PLR2A2A_SECOND
@@ -4100,6 +4141,15 @@ fn plr2a2a_call(
     f: &mut Plr2a2aFixture,
     confirm: bool,
 ) -> Result<crate::pb::SupersedeTailResponse, tonic::Status> {
+    plr2a2a_call_with_fault(f, confirm, fault())
+}
+
+/// Keep the same no-write oracles when a test supplies transport completion evidence.
+fn plr2a2a_call_with_fault(
+    f: &mut Plr2a2aFixture,
+    confirm: bool,
+    fault: Arc<Mutex<Option<u8>>>,
+) -> Result<crate::pb::SupersedeTailResponse, tonic::Status> {
     let cfg = crate::write_owner::TerminalWriteConfig {
         authority: crate::write_owner::TerminalAuthority::Typed(f.state.library_runtime().clone()),
         io_memory: crate::io_memory::IoMemoryReservation::new(64 * 1024 * 1024).unwrap(),
@@ -4110,7 +4160,7 @@ fn plr2a2a_call(
         Path::new(DEVICE),
         Box::new(Transport {
             inner: ModelTransport::new(f.world.clone(), DeviceRole::Drive { bay: BAY }),
-            fault: fault(),
+            fault,
             audit_cut: None,
             hide_serial: false,
             commands: Some(f.commands.clone()),
@@ -4247,23 +4297,19 @@ fn plr2a2a_t4_confirmation_refused() {
 /// Recognised time-outs and predecessor damage stop before torn-end eligibility checks.
 #[test]
 fn plr2a2a_plr2ar_recognised_refusals() {
-    for (case, message) in [
-        (
-            "damaged-filemark",
-            "TornTailDamagedStretch: the saved filemark at LBA",
-        ),
-        ("timeout", "TornTailUnclassified: READ at LBA"),
-    ] {
+    for case in ["damaged-filemark", "timeout"] {
         let mut f = plr2a2a_fixture(case);
+        let damaged_answer = f.world.lock().unwrap().drive_states[&BAY]
+            .read_sense_at
+            .map(|(_, (key, asc, ascq))| format!("{key:02x}/{asc:02x}/{ascq:02x}"));
         let error = plr2a2a_call(&mut f, false).unwrap_err();
         assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{case}");
-        assert!(error.message().starts_with(message), "{case}: {error}");
-        if case == "damaged-filemark" {
-            assert!(error.message().contains(&format!("LBA {}", f.cursor - 1)));
+        let expected = if case == "damaged-filemark" {
+            format!("TornTailDamagedStretch: the saved filemark at LBA {} did not read ({}); nothing was written. Copy the tape's files elsewhere, then retire it with rem tape retire (which refuses while parity closeout is due). If supersede-tail already ran on this cartridge since it was loaded, reload it and run supersede-tail again.", f.cursor - 1, damaged_answer.unwrap())
         } else {
-            assert!(error.message().contains(&format!("LBA {}", f.cursor)));
-            assert!(error.message().contains("no answer within its time limit"));
-        }
+            format!("TornTailUnclassified: READ at LBA {} answered no answer within its time limit; nothing was written.", f.cursor)
+        };
+        assert_eq!(error.message(), expected, "{case}");
     }
 }
 
@@ -4515,15 +4561,44 @@ fn plr2i_assert_wire(i: &crate::pb::TornTailInspection) {
     assert!(stretch.files[0].name.starts_with("object "));
 }
 
-/// Keep only inspection commands after the service's mode setup, dropping inline positions.
-fn plr2i_rule_commands(f: &Plr2a2aFixture) -> Vec<Vec<u8>> {
+/// Match the base fixture's preparation exactly once, including both mode readbacks.
+fn plr2i_after_preparation(f: &Plr2a2aFixture) -> Vec<Vec<u8>> {
+    const PREFIX: [u8; 21] = [
+        0x12, 0x12, 0x01, 0x92, 0x34, 0x08, 0x01, 0x05, 0x1a, 0x15, 0x05, 0x1a, 0x01, 0x92, 0x34,
+        0x08, 0x05, 0x1a, 0x15, 0x05, 0x1a,
+    ];
     let commands = f.commands.lock().unwrap();
-    let mode = commands.iter().rposition(|c| c[0] == 0x15).unwrap();
-    commands[mode + 1..]
-        .iter()
-        .filter(|c| !matches!(c[0], 0x05 | 0x1a | 0x34))
-        .cloned()
-        .collect()
+    assert_eq!(
+        commands
+            .iter()
+            .take(PREFIX.len())
+            .map(|c| c[0])
+            .collect::<Vec<_>>(),
+        PREFIX,
+        "preparation prefix changed"
+    );
+    commands[PREFIX.len()..].to_vec()
+}
+
+/// Accept only rule commands, with inline position reads solely after LOCATE or SPACE.
+fn plr2i_rule_commands(f: &Plr2a2aFixture) -> Vec<Vec<u8>> {
+    let commands = plr2i_after_preparation(f);
+    let mut remaining = commands.iter().peekable();
+    let mut rules = Vec::new();
+    while let Some(cdb) = remaining.next() {
+        match cdb[0] {
+            0x92 => assert_eq!(remaining.next().expect("LOCATE's inline position")[0], 0x34),
+            0x11 => {
+                if remaining.peek().is_some_and(|c| c[0] == 0x34) {
+                    remaining.next();
+                }
+            }
+            0x08 => {}
+            opcode => panic!("unexpected rule opcode {opcode:#04x}"),
+        }
+        rules.push(cdb.clone());
+    }
+    rules
 }
 
 /// Decode LOCATE(16)'s requested position for the command-sequence oracle.
@@ -4535,7 +4610,16 @@ fn plr2i_located(cdb: &[u8]) -> u64 {
 #[test]
 fn plr2i_a_whole_block() {
     let mut f = plr2a2a_fixture("open");
-    let i = plr2a2a_call(&mut f, false).unwrap().inspection.unwrap();
+    let response = plr2a2a_call(&mut f, false);
+    let commands = plr2i_rule_commands(&f);
+    assert_eq!(
+        commands.iter().map(|c| c[0]).collect::<Vec<_>>(),
+        [0x92, 8, 8, 8, 0x11]
+    );
+    assert_eq!(plr2i_located(&commands[0]), f.cursor - 2);
+    assert_eq!(commands[4][1] & 0x07, 1, "SPACE code must be filemarks");
+    assert_eq!(&commands[4][2..5], &[0, 0, 1], "SPACE count must be one");
+    let i = response.unwrap().inspection.unwrap();
     plr2i_assert_wire(&i);
     assert_eq!(i.site, "inspection");
     assert_eq!(i.blocks_read, 1);
@@ -4548,12 +4632,6 @@ fn plr2i_a_whole_block() {
         .find_map(|file| file.object_id.as_ref())
         .unwrap();
     assert_eq!(i.stretch.unwrap().files[0].name, format!("object {object}"));
-    let commands = plr2i_rule_commands(&f);
-    assert_eq!(
-        commands.iter().map(|c| c[0]).collect::<Vec<_>>(),
-        [0x92, 8, 8, 8, 0x11]
-    );
-    assert_eq!(plr2i_located(&commands[0]), f.cursor - 2);
 }
 
 #[test]
@@ -4641,6 +4719,107 @@ fn plr2i_d_named_and_empty_ending() {
     );
 }
 
+/// A catalogue row starting exactly at C contradicts the native committed boundary.
+#[test]
+fn plr2i_d_catalogue_at_boundary() {
+    plr2i_catalogue_boundary_refusal(0);
+}
+
+/// A catalogue row starting beyond C must name that same placement contradiction.
+#[test]
+fn plr2i_d_catalogue_past_boundary() {
+    plr2i_catalogue_boundary_refusal(1);
+}
+
+/// Inject contradictory catalogue geometry while leaving native C and damaged media unchanged.
+fn plr2i_catalogue_boundary_refusal(offset: u64) {
+    let mut f = plr2a2a_fixture("empty");
+    let files = f.state.catalog().list_tape_files(&UUID).unwrap();
+    let last = files.last().unwrap();
+    let number = last.tape_file_number + 1;
+    let conn = rusqlite::Connection::open(&f.state.paths().sqlite_path).unwrap();
+    // To place the extra row past C, extend its catalogue predecessor by one
+    // position. The native commit and the actual saved stretch stay unchanged.
+    conn.execute(
+        "update tape_files set block_count = ?3 where tape_uuid = ?1 and tape_file_number = ?2",
+        rusqlite::params![
+            UUID.as_slice(),
+            last.tape_file_number.to_be_bytes().as_slice(),
+            (last.block_count + offset).to_be_bytes().as_slice(),
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "insert into tape_files(tape_uuid, tape_file_number, kind, block_count) values(?1, ?2, 'object', ?3)",
+        rusqlite::params![UUID.as_slice(), number.to_be_bytes().as_slice(), 1u64.to_be_bytes().as_slice()],
+    )
+    .unwrap();
+    let files = f.state.catalog().list_tape_files(&UUID).unwrap();
+    assert_eq!(
+        files[..files.len() - 1]
+            .iter()
+            .map(|file| file.block_count + 1)
+            .sum::<u64>(),
+        f.cursor + offset
+    );
+    let error = plr2a2a_call(&mut f, false).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        error.message(),
+        format!("TornTailIneligible: catalogue records file {number} at or after the committed boundary LBA {}", f.cursor)
+    );
+}
+
+/// A successful SPACE with current key-0 sense must retain the drive's answer.
+#[test]
+fn plr2i_j_space_boundary_sense() {
+    let mut f = plr2a2a_fixture("open");
+    let error =
+        plr2a2a_call_with_fault(&mut f, false, Arc::new(Mutex::new(Some(0xfd)))).unwrap_err();
+    let commands = f.commands.lock().unwrap();
+    assert_eq!(commands[commands.len() - 2][0], 0x11);
+    assert_eq!(
+        commands.last().unwrap()[0],
+        0x34,
+        "SPACE's successful stop reads position inline"
+    );
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        error.message(),
+        format!(
+            "TornTailUnclassified: SPACE at LBA {} answered 00/00/02; nothing was written.",
+            f.cursor
+        )
+    );
+}
+
+/// Malformed catalogue evidence fails its lookup before P11 judges placement.
+#[test]
+fn plr2i_d_catalogue_lookup_names_boundary() {
+    let mut f = plr2a2a_fixture("empty");
+    let conn = rusqlite::Connection::open(&f.state.paths().sqlite_path).unwrap();
+    conn.execute(
+        "update tape_files set canonical_metadata_hash = ?2, canonical_metadata_hash_algorithm = null where tape_uuid = ?1",
+        rusqlite::params![UUID.as_slice(), vec![0u8; 32]],
+    )
+    .unwrap();
+    let lookup = f
+        .state
+        .catalog()
+        .list_tape_files(&UUID)
+        .unwrap_err()
+        .to_string();
+    let error = plr2a2a_call(&mut f, false).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        error.message(),
+        format!(
+            "TornTailIneligible: catalogue file lookup failed before LBA {}: {lookup}",
+            f.cursor
+        )
+    );
+}
+
 #[test]
 fn plr2i_e_saved_stretch_refusals() {
     for (offset, sense, name) in [
@@ -4659,6 +4838,13 @@ fn plr2i_e_saved_stretch_refusals() {
         let e = plr2a2a_call(&mut f, false).unwrap_err();
         assert_eq!(e.code(), tonic::Code::FailedPrecondition);
         assert!(e.message().starts_with(name), "{e}");
+        if offset == 2 && sense.0 == 3 {
+            assert!(
+                e.message()
+                    .contains(&format!("the saved block at LBA {}", f.cursor - 2)),
+                "{e}"
+            );
+        }
         assert!(
             e.message().contains(&format!("LBA {}", f.cursor - offset)),
             "{e}"
@@ -4722,11 +4908,24 @@ fn plr2i_g_near_bootstrap() {
     crate::write_owner::tests::PLR2I_PRODUCTION_STRETCH.set(true);
     let _reset = Reset;
     let mut f = plr2a2a_fixture("empty");
-    let e = plr2a2a_call(&mut f, false).unwrap_err();
-    assert!(e.message().starts_with("TornTailNearBootstrap:"), "{e}");
+    let result = plr2a2a_call(&mut f, false);
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|e| e.message().starts_with("TornTailNearBootstrap:")),
+        "expected TornTailNearBootstrap refusal: {result:?}"
+    );
+    let e = result.unwrap_err();
+    let (positions, bytes) = crate::write_owner::tests::PRODUCTION_STRETCH;
+    let count = positions.max(bytes.div_ceil(u64::from(BLOCK)));
+    assert!(
+        e.message().contains(&format!("first {count} positions")),
+        "{e}"
+    );
     let commands = plr2i_rule_commands(&f);
     assert_eq!(commands.iter().map(|c| c[0]).collect::<Vec<_>>(), [0x92, 8]);
     assert_eq!(plr2i_located(&commands[0]), f.cursor);
+    f.commands.lock().unwrap().clear();
     f.world
         .lock()
         .unwrap()
@@ -4738,6 +4937,32 @@ fn plr2i_g_near_bootstrap() {
         plr2a2a_call(&mut f, false).unwrap_err().message(),
         "no foreign tail requires superseding"
     );
+    // The second call hands off after its LOCATE/READ at C; pin the base
+    // admission suffix too, including its own explicit position observations.
+    let commands = plr2i_after_preparation(&f);
+    assert_eq!(
+        commands.iter().map(|c| c[0]).collect::<Vec<_>>(),
+        [0x92, 0x34, 8, 0x92, 0x34, 8, 0x34, 8, 0x92, 0x34, 8, 0x34]
+    );
+    assert_eq!(plr2i_located(&commands[0]), f.cursor);
+    assert_eq!(
+        commands[2][0], 8,
+        "the rule READ follows LOCATE C's inline position"
+    );
+
+    let mut f = plr2a2a_fixture("production-stretch");
+    let inspection = plr2a2a_call(&mut f, false).unwrap().inspection.unwrap();
+    let stretch = inspection.stretch.unwrap();
+    eprintln!(
+        "G production stretch: position_count={:?}, expected={count}",
+        stretch.position_count
+    );
+    assert_eq!(stretch.position_count, Some(count));
+    assert_eq!(stretch.first_position, Some(f.cursor - count));
+    let commands = plr2i_rule_commands(&f);
+    assert_eq!(plr2i_located(&commands[0]), f.cursor - count);
+    assert_eq!(commands.len() as u64, count + 2);
+    assert!(commands[1..].iter().all(|c| c[0] == 8));
 }
 
 #[test]

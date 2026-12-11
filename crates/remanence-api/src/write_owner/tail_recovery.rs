@@ -34,14 +34,17 @@ fn inspection_line(value: &str) -> String {
 
 // The production stretch protects at least 64 MiB and 256 physical positions.
 // Test support is enabled only by dev-dependencies under workspace resolver 2.
-#[cfg(not(any(test, feature = "test-support")))]
-const STRETCH_POSITIONS: u64 = 256;
-#[cfg(any(test, feature = "test-support"))]
-const STRETCH_POSITIONS: u64 = 2;
-#[cfg(not(any(test, feature = "test-support")))]
-const STRETCH_BYTES: u64 = 64 * 1024 * 1024;
-#[cfg(any(test, feature = "test-support"))]
-const STRETCH_BYTES: u64 = 0;
+pub(crate) const PRODUCTION_STRETCH: (u64, u64) = (256, 64 * 1024 * 1024);
+const STRETCH_POSITIONS: u64 = if cfg!(any(test, feature = "test-support")) {
+    2
+} else {
+    PRODUCTION_STRETCH.0
+};
+const STRETCH_BYTES: u64 = if cfg!(any(test, feature = "test-support")) {
+    0
+} else {
+    PRODUCTION_STRETCH.1
+};
 
 /// One catalogue placement, retained even when its failure must defer to tape evidence.
 struct InspectionStretch {
@@ -64,14 +67,16 @@ impl InspectionStretch {
         let (positions, bytes) = (STRETCH_POSITIONS, STRETCH_BYTES);
         #[cfg(test)]
         let (positions, bytes) = if super::tests::PLR2I_PRODUCTION_STRETCH.get() {
-            (256, 64 * 1024 * 1024)
+            PRODUCTION_STRETCH
         } else {
             (positions, bytes)
         };
         let count = positions.max(bytes.div_ceil(u64::from(size)));
         let first = (c > count + 1).then(|| c - count);
         let placement = (|| {
-            let files = index.list_tape_files(uuid).map_err(|e| e.to_string())?;
+            let files = index
+                .list_tape_files(uuid)
+                .map_err(|e| format!("catalogue file lookup failed before LBA {c}: {e}"))?;
             let mut placed = Vec::new();
             for file in &files {
                 let start =
@@ -83,7 +88,10 @@ impl InspectionStretch {
                         )
                     })?;
                 if start >= c {
-                    break;
+                    return Err(format!(
+                        "catalogue records file {} at or after the committed boundary LBA {c}",
+                        file.tape_file_number
+                    ));
                 }
                 let mark = start
                     .checked_add(file.block_count)
@@ -120,7 +128,7 @@ impl InspectionStretch {
             position_count: Some(self.count),
             files: files
                 .iter()
-                .filter(|f| f.start < f.mark && f.mark > self.first.expect("non-bootstrap stretch"))
+                .filter(|f| f.start < f.mark && f.mark > self.first.unwrap_or(0))
                 .map(|f| crate::pb::TornTailStretchFile {
                     name: inspection_line(&f.name),
                 })
@@ -335,7 +343,16 @@ fn inspect_torn_end(
             Ok(Some((record, TornTailShape::TornFile)))
         }
         Err(e) if e.is_end_of_data_not_found(0x11) => Ok(Some((record, TornTailShape::TornFile))),
-        Ok(s) => Err(unclassified("SPACE", c, format!("{s:?}"))),
+        Ok(s) => {
+            let answer = drive
+                .last_command_outcome()
+                .and_then(|o| o.evidence.current_sense())
+                .map_or_else(
+                    || format!("{s:?}"),
+                    |sense| format!("{:02x}/{:02x}/{:02x}", sense.key, sense.asc, sense.ascq),
+                );
+            Err(unclassified("SPACE", c, answer))
+        }
         Err(e) => Err(unclassified("SPACE", c, inspection_answer(&e))),
     }
 }

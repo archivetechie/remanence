@@ -20933,6 +20933,9 @@ struct TypedMagazineFixture {
 }
 
 #[cfg(test)]
+pub(crate) use super::tail_recovery::PRODUCTION_STRETCH;
+
+#[cfg(test)]
 thread_local! {
     // The test changes this on the same thread that calls the shared service.
     pub(crate) static PLR2I_PRODUCTION_STRETCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
