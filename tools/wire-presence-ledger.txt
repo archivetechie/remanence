@@ -239,7 +239,7 @@ SupersedeTailResponse.tape_log_sequence every preview and confirmation names the
 # unknown debt. Vacant drives have no debt fields. closeout_retry_reason 28/38
 # is optional and does not alter the native debt predicate. Census pins these.
 
-TornTailInspection.site               always set when inspection is present; inspection names the rules' bounded READ; own-closeout, open-first-read, open-scan, named-file, ended-eod, ended-scan, cursor-proof remain reachable where no session sits at C
+TornTailInspection.site               always set when inspection is present; inspection names the rules' bounded READ
 TornTailInspection.cursor_partition   always set when inspection is present; zero is a real partition
 TornTailInspection.cursor_lba         always set when inspection is present; zero is a real committed LBA
 TornTailInspection.file_start_lba     always set when inspection is present; zero is a real file-start LBA

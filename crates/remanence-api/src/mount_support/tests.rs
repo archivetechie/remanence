@@ -4580,20 +4580,18 @@ fn plr2i_after_preparation(f: &Plr2a2aFixture) -> Vec<Vec<u8>> {
     commands[PREFIX.len()..].to_vec()
 }
 
-/// Accept only rule commands, with inline position reads solely after LOCATE or SPACE.
+/// Require LOCATE's inline position and retain any post-SPACE position for comparison.
+/// Each caller's exact rule list must explicitly name a post-SPACE READ POSITION;
+/// all other position reads after preparation are unexpected opcodes.
 fn plr2i_rule_commands(f: &Plr2a2aFixture) -> Vec<Vec<u8>> {
     let commands = plr2i_after_preparation(f);
-    let mut remaining = commands.iter().peekable();
-    let mut rules = Vec::new();
+    let mut remaining = commands.iter();
+    let mut rules: Vec<Vec<u8>> = Vec::new();
     while let Some(cdb) = remaining.next() {
         match cdb[0] {
             0x92 => assert_eq!(remaining.next().expect("LOCATE's inline position")[0], 0x34),
-            0x11 => {
-                if remaining.peek().is_some_and(|c| c[0] == 0x34) {
-                    remaining.next();
-                }
-            }
-            0x08 => {}
+            0x11 | 0x08 => {}
+            0x34 if rules.last().is_some_and(|c| c[0] == 0x11) => {}
             opcode => panic!("unexpected rule opcode {opcode:#04x}"),
         }
         rules.push(cdb.clone());
@@ -4776,6 +4774,13 @@ fn plr2i_j_space_boundary_sense() {
     let mut f = plr2a2a_fixture("open");
     let error =
         plr2a2a_call_with_fault(&mut f, false, Arc::new(Mutex::new(Some(0xfd)))).unwrap_err();
+    assert_eq!(
+        plr2i_rule_commands(&f)
+            .iter()
+            .map(|c| c[0])
+            .collect::<Vec<_>>(),
+        [0x92, 8, 8, 8, 0x11, 0x34]
+    );
     let commands = f.commands.lock().unwrap();
     assert_eq!(commands[commands.len() - 2][0], 0x11);
     assert_eq!(
@@ -4953,10 +4958,6 @@ fn plr2i_g_near_bootstrap() {
     let mut f = plr2a2a_fixture("production-stretch");
     let inspection = plr2a2a_call(&mut f, false).unwrap().inspection.unwrap();
     let stretch = inspection.stretch.unwrap();
-    eprintln!(
-        "G production stretch: position_count={:?}, expected={count}",
-        stretch.position_count
-    );
     assert_eq!(stretch.position_count, Some(count));
     assert_eq!(stretch.first_position, Some(f.cursor - count));
     let commands = plr2i_rule_commands(&f);
