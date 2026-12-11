@@ -146,6 +146,8 @@ pub(crate) fn legacy_status(error: crate::engine::drive_adapter::ActorFailure) -
 }
 /// The standalone tail preview either permits superseding or reports an inspection only.
 #[derive(Debug)]
+// The inspection answer is returned once per supersede-tail call, so its size costs nothing; boxing it would change every route's interface.
+#[allow(clippy::large_enum_variant)]
 pub enum SupersedeTailOutcome {
     Superseded(Vec<String>),
     InspectionOnly {

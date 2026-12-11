@@ -5,6 +5,8 @@ use remanence_state::{AuditActor, SourceLayer};
 
 /// Recovery either completed the acknowledged discard or only inspected a torn tail.
 #[derive(Debug)]
+// The inspection answer is returned once per supersede-tail call, so its size costs nothing; boxing it would change every route's interface.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum SupersedeResult {
     Superseded(Vec<String>),
     InspectionOnly {
