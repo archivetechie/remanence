@@ -2110,6 +2110,7 @@ fn batched_parity_post_motion_projection_failure_sets_dirty_after_retryable_spoo
         &short_memory,
         &mut raw_write_attempted,
         None,
+        None,
     )
     .expect_err("atomic spool shortfall must reject before Object motion");
     assert!(
@@ -2145,6 +2146,7 @@ fn batched_parity_post_motion_projection_failure_sets_dirty_after_retryable_spoo
         selected.clone(),
         &ample_memory,
         &mut raw_write_attempted,
+        None,
         None,
     )
     .expect("the same retained session accepts a later retry");
@@ -2203,6 +2205,7 @@ fn batched_parity_post_motion_projection_failure_sets_dirty_after_retryable_spoo
         selected,
         &ample_memory,
         &mut raw_write_attempted,
+        None,
         None,
     )
     .expect_err("post-motion projection failure is injected");
@@ -4208,6 +4211,8 @@ struct Pw1ParityHarness {
     attempted: bool,
     calls: Vec<String>,
     adapter_errors: usize,
+    live_write_counter: Option<Arc<crate::DriveByteCounters>>,
+    observe_counter_before_write: bool,
 }
 
 impl Pw1ParityHarness {
@@ -4274,6 +4279,8 @@ impl Pw1ParityHarness {
             attempted: false,
             calls: Vec::new(),
             adapter_errors: 0,
+            live_write_counter: None,
+            observe_counter_before_write: false,
         }
     }
 
@@ -4356,6 +4363,13 @@ impl Pw1ParityHarness {
             fail_write,
             writes: 0,
             first_write_gate,
+            counter_before_write: if self.observe_counter_before_write {
+                Some(Arc::clone(
+                    self.live_write_counter.as_ref().expect("observed counter"),
+                ))
+            } else {
+                None
+            },
         };
         write_batched_parity_to_selected_tape_after_replay_check(
             &self.state,
@@ -4368,6 +4382,7 @@ impl Pw1ParityHarness {
             memory,
             &mut self.attempted,
             None,
+            self.live_write_counter.clone(),
         )
     }
 }
@@ -4380,6 +4395,7 @@ struct Pw1Raw<'a> {
     fail_write: Option<usize>,
     writes: usize,
     first_write_gate: Option<Fr1WriteGate>,
+    counter_before_write: Option<Arc<crate::DriveByteCounters>>,
 }
 
 impl RawTapeSink for Pw1Raw<'_> {
@@ -4398,6 +4414,13 @@ impl RawTapeSink for Pw1Raw<'_> {
         bytes: &[u8],
     ) -> Result<remanence_parity::RawWriteOutcome, ParityError> {
         let index = self.writes;
+        if let Some(counter) = &self.counter_before_write {
+            assert_eq!(
+                counter.write_bytes(),
+                index as u64 * bytes.len() as u64,
+                "counter before raw write {index} must include every earlier successful block"
+            );
+        }
         self.writes += 1;
         self.calls.push(format!("write:{index}"));
         if let Some(gate) = self.first_write_gate.take() {
@@ -4434,6 +4457,86 @@ impl RawTapeSink for Pw1Raw<'_> {
         self.calls.push("position".into());
         self.inner.position()
     }
+}
+
+/// T1: the production per-object stack counts data and full-epoch sidecar writes.
+#[test]
+fn parity_live_counter_counts_accepted_blocks_and_sidecars() {
+    let mut h = Pw1ParityHarness::new();
+    let counter = Arc::new(crate::DriveByteCounters::new(0));
+    h.live_write_counter = Some(Arc::clone(&counter));
+    let object_blocks = 4;
+    let request = h.request(0xd1, object_blocks);
+    let before = h.backing.blocks.len();
+    h.append(&request, 128 * 1024 * 1024, None).unwrap();
+    let successful_writes = h
+        .calls
+        .iter()
+        .filter(|call| call.starts_with("write:"))
+        .count();
+    assert_eq!(successful_writes, h.backing.blocks.len() - before);
+    let block_size = u64::from(h.selected.block_size);
+    assert_eq!(counter.write_bytes(), successful_writes as u64 * block_size);
+    assert!(counter.write_bytes() > object_blocks as u64 * block_size);
+}
+
+/// T2: the next raw WRITE observes the preceding block's count, before any filemark.
+#[test]
+fn parity_live_counter_rises_before_each_raw_write() {
+    let mut h = Pw1ParityHarness::new();
+    let counter = Arc::new(crate::DriveByteCounters::new(0));
+    h.live_write_counter = Some(Arc::clone(&counter));
+    h.observe_counter_before_write = true;
+    let request = h.request(0xd2, 4);
+    h.append(&request, 128 * 1024 * 1024, None).unwrap();
+    let writes = h
+        .calls
+        .iter()
+        .filter(|call| call.starts_with("write:"))
+        .count();
+    assert!(writes >= 4);
+    assert_eq!(
+        counter.write_bytes(),
+        writes as u64 * u64::from(h.selected.block_size)
+    );
+}
+
+/// T3: a refused raw WRITE adds no bytes to the successful prefix's count.
+#[test]
+fn parity_live_counter_excludes_refused_write() {
+    let mut h = Pw1ParityHarness::new();
+    let counter = Arc::new(crate::DriveByteCounters::new(0));
+    h.live_write_counter = Some(Arc::clone(&counter));
+    let request = h.request(0xd3, 4);
+    let before = h.backing.blocks.len();
+    let accepted = 2;
+    h.append(&request, 128 * 1024 * 1024, Some(accepted))
+        .expect_err("third raw WRITE is refused");
+    assert_eq!(h.backing.blocks.len() - before, accepted);
+    assert_eq!(
+        h.calls
+            .iter()
+            .filter(|call| call.starts_with("write:"))
+            .count(),
+        accepted + 1
+    );
+    assert_eq!(
+        counter.write_bytes(),
+        accepted as u64 * u64::from(h.selected.block_size)
+    );
+}
+
+/// T5 pins identical backing bytes and raw calls with and without counting.
+#[test]
+fn parity_live_counter_preserves_bytes_and_commands() {
+    let mut plain = Pw1ParityHarness::new();
+    let mut counted = Pw1ParityHarness::new();
+    counted.live_write_counter = Some(Arc::new(crate::DriveByteCounters::new(0)));
+    let request = plain.request(0xd4, 4);
+    plain.append(&request, 128 * 1024 * 1024, None).unwrap();
+    counted.append(&request, 128 * 1024 * 1024, None).unwrap();
+    assert_eq!(counted.backing.blocks, plain.backing.blocks);
+    assert_eq!(counted.calls, plain.calls);
 }
 
 /// Keep each process-wide fault scoped to its own UUID, even on a failed assertion.

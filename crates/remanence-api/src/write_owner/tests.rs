@@ -15261,7 +15261,8 @@ pub(crate) async fn check_overlap_batch_receipts(
     world: Arc<Mutex<VirtualWorld>>,
     selected: SelectedTape,
     serial_mode: bool,
-) {
+    drive_uuid: Option<Vec<u8>>,
+) -> Option<Arc<crate::DriveByteCounters>> {
     use crate::pb::write_session_service_server::WriteSessionService;
     let mut config = state.config().clone();
     assert_eq!(
@@ -15274,6 +15275,9 @@ pub(crate) async fn check_overlap_batch_receipts(
     }
     let mut api_state =
         crate::ApiState::new_with_config(state.projection_client(), &config).unwrap();
+    let live_write_counter = drive_uuid
+        .as_deref()
+        .map(|drive_uuid| api_state.drive_counters(drive_uuid));
     let mut library = open_model_library(world);
     let mut cfg = test_state_write_owner_config(
         state,
@@ -15323,7 +15327,7 @@ pub(crate) async fn check_overlap_batch_receipts(
             barcode: Some("HAND".into()),
             home_slot: None,
             tape_uuid: selected.tape_uuid,
-            drive_uuid: None,
+            drive_uuid,
         },
     );
     let spool = state.paths().state_dir.join("spool");
@@ -15458,6 +15462,7 @@ pub(crate) async fn check_overlap_batch_receipts(
         .filter(|e| e.kind == TapeFileKind::ParitySidecar)
         .count();
     assert_eq!(sidecars, 0, "ordinary barriers leave the short epoch open");
+    live_write_counter
 }
 
 thread_local! {

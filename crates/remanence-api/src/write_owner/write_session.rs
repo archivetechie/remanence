@@ -1032,6 +1032,7 @@ impl WriteSessionState<'_> {
                                     &cfg.io_memory,
                                     &mut parity_raw_write_attempted,
                                     Some(&self.tail),
+                                    live_write_counter,
                                 )
                             }
                             None => Err(PoolWriteError::InvalidInput(

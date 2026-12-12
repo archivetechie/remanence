@@ -2592,9 +2592,45 @@ async fn default_overlap_batches_small_objects_and_retains_mixed_receipts() {
                     parity_config: parity,
                 },
                 serial,
+                None,
             )
             .await;
         }
+    }
+}
+
+/// Real spool and streamed appends feed the mounted drive's counter on both layouts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parity_session_live_write_counter_tracks_ingress_payload() {
+    for parity_on in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let parity = rollback_parity(parity_on);
+        let world = world();
+        set_rollback_bootstrap(&world, parity.clone());
+        let state = state_with_parity(root.path(), true, parity.clone());
+        let counter = crate::write_owner::tests::check_overlap_batch_receipts(
+            &state,
+            world,
+            crate::SelectedTape {
+                standalone_endpoint: None,
+                pool_id: "default".into(),
+                tape_uuid: UUID,
+                block_size: BLOCK,
+                parity_config: parity,
+            },
+            false,
+            Some(vec![0x91; 16]),
+        )
+        .await
+        .expect("session recorded under a drive id");
+        // The shared ingress fixture appends five small files and three ring-sized files.
+        let payload_bytes = 5 * 31 + 3 * 1024 * 1024;
+        let written = counter.write_bytes();
+        println!("parity_on={parity_on}: counter={written}, payload={payload_bytes}");
+        assert!(
+            written >= payload_bytes,
+            "parity_on={parity_on}: counter={written} must cover payload={payload_bytes}"
+        );
     }
 }
 
