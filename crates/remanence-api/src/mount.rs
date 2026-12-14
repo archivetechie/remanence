@@ -4489,8 +4489,22 @@ pub(crate) async fn closeout_tape(
     } else {
         None
     };
-    let result =
-        closeout_tape_reserved(state, tape_uuid, expected_pool, progress, reservation).await;
+    // Resolve the fence with a short-lived reader before reserving any bay.
+    // Even a catalog failure must wake the worker after the operator attempt.
+    let fenced = state.index().and_then(|index| {
+        index
+            .tape_io_is_fenced(Some(&tape_uuid), None, None)
+            .map_err(status_from_state_error)
+    });
+    let result = match fenced {
+        Err(error) => Err(error),
+        Ok(true) => Err(crate::closeout_obligation::RetryCause::Operator.attach(
+            Status::failed_precondition("terminal recovery blocked by active tape-I/O fence"),
+        )),
+        Ok(false) => {
+            closeout_tape_reserved(state, tape_uuid, expected_pool, progress, reservation).await
+        }
+    };
     state.closeout_work.wake_tape(tape_uuid);
     result
 }

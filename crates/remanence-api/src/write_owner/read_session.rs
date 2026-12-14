@@ -574,7 +574,7 @@ pub(super) fn session_open_reject_tape_io_fences(
         return Ok(());
     };
     let advice = if crate::tape_admission::release_refused(index, first) {
-        "this fence is not released: recover the tape's tail with `rem tape supersede-tail`, withdraw the tape with `rem tape retire`, or start from a newer copy of the state directory".to_owned()
+        crate::tape_admission::SUPERSEDE_TAIL_ADVICE.to_owned()
     } else {
         format!(
             "release via `rem tape quarantine release {}` before retrying",

@@ -25,6 +25,40 @@ pub(crate) fn typed_cause(
         .map(|raise| raise.cause)
 }
 
+pub(crate) const SUPERSEDE_TAIL_ADVICE: &str = "this fence is not released: recover the tape's tail with `rem tape supersede-tail`, withdraw the tape with `rem tape retire`, or start from a newer copy of the state directory";
+
+/// Render the active typed raise in its canonical key order. Unknown or
+/// unrelated causes keep the calling route's ordinary refusal.
+pub(crate) fn append_refusal_advice(
+    index: &CatalogIndex,
+    fence: &TapeIoFenceRecord,
+) -> Option<String> {
+    use lib::DiagnosticValue as Value;
+    let raise = index
+        .library_runtime()?
+        .fence_for_quarantine_id(&fence.quarantine_id)?;
+    if raise.cause != lib::FenceCause::AppendAdmissionRefused {
+        return None;
+    }
+    let mut suffix = String::new();
+    for (i, lib::DiagnosticEntry(key, value)) in raise.detail.0.into_iter().enumerate() {
+        suffix.push_str(if i == 0 { "; evidence: " } else { " " });
+        suffix.push_str(key.as_str());
+        suffix.push('=');
+        match value {
+            Value::Text(value) => suffix.push_str(value.as_str()),
+            Value::Unsigned(n) => suffix.push_str(&n.to_string()),
+            Value::Negative(n) => suffix.push_str(&n.0.to_string()),
+            Value::Bool(value) => suffix.push_str(if value { "true" } else { "false" }),
+            Value::Null(_) => suffix.push_str("unknown"),
+            Value::Bytes(bytes) => suffix.push_str(&crate::hex_encoding::hex_lower(&bytes.0)),
+        }
+    }
+    suffix.push_str("; ");
+    suffix.push_str(SUPERSEDE_TAIL_ADVICE);
+    Some(suffix)
+}
+
 /// These recovery fences cannot be released; session refusals name their recovery exits.
 pub(crate) fn release_refused(index: &CatalogIndex, fence: &TapeIoFenceRecord) -> bool {
     matches!(
@@ -112,6 +146,68 @@ pub(crate) mod test_support {
     use std::sync::{Arc, Mutex};
     pub(crate) const T: lib::Id = [0x51; 16];
     pub(crate) const B: lib::Id = [0x52; 16];
+
+    /// Seed the same typed timeout details for the three writing routes.
+    pub(crate) fn plr_p_timeout(f: &Fixture) {
+        use lib::DiagnosticValue as Value;
+        let entries = [
+            ("barcode", Value::Text("TAIL01L9".into())),
+            ("boundary_lba", Value::Unsigned(6)),
+            ("boundary_partition", Value::Unsigned(0)),
+            (
+                "evidence_json",
+                Value::Text(r#"{"error":"read timeout"}"#.into()),
+            ),
+            ("failing_lba", Value::Unsigned(8)),
+            ("kind", Value::Text("timeout".into())),
+            ("opcode", Value::Unsigned(8)),
+            ("probe_elapsed_ms", Value::Unsigned(3600000)),
+            ("read_host_transferred_bytes", Value::Null(lib::Unit)),
+            ("read_requested_bytes", Value::Unsigned(262144)),
+            ("read_transferred_bytes", Value::Null(lib::Unit)),
+        ];
+        plr_p_detail(f, entries);
+    }
+
+    pub(super) fn plr_p_detail(
+        f: &Fixture,
+        entries: impl IntoIterator<Item = (&'static str, lib::DiagnosticValue)>,
+    ) {
+        let runtime = f.index().library_runtime().unwrap();
+        let tape = runtime.tape_state(T).unwrap().tape;
+        runtime
+            .append(|a, v| {
+                a.fence_raised(
+                    lib::FenceRaised {
+                        kind: lib::FenceKind::Write,
+                        scope: lib::FenceScope::Tape(tape),
+                        cause: lib::FenceCause::AppendAdmissionRefused,
+                        evidence: None,
+                        at: None,
+                        operation: None,
+                        detail: lib::Bounded(
+                            entries
+                                .into_iter()
+                                .map(|(key, value)| lib::DiagnosticEntry(key.into(), value))
+                                .collect(),
+                        ),
+                    },
+                    lib::AuditActor::System,
+                    lib::SourceLayer::Layer4,
+                    v,
+                )
+            })
+            .unwrap();
+    }
+
+    pub(crate) fn assert_plr_p_text(text: &str, prefix: &str) {
+        let suffix = text
+            .strip_prefix(prefix)
+            .unwrap_or_else(|| panic!("{text}"));
+        let advice = suffix.strip_prefix(r#"; evidence: barcode=TAIL01L9 boundary_lba=6 boundary_partition=0 evidence_json={"error":"read timeout"} failing_lba=8 kind=timeout opcode=8 probe_elapsed_ms=3600000 read_host_transferred_bytes=unknown read_requested_bytes=262144 read_transferred_bytes=unknown; "#).unwrap_or_else(|| panic!("{text}"));
+        assert!(advice.contains("rem tape supersede-tail"), "{text}");
+        assert!(!text.contains("quarantine release"), "{text}");
+    }
     pub(crate) struct Fixture {
         pub root: crate::tests::TypedRoot,
         pub state: Option<StateHandle>,
@@ -474,6 +570,32 @@ mod tests {
     use remanence_state::authority::TapeAuthorityView;
     use remanence_state::library_runtime::TapeIoPass;
     use tonic::{Code, Request};
+
+    #[test]
+    fn plr_p_advice_handles_empty_and_other_diagnostic_values() {
+        use lib::DiagnosticValue as Value;
+        for (detail, expected) in [
+            (vec![], ""),
+            (
+                vec![
+                    ("a", Value::Negative(lib::Negative(-12))),
+                    ("b", Value::Bytes(lib::Blob(vec![0, 0x0a, 0xfe]))),
+                    ("c", Value::Bool(true)),
+                    ("d", Value::Bool(false)),
+                ],
+                "; evidence: a=-12 b=000afe c=true d=false",
+            ),
+        ] {
+            let f = Fixture::new();
+            plr_p_detail(&f, detail);
+            let index = f.index();
+            let rows = index.list_active_tape_io_fences().unwrap();
+            assert_eq!(
+                super::append_refusal_advice(&index, &rows[0]).unwrap(),
+                format!("{expected}; {}", super::SUPERSEDE_TAIL_ADVICE)
+            );
+        }
+    }
 
     /// The row gate distinguishes reads from motion and fails closed without authority.
     #[test]

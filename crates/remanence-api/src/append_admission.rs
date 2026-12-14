@@ -241,6 +241,7 @@ pub(crate) struct AdmissionError {
     outcome: Option<Box<remanence_library::outcome::ClassifiedOutcome>>,
     evidence: Option<Box<AdmissionEvidence>>,
     torn_tail: Option<Box<TornTailEvidence>>,
+    probe_elapsed: Option<std::time::Duration>,
 }
 impl std::fmt::Debug for AdmissionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -306,6 +307,7 @@ impl AdmissionError {
             outcome: None,
             evidence: None,
             torn_tail: None,
+            probe_elapsed: None,
         }
     }
     /// Finish the final public admission error, never an intermediate diagnostic.
@@ -326,6 +328,7 @@ impl AdmissionError {
             outcome: Some(Box::new(outcome)),
             evidence: None,
             torn_tail: None,
+            probe_elapsed: None,
         }
     }
 }
@@ -997,12 +1000,13 @@ pub(crate) fn admit_append_boundary(
         // A suffix read failure refuses admission even when it also invalidates the
         // handle. Preserve its location after attempting cursor restoration.
         if let Err(
-            error @ crate::append_admission::AdmissionError {
+            mut error @ crate::append_admission::AdmissionError {
                 kind: crate::append_admission::AdmissionErrorKind::SuffixIo { .. },
                 ..
             },
         ) = probe
         {
+            error.probe_elapsed = Some(probe_elapsed);
             return Err(error);
         }
         if drive.identity_generation() != generation {
@@ -1018,6 +1022,7 @@ pub(crate) fn admit_append_boundary(
             );
             refusal.evidence = Some(Box::new(if let Err(mut error) = probe {
                 refusal.torn_tail = error.torn_tail.take();
+                refusal.probe_elapsed = Some(probe_elapsed);
                 AdmissionEvidence::Returned {
                     error,
                     phase: EvidencePhase::Probe,
@@ -1265,8 +1270,8 @@ pub fn status_marks_torn_tail(status: &tonic::Status) -> bool {
     status.metadata().contains_key(TORN_TAIL_METADATA_KEY)
 }
 
-/// A stale physical tail disables this tape alone. Probe failures without writes
-/// remain retryable and do not create durable quarantine or recovery state.
+/// A recognised torn end closes this tape for writing. Other I/O refusals
+/// retain their command retry policy without creating a durable fence.
 pub(crate) fn daemon_admission_error(
     actor: remanence_state::AuditActor,
     index: &mut remanence_state::CatalogIndex,
@@ -1275,46 +1280,67 @@ pub(crate) fn daemon_admission_error(
     error: AdmissionError,
     outcome: &remanence_library::outcome::ClassifiedOutcome,
 ) -> tonic::Status {
-    if matches!(
+    use remanence_state::library_log as lib;
+
+    let record = if matches!(
         error.kind,
         AdmissionErrorKind::Io(_) | AdmissionErrorKind::SuffixIo { .. }
     ) {
-        let mut status = outcome
-            .retry
-            .attach(tonic::Status::unavailable(error.to_string()));
-        if error.torn_tail().is_some() {
-            status.metadata_mut().insert(
-                TORN_TAIL_METADATA_KEY,
-                tonic::metadata::MetadataValue::from_static("inspect"),
-            );
-        }
-        return status;
-    }
-    if let remanence_library::outcome::Effect::WriteFence(cause) = outcome.effect {
-        let evidence = match &error {
+        let Some(record) = error.torn_tail() else {
+            return outcome
+                .retry
+                .attach(tonic::Status::unavailable(error.to_string()));
+        };
+        Some(record)
+    } else {
+        if let remanence_library::outcome::Effect::WriteFence(cause) = outcome.effect {
+            let evidence = match &error {
             crate::append_admission::AdmissionError { kind: crate::append_admission::AdmissionErrorKind::SessionSuffixContradiction { detail, partition, lba, sequence, incarnation, .. }, .. } =>
                 serde_json::json!({"error": error.to_string(), "detail": detail, "partition":partition, "lba":lba, "tape_log_sequence":sequence, "tape_incarnation":incarnation}).to_string(),
             _ => serde_json::json!({"error": error.to_string()}).to_string(),
         };
-        crate::write_owner::record_closeout_fence(index, cfg, tape_uuid, cause.reason(), evidence);
-        return outcome
-            .retry
-            .attach(tonic::Status::failed_precondition(error.to_string()));
-    }
-    let detail = error.to_string();
-    if !outcome.recovery_required {
-        return outcome.retry.attach(tonic::Status::unavailable(detail));
-    }
-    use remanence_state::library_log as lib;
-    let Some(library) = cfg.authority.runtime() else {
-        return tonic::Status::failed_precondition(
-            "append refusal cannot be durably fenced: shared library authority is missing",
+            crate::write_owner::record_closeout_fence(
+                index,
+                cfg,
+                tape_uuid,
+                cause.reason(),
+                evidence,
+            );
+            return outcome
+                .retry
+                .attach(tonic::Status::failed_precondition(error.to_string()));
+        }
+        if !outcome.recovery_required {
+            return outcome
+                .retry
+                .attach(tonic::Status::unavailable(error.to_string()));
+        }
+        None
+    };
+
+    let message = error.to_string();
+    let marked = |text: String| {
+        let mut status = crate::closeout_obligation::RetryCause::Operator
+            .attach(tonic::Status::failed_precondition(text));
+        status.metadata_mut().insert(
+            TORN_TAIL_METADATA_KEY,
+            tonic::metadata::MetadataValue::from_static("inspect"),
         );
+        status
+    };
+    let missing = |reason: &str| {
+        let failure = format!("append refusal cannot be durably fenced: {reason}");
+        if record.is_some() {
+            marked(format!("{message}; {failure}"))
+        } else {
+            tonic::Status::failed_precondition(failure)
+        }
+    };
+    let Some(library) = cfg.authority.runtime() else {
+        return missing("shared library authority is missing");
     };
     let Some(tape) = library.tape_state(tape_uuid) else {
-        return tonic::Status::failed_precondition(
-            "append refusal cannot be durably fenced: tape has no Reprovision authority",
-        );
+        return missing("tape has no Reprovision authority");
     };
     let barcode = match index.get_tape(&tape_uuid) {
         Ok(Some(tape)) => tape.voltag,
@@ -1326,29 +1352,71 @@ pub(crate) fn daemon_admission_error(
             None
         }
     };
-    let evidence = serde_json::json!({"error": detail}).to_string();
-    match library.append(|authority, view| {
-        authority.fence_raised(
-            lib::FenceRaised {
-                detail: tape_fence_detail(barcode.as_deref(), Some(&evidence)),
-                kind: lib::FenceKind::Write,
-                scope: lib::FenceScope::Tape(tape.tape),
-                cause: lib::FenceCause::AppendAdmissionRefused,
-                evidence: None,
-                at: None,
-                operation: None,
-            },
-            actor,
-            remanence_state::SourceLayer::Layer5,
-            view,
-        )
-    }) {
+    let json = serde_json::json!({"error": message}).to_string();
+    let mut fence = lib::FenceRaised {
+        detail: tape_fence_detail(barcode.as_deref(), Some(&json)),
+        kind: lib::FenceKind::Write,
+        scope: lib::FenceScope::Tape(tape.tape),
+        cause: lib::FenceCause::AppendAdmissionRefused,
+        evidence: None,
+        at: None,
+        operation: None,
+    };
+    if let Some(record) = record {
+        use lib::DiagnosticValue as Value;
+        let cursor = record.cursor.expect("torn_tail requires a complete cursor");
+        let kind = match record.recognised {
+            Recognised::TornEnd => "torn-end",
+            Recognised::DamagedFilemark => "damaged-filemark",
+            Recognised::Timeout => "timeout",
+        };
+        let number = |value: Option<u64>| value.map_or(Value::Null(lib::Unit), Value::Unsigned);
+        let mut add =
+            |key: &str, value| fence.detail.0.push(lib::DiagnosticEntry(key.into(), value));
+        add("boundary_lba", Value::Unsigned(cursor.lba));
+        add(
+            "boundary_partition",
+            Value::Unsigned(cursor.partition.into()),
+        );
+        add("failing_lba", Value::Unsigned(record.failing_lba));
+        add("kind", Value::Text(kind.into()));
+        add("opcode", number(record.read.opcode.map(u64::from)));
+        if let Some(elapsed) = error.probe_elapsed {
+            let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+            add("probe_elapsed_ms", Value::Unsigned(ms));
+        }
+        add(
+            "read_host_transferred_bytes",
+            number(record.read.host_transferred_bytes),
+        );
+        add("read_requested_bytes", number(record.read.requested_bytes));
+        add(
+            "read_transferred_bytes",
+            number(record.read.transferred_bytes),
+        );
+        fence.detail.0.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        fence.evidence = Some((&record.read).into());
+        fence.at = library.current_native_reference(tape_uuid).unwrap_or_else(|error| {
+            tracing::warn!(?tape_uuid, %error, "cannot read native reference for admission fence");
+            None
+        });
+    }
+    let result = library.append(|authority, view| {
+        authority.fence_raised(fence, actor, remanence_state::SourceLayer::Layer5, view)
+    });
+    match result {
+        Ok(_) if record.is_some() => marked(message),
         Ok(_) => outcome
             .retry
-            .attach(tonic::Status::failed_precondition(detail)),
-        Err(error) => tonic::Status::failed_precondition(format!(
-            "{detail}; durable library fence failed: {error}"
-        )),
+            .attach(tonic::Status::failed_precondition(message)),
+        Err(error) => {
+            let failure = format!("{message}; durable library fence failed: {error}");
+            if record.is_some() {
+                marked(failure)
+            } else {
+                tonic::Status::failed_precondition(failure)
+            }
+        }
     }
 }
 

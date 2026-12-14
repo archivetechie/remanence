@@ -995,12 +995,13 @@ fn t4_daemon_named_refusal_label() {
         o.error,
         &outcome,
     );
-    assert_eq!(status.code(), tonic::Code::Unavailable);
-    assert_eq!(status.message(), expected);
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(status.message(), format!("{expected}; append refusal cannot be durably fenced: tape has no Reprovision authority"));
     assert_eq!(
         status.metadata().get("remanence-retry").unwrap(),
-        "transient"
+        "operator"
     );
+    assert!(index.list_active_tape_io_fences().unwrap().is_empty());
     assert_eq!(
         status.metadata().get("remanence-torn-tail").unwrap(),
         "inspect"

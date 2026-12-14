@@ -325,10 +325,16 @@ fn event(f: &Fixture, opcode: u8, nth: usize) -> Event {
         .clone()
 }
 fn ended(f: &mut Fixture) -> (AdmissionError, crate::tests::TypedRoot) {
+    ended_on(f, crate::tests::TypedRoot::open())
+}
+
+fn ended_on(
+    f: &mut Fixture,
+    typed: crate::tests::TypedRoot,
+) -> (AdmissionError, crate::tests::TypedRoot) {
     use remanence_state::tape_log::{
         SessionDrive, SessionEndReason, TailFile, TailFilemark, TailIdentity,
     };
-    let typed = crate::tests::TypedRoot::open();
     let index = typed.catalog().write_handle();
     let runtime = index.library_runtime().unwrap();
     let authority =
@@ -858,7 +864,11 @@ fn generation_moved_without_returned_error() {
 fn daemon_identity_refusal_preserves_evidence() {
     let mut f = fixture();
     hook(&f, 0x08, 2, missing(), 0);
-    let (err, typed) = ended(&mut f);
+    let (err, typed) = ended_on(
+        &mut f,
+        crate::tests::TypedRoot::open_with_tapes(&[(UUID, "TAIL01L9")]),
+    );
+    let read = err.torn_tail().unwrap().read.clone();
     common(&err, &f);
     let AdmissionErrorKind::Io(io) = &err.kind else {
         panic!("outer Io: {err:?}")
@@ -889,12 +899,28 @@ fn daemon_identity_refusal_preserves_evidence() {
         err,
         &outcome,
     );
-    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
     assert_eq!(
         status.metadata().get("remanence-retry").unwrap(),
-        "transient"
+        "operator"
     );
-    assert!(index.list_active_tape_io_fences().unwrap().is_empty());
+    assert_eq!(
+        status.metadata().get("remanence-torn-tail").unwrap(),
+        "inspect"
+    );
+    let fences = index.list_active_tape_io_fences().unwrap();
+    assert_eq!(fences.len(), 1);
+    assert_eq!(fences[0].tape_uuid, UUID);
+    let raise = index
+        .library_runtime()
+        .unwrap()
+        .fence_for_quarantine_id(&fences[0].quarantine_id)
+        .unwrap();
+    assert_eq!(
+        raise.cause,
+        remanence_state::library_log::FenceCause::AppendAdmissionRefused
+    );
+    assert_eq!(raise.evidence, Some((&read).into()));
     no_writes(&f);
     assert_eq!(status.message(), display);
     assert!(

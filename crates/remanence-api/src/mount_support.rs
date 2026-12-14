@@ -61,10 +61,13 @@ pub fn standalone_fence_policy(
                 .any(|conflict| conflict.quarantine_id == f.quarantine_id)
                 || endpoint.is_some_and(|key| f.endpoint.as_ref() == Some(key))
         }) {
-            let release_options = fence_release_options(fence);
+            let advice = crate::tape_admission::append_refusal_advice(index, fence).unwrap_or_else(|| {
+                let release_options = fence_release_options(fence);
+                format!("; inspect `rem tape quarantine list`, then release with `rem tape quarantine release {} {release_options}`", fence.quarantine_id)
+            });
             return Err(refusal(format!(
-                "write blocked by active tape-I/O fence {}: {}; inspect `rem tape quarantine list`, then release with `rem tape quarantine release {} {release_options}`",
-                fence.quarantine_id, fence.reason, fence.quarantine_id
+                "write blocked by active tape-I/O fence {}: {}{advice}",
+                fence.quarantine_id, fence.reason
             )));
         }
     }

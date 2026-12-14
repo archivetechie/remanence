@@ -163,8 +163,12 @@ impl super::WriteOwnerConfig {
                     .tape_io_admission_conflicts(&mounted.tape_uuid, mounted.barcode.as_deref())
                     .map_err(crate::status_from_state_error)?;
                 crate::tape_admission::order_conflicts(index, &mut conflicts);
-                let message = "session blocked by active tape-I/O fence".to_owned();
+                let mut message = "session blocked by active tape-I/O fence".to_owned();
                 let message = if let Some(first) = conflicts.first() {
+                    if let Some(advice) = crate::tape_admission::append_refusal_advice(index, first)
+                    {
+                        message.push_str(&advice);
+                    }
                     crate::tape_admission::fence_payload(
                         index,
                         mounted.tape_uuid,
@@ -250,6 +254,31 @@ impl super::WriteOwnerConfig {
 mod admission_tests {
     use crate::tape_admission::test_support::{assert_code, drive, Fixture, T};
     use remanence_state::library_log as lib;
+
+    #[test]
+    fn plr_p_mounted_fence_advice() {
+        use crate::tape_admission::test_support::{assert_plr_p_text, plr_p_timeout};
+        for torn in [true, false] {
+            let f = Fixture::new();
+            if torn {
+                plr_p_timeout(&f);
+            } else {
+                f.raise(T, lib::FenceCause::TransferError);
+            }
+            let drive = drive();
+            let status = f
+                .config(&drive)
+                .mounted_admission_inner(&f.index(), &drive, false)
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+            let prefix = "session blocked by active tape-I/O fence";
+            if torn {
+                assert_plr_p_text(status.message(), prefix);
+            } else {
+                assert_eq!(status.message(), prefix);
+            }
+        }
+    }
 
     /// Mounted admission preserves tail-recovery's independent gate and codes
     /// only the first ordinary admission refusal, after typed cause ordering.

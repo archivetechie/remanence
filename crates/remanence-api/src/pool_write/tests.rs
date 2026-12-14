@@ -3414,6 +3414,35 @@ fn lto_write_compatibility_uses_design_table() {
     assert!(!can_write(LtoGen::Lto9, LtoGen::M8));
 }
 
+#[test]
+fn plr_p_pinned_fence_advice() {
+    use crate::tape_admission::test_support::{assert_plr_p_text, plr_p_timeout, Fixture, T};
+    for torn in [true, false] {
+        let f = Fixture::new();
+        if torn {
+            plr_p_timeout(&f);
+        } else {
+            f.raise(T, remanence_state::library_log::FenceCause::TransferError);
+        }
+        let error = admit_pinned_tape_for_write_session(
+            &f.index(),
+            T,
+            &f.pool.id,
+            &f.pool,
+            &f.root.paths().journal_dir.join("tapes"),
+        )
+        .unwrap_err();
+        let PinnedTapeError::Fenced { reason, .. } = error else {
+            panic!("{error:?}")
+        };
+        if torn {
+            assert_plr_p_text(&reason, "append_admission_refused");
+        } else {
+            assert_eq!(reason, "transfer_error");
+        }
+    }
+}
+
 // -- pinned-tape admission matrix ---------------------------------------
 //
 // Pinning replaces selection, never admission: these tests pin the

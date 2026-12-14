@@ -3631,7 +3631,7 @@ fn r3a_clean_mounted_close_has_no_native_tail() {
 }
 
 /// PLR-2a-1 mounted entry: a committed prefix followed by a crashed native session.
-fn plr2a1_status(case: &str) -> tonic::Status {
+fn plr2a1_fixture(case: &str) -> Plr2a2aFixture {
     use remanence_state::authority::TapeAuthorityView;
     use remanence_state::tape_log::{SessionEndReason, TailFile, TailFilemark, TailIdentity};
     let root = tempfile::tempdir().unwrap();
@@ -3719,13 +3719,37 @@ fn plr2a1_status(case: &str) -> tonic::Status {
             remanence_chaos::model::DriveProfile::MeasuredHpLto6;
         world.power_cut_during_write(BAY, keep).unwrap();
     }
+    Plr2a2aFixture {
+        root,
+        world,
+        state,
+        cursor,
+        sequence: snapshot.log_reference().0,
+        acknowledged_sequence: None,
+        commands: Arc::new(Mutex::new(Vec::new())),
+    }
+}
+
+/// Keep the root alive for projection and durable replay after the actor exits.
+fn plr_p_open(f: Plr2a2aFixture) -> (tonic::Status, StateHandle, tempfile::TempDir) {
+    let Plr2a2aFixture {
+        root,
+        world,
+        mut state,
+        ..
+    } = f;
     let mut mount = backend(&mut state, &world, &root.path().join("locks"), fault()).unwrap();
     let mounted = mount.mount(target()).unwrap();
-    let (mut actor, _reopen) = own_mount!(mount, mounted, state);
+    let (mut actor, reopen) = own_mount!(mount, mounted, state);
     let status = actor.open_session("default").unwrap_err().status;
     let _ = actor.finish();
-    status
+    (status, reopen(), root)
 }
+
+fn plr2a1_status(case: &str) -> tonic::Status {
+    plr_p_open(plr2a1_fixture(case)).0
+}
+
 fn plr2a1_normalized(text: &str) -> String {
     let Some((left, right)) = text.split_once("proof_elapsed_ms=") else {
         return text.into();
@@ -3736,15 +3760,15 @@ fn plr2a1_normalized(text: &str) -> String {
 }
 #[test]
 fn plr2a1_baseline_mounted_observations() {
-    for (case, message, retry) in [
-        ("open", "append suffix at LBA 6: drive rejected the command: SCSI check condition (bytes_transferred=0): sense=[f0, 00, 03, 00, 04, 00, 00, 18, 00, 00, 00, 00, 11, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00]", "media"),
-        ("named", "tape identity invalidated: proved generation 0, current generation 1; re-establish media proof before writing; admission evidence: phase=probe; kind=io; step_target_lba=6; opcode=0x08; sense=03/11/00; sense_timing=current; host_status=unavailable; host_bytes_transferred=0; bytes_transferred=0; proof_elapsed_ms=<ms> (probe start to returned error)", "transient"),
-        ("empty", "tape identity invalidated: proved generation 0, current generation 1; re-establish media proof before writing; admission evidence: phase=probe; kind=io; step_target_lba=6; opcode=0x08; sense=03/11/00; sense_timing=current; host_status=unavailable; host_bytes_transferred=0; bytes_transferred=0; proof_elapsed_ms=<ms> (probe start to returned error)", "transient"),
+    for (case, message) in [
+        ("open", "append suffix at LBA 6: drive rejected the command: SCSI check condition (bytes_transferred=0): sense=[f0, 00, 03, 00, 04, 00, 00, 18, 00, 00, 00, 00, 11, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00]"),
+        ("named", "tape identity invalidated: proved generation 0, current generation 1; re-establish media proof before writing; admission evidence: phase=probe; kind=io; step_target_lba=6; opcode=0x08; sense=03/11/00; sense_timing=current; host_status=unavailable; host_bytes_transferred=0; bytes_transferred=0; proof_elapsed_ms=<ms> (probe start to returned error)"),
+        ("empty", "tape identity invalidated: proved generation 0, current generation 1; re-establish media proof before writing; admission evidence: phase=probe; kind=io; step_target_lba=6; opcode=0x08; sense=03/11/00; sense_timing=current; host_status=unavailable; host_bytes_transferred=0; bytes_transferred=0; proof_elapsed_ms=<ms> (probe start to returned error)"),
     ] {
         let status = plr2a1_status(case);
-        assert_eq!(status.code(), tonic::Code::Unavailable, "{case}");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{case}");
         assert_eq!(plr2a1_normalized(status.message()), message, "{case}");
-        assert_eq!(status.metadata().get("remanence-retry").unwrap(), retry, "{case}");
+        assert_eq!(status.metadata().get("remanence-retry").unwrap(), "operator", "{case}");
         if case == "empty" {
             let keys: Vec<_> = status.metadata().keys().map(|key| match key {
                 tonic::metadata::KeyRef::Ascii(key) => key.as_str(),
@@ -3776,6 +3800,171 @@ fn plr2a1_label_named() {
             .map(|v| v.to_str().unwrap()),
         Some("inspect")
     );
+}
+
+#[test]
+fn plr_p_standalone_fence_advice() {
+    use crate::tape_admission::test_support::{assert_plr_p_text, plr_p_timeout, Fixture, T};
+    for torn in [true, false] {
+        let f = Fixture::new();
+        if torn {
+            plr_p_timeout(&f);
+        } else {
+            f.raise(T, remanence_state::library_log::FenceCause::TransferError);
+        }
+        let index = f.index();
+        let rows = index.list_active_tape_io_fences().unwrap();
+        let id = &rows[0].quarantine_id;
+        let message = standalone_fence_policy(&index, Some(T), None, true)
+            .unwrap_err()
+            .to_string();
+        if torn {
+            assert_plr_p_text(
+                &message,
+                &format!("write blocked by active tape-I/O fence {id}: append_admission_refused"),
+            );
+        } else {
+            assert_eq!(message, format!("write blocked by active tape-I/O fence {id}: transfer_error; inspect `rem tape quarantine list`, then release with `rem tape quarantine release {id} --after-settled-inventory --ack TEXT`"));
+        }
+    }
+}
+
+/// Reproduce the same probe independently of status rendering and the library log.
+fn plr_p_probe(mut f: Plr2a2aFixture) -> crate::append_admission::AdmissionError {
+    use crate::append_admission::{admit_append_boundary, context, AppendAuthority};
+    use remanence_state::authority::TapeAuthorityView;
+    let authority = remanence_state::TapeAuthority::open(
+        f.state.paths().journal_dir.join("tapes"),
+        UUID,
+        &f.state.paths().sqlite_path,
+    )
+    .unwrap();
+    let lease = authority.acquire_exclusive().unwrap();
+    let snapshot = lease.freeze().unwrap();
+    let mut mount = backend(
+        &mut f.state,
+        &f.world,
+        &f.root.path().join("locks"),
+        fault(),
+    )
+    .unwrap();
+    let mut mounted = mount.mount(target()).unwrap();
+    admit_append_boundary(
+        &mut mounted.drive,
+        AppendAuthority::Session {
+            snapshot: &snapshot,
+            closeout: None,
+        },
+        context(UUID, BLOCK, 0, f.cursor),
+    )
+    .unwrap_err()
+}
+
+#[test]
+fn plr_p_mounted_refusal_persists_failed_read() {
+    use remanence_state::library_log::{self as lib, DiagnosticValue as Value};
+    for (case, kind) in [
+        ("open", "torn-end"),
+        ("named", "torn-end"),
+        ("empty", "torn-end"),
+        ("damaged-filemark", "damaged-filemark"),
+        ("timeout", "timeout"),
+    ] {
+        let fixture = || match case {
+            "damaged-filemark" | "timeout" => plr2a2a_fixture(case),
+            _ => plr2a1_fixture(case),
+        };
+        let expected = plr_p_probe(fixture());
+        let record = expected.torn_tail().unwrap();
+        let f = fixture();
+        let cursor = f.cursor;
+        let at = f
+            .state
+            .library_runtime()
+            .current_native_reference(UUID)
+            .unwrap()
+            .unwrap();
+        let (status, state, _root) = plr_p_open(f);
+        let index = state.write_handle();
+        let rows = index.list_active_tape_io_fences().unwrap();
+        assert_eq!(rows.len(), 1, "{case}: {rows:?}, {status}");
+        assert_eq!(rows[0].tape_uuid, UUID);
+        assert_ne!(rows[0].reason, "session_suffix_contradiction");
+        assert_eq!(
+            crate::tape_admission::typed_cause(&index, &rows[0]),
+            Some(lib::FenceCause::AppendAdmissionRefused)
+        );
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{case}");
+        assert_eq!(
+            status.metadata().get("remanence-retry").unwrap(),
+            "operator"
+        );
+        assert_eq!(
+            status.metadata().get("remanence-torn-tail").unwrap(),
+            "inspect"
+        );
+        assert_eq!(
+            plr2a1_normalized(status.message()),
+            plr2a1_normalized(&expected.to_string()),
+            "{case}"
+        );
+
+        let paths = state.paths().clone();
+        let library_uuid = state.library_runtime().manifest().library_uuid();
+        drop((index, state));
+        let view = lib::native_view::NativeTapeView::probe(
+            &paths.journal_dir.join("tapes"),
+            &paths.sqlite_path,
+        )
+        .unwrap();
+        let replay = lib::store::replay(&paths.audit_dir, library_uuid, &view).unwrap();
+        assert!(replay.refusal.is_none(), "{:?}", replay.refusal);
+        let fences: Vec<_> = replay.fold.active_tape_fences(&UUID).collect();
+        assert_eq!(fences.len(), 1, "{case}");
+        let (_, fence) = fences[0];
+        assert_eq!(fence.kind, lib::FenceKind::Write);
+        assert_eq!(fence.cause, lib::FenceCause::AppendAdmissionRefused);
+        assert_eq!(fence.evidence, Some((&record.read).into()), "{case}");
+        assert_eq!(fence.at, Some(at), "{case}");
+        assert_eq!(fence.operation, None);
+        let detail = &fence.detail.0;
+        let lib::DiagnosticEntry(_, Value::Unsigned(ms)) = &detail[7] else {
+            panic!("missing elapsed milliseconds: {detail:?}");
+        };
+        if case != "open" {
+            assert!(status
+                .message()
+                .contains(&format!("proof_elapsed_ms={ms} ")));
+        }
+        let count = |n: Option<u64>| n.map_or(Value::Null(lib::Unit), Value::Unsigned);
+        let json = serde_json::json!({"error": status.message()}).to_string();
+        assert_eq!(rows[0].barcode.as_deref(), Some("HAND"));
+        assert_eq!(rows[0].evidence_json.as_deref(), Some(json.as_str()));
+        let entries = [
+            ("barcode", Value::Text("HAND".into())),
+            ("boundary_lba", Value::Unsigned(cursor)),
+            ("boundary_partition", Value::Unsigned(0)),
+            ("evidence_json", Value::Text(json.as_str().into())),
+            ("failing_lba", Value::Unsigned(record.failing_lba)),
+            ("kind", Value::Text(kind.into())),
+            ("opcode", Value::Unsigned(8)),
+            ("probe_elapsed_ms", Value::Unsigned(*ms)),
+            (
+                "read_host_transferred_bytes",
+                count(record.read.host_transferred_bytes),
+            ),
+            ("read_requested_bytes", count(record.read.requested_bytes)),
+            (
+                "read_transferred_bytes",
+                count(record.read.transferred_bytes),
+            ),
+        ];
+        assert_eq!(
+            *detail,
+            entries.map(|(key, value)| lib::DiagnosticEntry(key.into(), value)),
+            "{case}"
+        );
+    }
 }
 
 /// Native session plus measured power-cut media; all seeding precedes the no-write baseline.

@@ -807,13 +807,15 @@ fn assert_measured_clause(output: &Output, c: u64, expires: bool) {
     assert_eq!(clause, format!("; admission evidence: phase=probe; kind=io; step_target_lba={c}; opcode=0x08; {evidence}; proof_elapsed_ms={ms} (probe start to returned error)"));
 }
 
-/// Refusal must leave the repaired media intact and create neither hold nor fence.
+/// The first refusal fences once. A subsequent put must stop at that fence
+/// after BOT identification, with the same media and no readiness hold.
 fn assert_measured_refusal(
     f: &Fixture,
     world: &SharedVirtualWorld,
     output: &Output,
     expires: bool,
-) {
+    existing: Option<&str>,
+) -> String {
     let world = world.lock().unwrap();
     println!(
         "measured repaired C={} expires={expires}; state={:?}; command_log={:?}; output={output:?}",
@@ -845,30 +847,45 @@ fn assert_measured_refusal(
         .enumerate()
         .filter(|(_, c)| c.cdb[0] == 0x08 && c.lba == Some(f.c))
         .collect();
-    assert_eq!(reads.len(), 1, "one READ at C: {output:?}");
-    let (index, read) = reads[0];
-    assert_eq!(read.cdb, [0x08, 0, 4, 0, 0, 0]);
-    assert_eq!(read.buffer, BLOCK);
-    assert!(!read.ok);
-    assert_eq!(world.command_log[index].opcode, 0x08);
-    assert_eq!(world.command_log[index].timeout_class, TimeoutClass::TapeIo);
-    assert_eq!(
-        read.sense.map(|s| (s.key, s.asc, s.ascq, s.is_deferred())),
-        if expires {
-            None
-        } else {
-            Some((3, 0x14, 0, false))
-        }
-    );
+    if existing.is_some() {
+        assert!(reads.is_empty(), "fenced put read at C: {output:?}");
+        assert!(
+            output
+                .trace
+                .commands
+                .iter()
+                .any(|cmd| cmd.cdb[0] == 0x08 && cmd.lba == Some(0) && cmd.ok),
+            "missing BOT identity READ: {output:?}"
+        );
+    } else {
+        assert_eq!(reads.len(), 1, "one READ at C: {output:?}");
+        let (index, read) = reads[0];
+        assert_eq!(read.cdb, [0x08, 0, 4, 0, 0, 0]);
+        assert_eq!(read.buffer, BLOCK);
+        assert!(!read.ok);
+        assert_eq!(world.command_log[index].opcode, 0x08);
+        assert_eq!(world.command_log[index].timeout_class, TimeoutClass::TapeIo);
+        assert_eq!(
+            read.sense.map(|s| (s.key, s.asc, s.ascq, s.is_deferred())),
+            if expires {
+                None
+            } else {
+                Some((3, 0x14, 0, false))
+            }
+        );
+        assert_measured_clause(output, f.c, expires);
+    }
     drop(world);
     let cfg = config(&f.root);
     let index = remanence_state::projector::open(cfg.index.sqlite_path)
         .unwrap()
         .write_handle();
-    assert!(
-        index.list_active_tape_io_fences().unwrap().is_empty(),
-        "no fence"
-    );
+    let fences = index.list_active_tape_io_fences().unwrap();
+    assert_eq!(fences.len(), 1, "{fences:?}");
+    let fence = &fences[0];
+    assert_eq!(fence.tape_uuid, f.id);
+    assert_eq!(fence.reason, "append_admission_refused");
+    assert_eq!(fence.barcode.as_deref(), Some(TAPE));
     assert!(
         index
             .list_active_media_readiness_operations(None)
@@ -876,7 +893,31 @@ fn assert_measured_refusal(
             .is_empty(),
         "no hold"
     );
-    assert_measured_clause(output, f.c, expires);
+    if let Some(id) = existing {
+        assert_eq!(fence.quarantine_id, id);
+        let envelope: serde_json::Value = serde_json::from_str(
+            output
+                .out
+                .lines()
+                .rev()
+                .find(|line| line.starts_with('{'))
+                .unwrap(),
+        )
+        .unwrap();
+        let error = envelope["error"].as_str().unwrap();
+        let json = fence.evidence_json.as_deref().unwrap();
+        let prefix = format!("write blocked by active tape-I/O fence {id}: append_admission_refused; evidence: barcode={TAPE} boundary_lba={} boundary_partition=0 evidence_json={json} failing_lba={} kind=timeout opcode=8 probe_elapsed_ms=", f.c, f.c);
+        let suffix = error
+            .split_once(&prefix)
+            .unwrap_or_else(|| panic!("{error}"))
+            .1;
+        let (ms, rest) = suffix.split_once(' ').unwrap();
+        assert!(!ms.is_empty() && ms.bytes().all(|b| b.is_ascii_digit()));
+        assert!(rest.starts_with(&format!("read_host_transferred_bytes=unknown read_requested_bytes={BLOCK} read_transferred_bytes=unknown; ")), "{error}");
+        assert!(rest.contains("rem tape supersede-tail"), "{error}");
+        assert!(!error.contains("quarantine release"), "{error}");
+    }
+    fence.quarantine_id.clone()
 }
 
 #[test]
@@ -893,11 +934,11 @@ fn measured_post_erase_put_timeout_refuses_twice() {
         .read_at_short_erased_end_ms = 3_700_000;
     let path = f.root.join("fresh-measured-timeout.bin");
     std::fs::write(&path, b"fresh measured timeout request\n").unwrap();
-    for _ in 0..2 {
-        world.lock().unwrap().command_log.clear();
-        let output = command(&f.root, &world, &["put", path.to_str().unwrap()], None);
-        assert_measured_refusal(&f, &world, &output, true);
-    }
+    let output = command(&f.root, &world, &["put", path.to_str().unwrap()], None);
+    let id = assert_measured_refusal(&f, &world, &output, true, None);
+    world.lock().unwrap().command_log.clear();
+    let output = command(&f.root, &world, &["put", path.to_str().unwrap()], None);
+    assert_measured_refusal(&f, &world, &output, true, Some(&id));
 }
 
 /// The measured 923 s READ now returns current medium-error sense inside TapeIo.
@@ -908,7 +949,7 @@ fn measured_post_erase_default_read_returns_in_limit_sense() {
     let path = f.root.join("fresh-measured-default.bin");
     std::fs::write(&path, b"fresh measured default request\n").unwrap();
     let output = command(&f.root, &world, &["put", path.to_str().unwrap()], None);
-    assert_measured_refusal(&f, &world, &output, false);
+    assert_measured_refusal(&f, &world, &output, false, None);
 }
 
 #[test]
@@ -926,7 +967,7 @@ fn measured_post_erase_put_in_limit_sense_refuses() {
     let path = f.root.join("fresh-measured-in-limit.bin");
     std::fs::write(&path, b"fresh measured in-limit request\n").unwrap();
     let output = command(&f.root, &world, &["put", path.to_str().unwrap()], None);
-    assert_measured_refusal(&f, &world, &output, false);
+    assert_measured_refusal(&f, &world, &output, false, None);
 }
 
 #[test]

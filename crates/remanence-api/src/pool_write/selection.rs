@@ -351,6 +351,10 @@ pub fn admit_pinned_tape_for_write_session(
             state.tape_io_admission_conflicts(&tape_uuid, tape.voltag.as_deref())?;
         crate::tape_admission::order_conflicts(state, &mut conflicts);
         if let Some(conflict) = conflicts.first() {
+            let mut reason = conflict.reason.clone();
+            if let Some(advice) = crate::tape_admission::append_refusal_advice(state, conflict) {
+                reason.push_str(&advice);
+            }
             return Err(PinnedTapeError::Fenced {
                 tape_uuid: uuid_text,
                 quarantine_id: conflict.quarantine_id.clone(),
@@ -358,7 +362,7 @@ pub fn admit_pinned_tape_for_write_session(
                     state,
                     tape_uuid,
                     conflict,
-                    conflict.reason.clone(),
+                    reason,
                     true,
                     remanence_state::library_log::AuditActor::System,
                 ),

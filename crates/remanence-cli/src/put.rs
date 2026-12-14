@@ -762,9 +762,8 @@ async fn open_write_session(
     };
     match client.open_write_session(request()).await {
         Ok(response) => Ok(response.into_inner().session_id),
-        // The daemon marks only UNAVAILABLE; wait_before_open_retry waits or retries
-        // only qualifying FAILED_PRECONDITION statuses. If the producer ever marks
-        // a retryable FAILED_PRECONDITION, restore the wait for that status.
+        // A marked FAILED_PRECONDITION carries the operator retry label.
+        // Show the inspection guidance immediately without waiting.
         Err(status) if !no_wait && remanence_api::status_marks_torn_tail(&status) => {
             Err(crate::torn_tail_inspection::daemon_put_error(status))
         }

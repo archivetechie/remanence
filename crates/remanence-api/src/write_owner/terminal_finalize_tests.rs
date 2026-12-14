@@ -263,17 +263,28 @@ fn plr2ar_ended_tail_refusal_uses_admission_funnel() {
         crate::append_admission::context(uuid, 262144, 0, 2).boundary,
         &[],
     );
+    let expected = error.to_string();
     let status =
         ended_tail_refusal(&AuditActor::System, &mut index, &cfg, uuid, error).unwrap_err();
     assert!(crate::append_admission::status_marks_torn_tail(&status));
-    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_eq!(status.message(), expected);
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        status.metadata().get("remanence-retry").unwrap(),
+        "operator"
+    );
     assert_eq!(
         status.metadata().get("remanence-torn-tail").unwrap(),
         "inspect"
     );
     let fences = index.list_active_tape_io_fences().unwrap();
-    assert!(fences.is_empty(), "{fences:?}");
-    assert!(!index.tape_io_is_fenced(Some(&uuid), None, None).unwrap());
+    assert_eq!(fences.len(), 1, "{fences:?}");
+    assert_eq!(fences[0].tape_uuid, uuid);
+    assert_eq!(
+        crate::tape_admission::typed_cause(&index, &fences[0]),
+        Some(remanence_state::library_log::FenceCause::AppendAdmissionRefused)
+    );
+    assert!(index.tape_io_is_fenced(Some(&uuid), None, None).unwrap());
     let beyond = AdmissionError::new(AdmissionErrorKind::TailBeyondKnownState {
         tape_uuid: Uuid::from_bytes(uuid),
         expected_eod_lba: 2,
