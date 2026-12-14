@@ -4372,6 +4372,9 @@ fn plr2a2a_standalone(confirm: bool) -> Result<crate::pb::SupersedeTailResponse,
         .unwrap();
     let stretch_files = vec![crate::pb::TornTailStretchFile {
         name: format!("object {id}"),
+        condition: crate::pb::TornTailCondition::StatementNeeded as i32,
+        copy_tape: None,
+        copy_verified_at: None,
     }];
     let mut mount = backend(&mut state, &world, &root.path().join("locks"), fault()).unwrap();
     let mounted = mount.mount(target()).unwrap();
@@ -4523,6 +4526,9 @@ fn plr2a2b_a1_standalone_inspection_skips_confirmation() {
         .unwrap();
     let stretch_files = vec![crate::pb::TornTailStretchFile {
         name: format!("object {id}"),
+        condition: crate::pb::TornTailCondition::StatementNeeded as i32,
+        copy_tape: None,
+        copy_verified_at: None,
     }];
     let mut mount = backend(&mut state, &world, &root.path().join("locks"), fault()).unwrap();
     let mounted = mount.mount(target()).unwrap();
@@ -5044,4 +5050,877 @@ fn plr2i_k_each_call_reads_afresh() {
             [0x92, 8, 8, 8, 0x11]
         );
     }
+}
+
+/// Capture the native prefix of a real parity write before the actor closes its epoch.
+fn plr2i_parity() -> Plr2a2aFixture {
+    use remanence_state::authority::TapeAuthorityView;
+    let root = tempfile::tempdir().unwrap();
+    let world = world();
+    let parity = crate::ParityConfig::Scheme(plr2i_scheme());
+    set_rollback_bootstrap(&world, parity.clone());
+    let mut source = state_with_parity(&root.path().join("writer"), true, parity.clone());
+    let journal = source.paths().journal_dir.join("tapes");
+    let file = format!("{}.remtape", uuid::Uuid::from_bytes(UUID).simple());
+    let mut mount = backend(&mut source, &world, &root.path().join("locks"), fault()).unwrap();
+    let mounted = mount.mount(target()).unwrap();
+    let (mut actor, _reopen) = own_mount!(mount, mounted, source);
+    actor
+        .write_checkpointed(request(root.path(), "PLR-prime"))
+        .unwrap();
+    let prefix = std::fs::read(journal.join(&file)).unwrap();
+    let world = Arc::new(Mutex::new(world.lock().unwrap().clone()));
+    let keep = world.lock().unwrap().tapes["HAND"].records.len();
+    actor.finish().unwrap();
+    let state = state_with_parity(root.path(), true, parity);
+    let tapes = state.paths().journal_dir.join("tapes");
+    std::fs::create_dir_all(&tapes).unwrap();
+    std::fs::write(tapes.join(file), prefix).unwrap();
+    let snapshot = remanence_state::TapeAuthority::open(tapes, UUID, &state.paths().sqlite_path)
+        .unwrap()
+        .freeze()
+        .unwrap();
+    let summary = snapshot.tape_summary();
+    assert!(summary.open_session.is_some());
+    assert!(summary.closeout_due());
+    let cursor = summary.cursor.lba;
+    assert_eq!(cursor, keep as u64);
+    let sequence = snapshot.log_reference().0;
+    state.library_runtime().refresh_native(&snapshot).unwrap();
+    state.library_runtime().catch_up().unwrap();
+    {
+        let mut w = world.lock().unwrap();
+        w.drive_states.get_mut(&BAY).unwrap().profile =
+            remanence_chaos::model::DriveProfile::MeasuredHpLto6;
+        w.power_cut_during_write(BAY, keep).unwrap();
+    }
+    Plr2a2aFixture {
+        root,
+        world,
+        state,
+        cursor,
+        sequence,
+        acknowledged_sequence: None,
+        commands: Arc::new(Mutex::new(Vec::new())),
+    }
+}
+
+/// Produce block zero and the exact identity the session log binds to it.
+fn plr2i_sidecar() -> (Vec<u8>, remanence_state::tape_log::TailIdentity) {
+    use crate::append_admission::{TornTailHead, TornTailIdentity};
+    let scheme = plr2i_scheme();
+    let encoded = remanence_parity::encode_sidecar_tape_file(
+        &remanence_parity::SidecarDescriptor {
+            tape_uuid: UUID,
+            epoch_id: 0,
+            k: scheme.data_blocks_per_stripe,
+            m: scheme.parity_blocks_per_stripe,
+            stripes_per_epoch: 1,
+            block_size: BLOCK,
+            protected_ordinal_start: 0,
+            protected_ordinal_end_exclusive: 3,
+        },
+        &vec![vec![0x33; BLOCK as usize]; scheme.parity_blocks_per_stripe as usize],
+        vec![0; 3],
+    )
+    .unwrap();
+    let identity =
+        remanence_state::tape_log::TailIdentity::Sidecar(encoded.header.canonical_metadata_hash);
+    let mut head = TornTailHead {
+        blocks: vec![encoded.blocks[0].clone()],
+        kind: None,
+        bootstrap_magic: None,
+        identity: TornTailIdentity::Undecided,
+    };
+    head.observe_open(&UUID, BLOCK);
+    assert_eq!(
+        head.kind,
+        Some(remanence_parity::TapeFileKind::ParitySidecar)
+    );
+    head.observe_named(&UUID, BLOCK, &identity);
+    assert!(matches!(head.identity, TornTailIdentity::Matches));
+    (head.blocks.remove(0), identity)
+}
+
+/// End the existing session at its actual cursor without changing the model.
+fn plr2i_end(
+    f: &mut Plr2a2aFixture,
+    named: Option<remanence_state::tape_log::TailIdentity>,
+    due: bool,
+    citation: Option<u64>,
+    proved: bool,
+) {
+    use remanence_state::{
+        authority::TapeAuthorityView,
+        tape_log::{SessionEndReason, TailFile, TailFilemark},
+    };
+    let authority = remanence_state::TapeAuthority::open(
+        f.state.paths().journal_dir.join("tapes"),
+        UUID,
+        &f.state.paths().sqlite_path,
+    )
+    .unwrap();
+    let mut lease = authority.acquire_exclusive().unwrap();
+    let snapshot = lease.freeze().unwrap();
+    let summary = snapshot.tape_summary();
+    let session = summary.open_session.as_ref().unwrap().session_id;
+    let count = u64::from(named.is_some());
+    lease
+        .end_session(
+            session,
+            "2026-12-14T12:00:00Z".into(),
+            if citation.is_some() {
+                SessionEndReason::CrashRecovered
+            } else if count > 0 {
+                SessionEndReason::DriveError
+            } else {
+                SessionEndReason::CleanClose
+            },
+            citation,
+            named.into_iter().map(|identity| {
+                Ok(TailFile {
+                    tape_file_number: summary.next_file,
+                    identity,
+                    known_blocks: 1,
+                    unknown_blocks: 1,
+                    filemark: TailFilemark::Absent,
+                    synchronized_blocks: 0,
+                    synchronized_filemark: false,
+                })
+            }),
+        )
+        .unwrap();
+    if proved {
+        lease.record_session_tail_eod(f.cursor).unwrap();
+    }
+    let snapshot = lease.freeze().unwrap();
+    let summary = snapshot.tape_summary();
+    assert_eq!(summary.closeout_due(), due);
+    assert!(summary.open_session.is_none());
+    let end = summary.last_session_end.as_ref().unwrap();
+    assert_eq!((end.cursor.partition, end.cursor.lba), (0, f.cursor));
+    assert_eq!(end.tail_file_count, count);
+    assert_eq!(end.crash_ack_audit_sequence, citation);
+    assert_eq!(end.proved_eod, proved.then_some(f.cursor));
+    f.sequence = snapshot.log_reference().0;
+    let rt = f.state.library_runtime();
+    rt.refresh_native(&snapshot).unwrap();
+    rt.catch_up().unwrap();
+}
+
+/// Acknowledge the empty preview at the open session's native log position.
+fn plr2i_ack(f: &Plr2a2aFixture) -> u64 {
+    use remanence_state::{authority::TapeAuthorityView, library_log as lib};
+    use sha2::{Digest, Sha256};
+    let snapshot = remanence_state::TapeAuthority::open(
+        f.state.paths().journal_dir.join("tapes"),
+        UUID,
+        &f.state.paths().sqlite_path,
+    )
+    .unwrap()
+    .freeze()
+    .unwrap();
+    let session = snapshot
+        .tape_summary()
+        .open_session
+        .as_ref()
+        .unwrap()
+        .session_id;
+    let rt = f.state.library_runtime();
+    let at = rt.native_reference(&snapshot).unwrap();
+    let receipt = rt
+        .append(|a, v| {
+            a.supersede_tail(
+                lib::SupersedeTail {
+                    at: at.clone(),
+                    operation: None,
+                    session_id: Some(session),
+                    preview_digest: Some(Sha256::digest([]).into()),
+                    tail_file_count: 0,
+                },
+                AuditActor::System,
+                SourceLayer::Layer5,
+                v,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        rt.supersede_for_session(at.tape, session)
+            .unwrap()
+            .unwrap()
+            .at
+            .sequence,
+        f.sequence
+    );
+    receipt.sequence
+}
+fn plr2i_scheme() -> remanence_parity::ParityScheme {
+    remanence_parity::ParityScheme {
+        data_blocks_per_stripe: 8,
+        parity_blocks_per_stripe: 2,
+        stripes_per_neighborhood: 1,
+        ..remanence_parity::default_scheme()
+    }
+}
+
+/// Keep exactly one new record at C when power fails.
+fn plr2i_at_boundary(f: &Plr2a2aFixture, record: Record) {
+    let mut w = f.world.lock().unwrap();
+    let tape = w.tapes.get_mut("HAND").unwrap();
+    assert_eq!(tape.records.len() as u64, f.cursor);
+    tape.records.push(record);
+    let keep = tape.records.len();
+    w.power_cut_during_write(BAY, keep).unwrap();
+}
+
+fn plr2i_whole_end(f: &Plr2a2aFixture) {
+    f.world
+        .lock()
+        .unwrap()
+        .tapes
+        .get_mut("HAND")
+        .unwrap()
+        .missing_eod_sense = None;
+}
+
+fn plr2i_until_boundary(f: &Plr2a2aFixture) {
+    let commands = plr2i_rule_commands(f);
+    assert_eq!(
+        commands.iter().map(|c| c[0]).collect::<Vec<_>>(),
+        [0x92, 8, 8, 8]
+    );
+    assert_eq!(plr2i_located(&commands[0]), f.cursor - 2);
+}
+
+#[test]
+fn plr2i_o1_open_closeout_sidecar() {
+    let mut f = plr2i_parity();
+    plr2i_at_boundary(&f, Record::Block(plr2i_sidecar().0));
+    let i = plr2a2a_call(&mut f, false).unwrap().inspection.unwrap();
+    assert_eq!(i.shape, crate::pb::TornTailShape::CloseoutSidecar as i32);
+    assert_eq!(i.path, crate::pb::SupersedePath::Repair as i32);
+    assert_eq!(i.head, "parity-sidecar");
+    assert_eq!(i.site, "inspection");
+    assert_eq!(i.blocks_read, 1);
+    assert_eq!(i.failing_lba, f.cursor);
+    assert!(i.read_sense.is_empty());
+    assert_eq!(
+        (i.accounted_bytes, i.host_bytes),
+        (Some(u64::from(BLOCK)), Some(u64::from(BLOCK)))
+    );
+    let commands = plr2i_rule_commands(&f);
+    assert_eq!(
+        commands.iter().map(|c| c[0]).collect::<Vec<_>>(),
+        [0x92, 8, 8, 8, 0x11]
+    );
+    assert_eq!(plr2i_located(&commands[0]), f.cursor - 2);
+    assert_eq!(commands[4][1] & 7, 1);
+    assert_eq!(&commands[4][2..5], &[0, 0, 1]);
+}
+
+fn plr2i_foreign_sidecar(mut f: Plr2a2aFixture, block: Vec<u8>) {
+    plr2i_at_boundary(&f, Record::Block(block));
+    let error = plr2a2a_call(&mut f, false).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        error.message(),
+        "TornTailForeignHead: parity sidecar at the committed boundary"
+    );
+    plr2i_until_boundary(&f);
+}
+
+#[test]
+fn plr2i_o2_open_no_closeout() {
+    plr2i_foreign_sidecar(plr2a2a_fixture("empty"), plr2i_sidecar().0);
+}
+
+#[test]
+fn plr2i_o3_named_matching_sidecar() {
+    let mut f = plr2i_parity();
+    let (block, id) = plr2i_sidecar();
+    plr2i_end(&mut f, Some(id), true, None, false);
+    plr2i_foreign_sidecar(f, block);
+}
+
+#[test]
+fn plr2i_o4_named_object_before_sidecar() {
+    let mut f = plr2i_parity();
+    plr2i_end(
+        &mut f,
+        Some(remanence_state::tape_log::TailIdentity::Object(
+            PLR2A2A_ID.into(),
+        )),
+        true,
+        None,
+        false,
+    );
+    plr2i_foreign_sidecar(f, plr2i_sidecar().0);
+}
+
+#[test]
+fn plr2i_o5_ended_empty_no_closeout() {
+    let mut f = plr2a2a_fixture("empty");
+    plr2i_end(&mut f, None, false, None, false);
+    plr2i_foreign_sidecar(f, plr2i_sidecar().0);
+}
+
+/// An empty ending owing closeout gives priority to the log over all heads.
+fn plr2i_interrupted(record: Record) {
+    let mut f = plr2i_parity();
+    plr2i_end(&mut f, None, true, None, false);
+    plr2i_at_boundary(&f, record);
+    let error = plr2a2a_call(&mut f, false).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(error.message(),format!("TornTailInterruptedCloseout: the session ended at LBA {} and its closeout sidecar was cut; this build cannot repair it. Copy the tape's files elsewhere with rem tape restore --scan (on a drive outside a library), or wait for a build that can repair it.",f.cursor));
+    plr2i_until_boundary(&f);
+}
+
+#[test]
+fn plr2i_p1_closeout_whole_block() {
+    plr2i_interrupted(Record::Block(vec![0x42; BLOCK as usize]));
+}
+#[test]
+fn plr2i_p2_closeout_filemark() {
+    plr2i_interrupted(Record::Filemark);
+}
+#[test]
+fn plr2i_p3_closeout_sidecar() {
+    plr2i_interrupted(Record::Block(plr2i_sidecar().0));
+}
+#[test]
+fn plr2i_p4_closeout_whole_end() {
+    let mut f = plr2i_parity();
+    plr2i_end(&mut f, None, true, None, false);
+    plr2i_whole_end(&f);
+    assert_eq!(
+        plr2a2a_call(&mut f, false).unwrap_err().message(),
+        "no foreign tail requires superseding"
+    );
+}
+
+fn plr2i_ack_refusal(mut f: Plr2a2aFixture, sequence: u64) {
+    plr2i_whole_end(&f);
+    let error = plr2a2a_call(&mut f, false).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        error.message(),
+        format!("TornTailAcknowledged: session acknowledged at tape-log sequence {sequence}")
+    );
+    plr2i_until_boundary(&f);
+}
+
+#[test]
+fn plr2i_q1_open_ack() {
+    let f = plr2a2a_fixture("empty");
+    plr2i_ack(&f);
+    let sequence = f.sequence;
+    plr2i_ack_refusal(f, sequence);
+}
+#[test]
+fn plr2i_q2_uncited_ack() {
+    let mut f = plr2a2a_fixture("empty");
+    plr2i_ack(&f);
+    let sequence = f.sequence;
+    plr2i_end(&mut f, None, false, None, false);
+    plr2i_ack_refusal(f, sequence);
+}
+#[test]
+fn plr2i_q3_cited_no_proof() {
+    let mut f = plr2a2a_fixture("empty");
+    let citation = plr2i_ack(&f);
+    plr2i_end(&mut f, None, false, Some(citation), false);
+    plr2i_whole_end(&f);
+    assert_eq!(
+        plr2a2a_call(&mut f, false).unwrap_err().message(),
+        "no foreign tail requires superseding"
+    );
+}
+#[test]
+fn plr2i_q4_proved_no_citation() {
+    let mut f = plr2a2a_fixture("empty");
+    plr2i_ack(&f);
+    plr2i_end(&mut f, None, false, None, true);
+    plr2i_whole_end(&f);
+    assert_eq!(
+        plr2a2a_call(&mut f, false).unwrap_err().message(),
+        "no foreign tail requires superseding"
+    );
+}
+#[test]
+fn plr2i_q5_no_ack() {
+    let mut f = plr2a2a_fixture("empty");
+    plr2i_whole_end(&f);
+    assert_eq!(
+        plr2a2a_call(&mut f, false).unwrap_err().message(),
+        "no foreign tail requires superseding"
+    );
+}
+
+/// The same acknowledgement must leave either crossed mark to admission.
+fn plr2i_crossed_mark(case: &str) {
+    let mut f = plr2a2a_fixture(case);
+    plr2i_ack(&f);
+    f.world
+        .lock()
+        .unwrap()
+        .tapes
+        .get_mut("HAND")
+        .unwrap()
+        .records
+        .push(Record::Filemark);
+    plr2i_whole_end(&f);
+    let error = plr2a2a_call(&mut f, false).unwrap_err();
+    assert_eq!(error.message(),"physical append admission refused: crash suffix contains a delimited file without a session-tail identity; restore consistent tape state");
+}
+#[test]
+fn plr2i_q6a_read_crossed_mark() {
+    plr2i_crossed_mark("empty");
+}
+#[test]
+fn plr2i_q6b_space_crossed_mark() {
+    plr2i_crossed_mark("open");
+}
+
+const PLR2I_COPY: [u8; 16] = [0x41; 16];
+const PLR2I_TIME: &str = "2026-11-28T15:00:00Z";
+
+fn plr2i_provision(f: &mut Plr2a2aFixture, uuid: [u8; 16], label: &str) {
+    f.state
+        .provision_tape_with_media(
+            remanence_state::ProvisionTapeInput {
+                tape_uuid: uuid,
+                voltag: label.into(),
+                block_size: BLOCK,
+                parity: crate::ParityConfig::None,
+                force: false,
+            },
+            remanence_state::LabelProvenance::Operator,
+            Some(remanence_state::MediaObservation {
+                generation: LtoGen::Lto9,
+                source: GenerationSource::Operator,
+            }),
+        )
+        .unwrap();
+}
+
+fn plr2i_id(f: &Plr2a2aFixture) -> String {
+    f.state
+        .catalog()
+        .list_tape_files(&UUID)
+        .unwrap()
+        .into_iter()
+        .find_map(|file| file.object_id)
+        .unwrap()
+}
+
+fn plr2i_instance(f: &Plr2a2aFixture, uuid: [u8; 16], status: &str, verdict: i32) {
+    let conn = rusqlite::Connection::open(&f.state.paths().sqlite_path).unwrap();
+    conn.execute(
+        "insert into object_instances(object_id, tape_uuid, tape_file_number, status)
+         values(?1, ?2, X'0000000000000002', ?3)",
+        rusqlite::params![plr2i_id(f), uuid, status],
+    )
+    .unwrap();
+    if uuid != UUID {
+        let updated = conn
+            .execute(
+                "update tapes set last_verified_at_utc=?2, last_verification_state=?3
+             where tape_uuid=?1",
+                rusqlite::params![uuid, PLR2I_TIME, verdict],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+    }
+}
+
+fn plr2i_fence(f: &Plr2a2aFixture) {
+    use remanence_state::library_log as lib;
+    let rt = f.state.library_runtime();
+    rt.append(|a, v| {
+        a.fence_raised(
+            lib::FenceRaised {
+                kind: lib::FenceKind::Write,
+                scope: lib::FenceScope::Tape(rt.tape_state(PLR2I_COPY).unwrap().tape),
+                cause: lib::FenceCause::TransferError,
+                evidence: None,
+                at: None,
+                operation: None,
+                detail: lib::Bounded(vec![]),
+            },
+            AuditActor::System,
+            SourceLayer::Layer4,
+            v,
+        )
+    })
+    .unwrap();
+}
+
+/// Leave only the other tape's projection behind its native prefix.
+fn plr2i_lag(f: &Plr2a2aFixture) {
+    use remanence_state::authority::TapeAuthorityView;
+    let authority = remanence_state::TapeAuthority::open(
+        f.state.paths().journal_dir.join("tapes"),
+        PLR2I_COPY,
+        &f.state.paths().sqlite_path,
+    )
+    .unwrap();
+    let mut lease = authority.acquire_exclusive().unwrap();
+    lease
+        .publish_initialized(
+            BLOCK,
+            None,
+            remanence_parity::CommitCursor {
+                partition: 0,
+                lba: 2,
+            },
+        )
+        .unwrap();
+    let rt = f.state.library_runtime();
+    rt.refresh_native(&lease.freeze().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&f.state.paths().sqlite_path).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER fail_copy BEFORE INSERT ON tape_projection_sources
+         WHEN NEW.tape_uuid = X'{}' BEGIN SELECT RAISE(ABORT, 'lagging copy'); END;",
+        uuid::Uuid::from_bytes(PLR2I_COPY).simple()
+    ))
+    .unwrap();
+    rt.catch_up().unwrap();
+    assert!(rt
+        .projection_lag(PLR2I_COPY)
+        .unwrap()
+        .contains("lagging copy"));
+}
+
+/// Retain only the projected prefix after a verdict refers to a later group.
+fn plr2i_contradiction(mut f: Plr2a2aFixture) -> Plr2a2aFixture {
+    use remanence_state::{authority::TapeAuthorityView, library_log as lib};
+    let paths = f.state.paths().clone();
+    let config = f.state.config().clone();
+    let tapes = paths.journal_dir.join("tapes");
+    let native = tapes.join(format!(
+        "{}.remtape",
+        uuid::Uuid::from_bytes(PLR2I_COPY).simple()
+    ));
+    let retained = {
+        let authority =
+            remanence_state::TapeAuthority::open(tapes, PLR2I_COPY, &paths.sqlite_path).unwrap();
+        let mut lease = authority.acquire_exclusive().unwrap();
+        lease
+            .publish_initialized(
+                BLOCK,
+                None,
+                remanence_parity::CommitCursor {
+                    partition: 0,
+                    lba: 2,
+                },
+            )
+            .unwrap();
+        let rt = f.state.library_runtime();
+        rt.refresh_native(&lease.freeze().unwrap()).unwrap();
+        rt.catch_up().unwrap();
+        let retained = std::fs::read(&native).unwrap();
+        lease
+            .open_session(
+                [0xad; 16],
+                "2026-11-23T00:00:00Z".into(),
+                remanence_state::tape_log::SessionDrive {
+                    serial: SERIAL.into(),
+                    vendor: None,
+                    product: None,
+                    endpoint: lib::DriveKey::Standalone(lib::Standalone {
+                        drive_serial: SERIAL.into(),
+                    }),
+                    drive_uuid: None,
+                },
+            )
+            .unwrap();
+        let later = lease.freeze().unwrap();
+        rt.refresh_native(&later).unwrap();
+        let at = rt.native_reference(&later).unwrap();
+        rt.append(|a, v| {
+            a.verification_verdict(
+                lib::VerificationVerdict {
+                    tape: at.tape,
+                    at: Some(at),
+                    outcome: lib::VerificationOutcome::VerifiedComplete,
+                    operation: [0x61; 16],
+                    damaged: lib::Bounded(vec![]),
+                    unprotected: None,
+                    modes: 1,
+                    edition_digest: None,
+                    progress: None,
+                },
+                AuditActor::System,
+                SourceLayer::Layer4,
+                v,
+            )
+        })
+        .unwrap();
+        retained
+    };
+    drop(f.state);
+    std::fs::write(&native, retained).unwrap();
+    f.state = StateHandle::open_with_config(paths, config).unwrap();
+    let rt = f.state.library_runtime();
+    for fence in f
+        .state
+        .catalog()
+        .tape_io_matching_fences(Some(&PLR2I_COPY), None, None)
+        .unwrap()
+    {
+        let n = fence
+            .quarantine_id
+            .strip_prefix("library:")
+            .unwrap()
+            .parse()
+            .unwrap();
+        rt.append(|a, v| {
+            a.fence_released(
+                lib::FenceReleased {
+                    fence: n,
+                    evidence: "isolate copy contradiction".into(),
+                    forced: false,
+                    detail: lib::Bounded(vec![]),
+                },
+                AuditActor::System,
+                SourceLayer::Layer4,
+                v,
+            )
+        })
+        .unwrap();
+    }
+    assert!(rt.contradicted(PLR2I_COPY));
+    f
+}
+
+/// Inspect through the service, keeping its no-write and native-byte assertions.
+fn plr2i_stretch_file(f: &mut Plr2a2aFixture) -> crate::pb::TornTailStretchFile {
+    let i = plr2a2a_call(f, false).unwrap().inspection.unwrap();
+    plr2i_assert_wire(&i);
+    i.stretch.unwrap().files.remove(0)
+}
+
+fn plr2i_catalogue_file(kind: &str, id: Option<&str>) -> crate::pb::TornTailStretchFile {
+    let mut f = plr2a2a_fixture("open");
+    let conn = rusqlite::Connection::open(&f.state.paths().sqlite_path).unwrap();
+    assert_eq!(
+        conn.execute(
+            "update tape_files set kind=?1, object_id=?2 where object_id=?3",
+            rusqlite::params![kind, id, plr2i_id(&f)]
+        )
+        .unwrap(),
+        1
+    );
+    let i = plr2a2a_call(&mut f, false).unwrap().inspection.unwrap();
+    let mut files = i.stretch.unwrap().files;
+    assert_eq!(files.len(), 1);
+    files.remove(0)
+}
+
+fn plr2i_condition(
+    file: &crate::pb::TornTailStretchFile,
+    expected: crate::pb::TornTailCondition,
+    tape: Option<&str>,
+    time: Option<&str>,
+) {
+    assert_eq!(file.condition, expected as i32, "{file:?}");
+    assert_eq!(file.copy_tape.as_deref(), tape);
+    assert_eq!(file.copy_verified_at.as_deref(), time);
+}
+
+#[test]
+fn plr2i_r1_parity() {
+    for kind in ["parity_sidecar", "parity_map"] {
+        let file = plr2i_catalogue_file(kind, None);
+        assert_eq!(file.name, format!("{kind} file 1"));
+        plr2i_condition(&file, crate::pb::TornTailCondition::Parity, None, None);
+    }
+}
+
+#[test]
+fn plr2i_r2_terminal_file() {
+    let file = plr2i_catalogue_file("tape_index_replica", None);
+    assert_eq!(file.name, "tape_index_replica file 1");
+    plr2i_condition(&file, crate::pb::TornTailCondition::NotCovered, None, None);
+}
+
+/// Each rejection case starts with a qualifying second tape and varies one fact.
+fn plr2i_with_copy(status: &str, verdict: i32) -> Plr2a2aFixture {
+    let mut f = plr2a2a_fixture("open");
+    plr2i_provision(&mut f, PLR2I_COPY, "COPY");
+    plr2i_instance(&f, PLR2I_COPY, status, verdict);
+    f
+}
+fn plr2i_statement(f: &mut Plr2a2aFixture) {
+    let file = plr2i_stretch_file(f);
+    assert_eq!(file.name, format!("object {}", plr2i_id(f)));
+    plr2i_condition(
+        &file,
+        crate::pb::TornTailCondition::StatementNeeded,
+        None,
+        None,
+    );
+}
+
+#[test]
+fn plr2i_r3_complete_copy() {
+    let mut f = plr2i_with_copy("committed", 2);
+    plr2i_condition(
+        &plr2i_stretch_file(&mut f),
+        crate::pb::TornTailCondition::CopyElsewhere,
+        Some("COPY"),
+        Some(PLR2I_TIME),
+    );
+}
+
+#[test]
+fn plr2i_r3b_degraded_copy() {
+    let mut f = plr2i_with_copy("committed", 3);
+    plr2i_condition(
+        &plr2i_stretch_file(&mut f),
+        crate::pb::TornTailCondition::CopyElsewhere,
+        Some("COPY"),
+        None,
+    );
+}
+
+#[test]
+fn plr2i_r4_only_object() {
+    plr2i_statement(&mut plr2a2a_fixture("open"));
+    plr2i_condition(
+        &plr2i_catalogue_file("object", None),
+        crate::pb::TornTailCondition::StatementNeeded,
+        None,
+        None,
+    );
+}
+
+#[test]
+fn plr2i_r5_same_tape() {
+    let mut f = plr2a2a_fixture("open");
+    plr2i_instance(&f, UUID, "committed", 2);
+    assert_eq!(
+        f.state
+            .catalog()
+            .find_native_object_instances(&plr2i_id(&f))
+            .unwrap()
+            .len(),
+        2
+    );
+    plr2i_statement(&mut f);
+}
+
+#[test]
+fn plr2i_r6_missing_copy() {
+    plr2i_statement(&mut plr2i_with_copy("missing", 2));
+}
+
+#[test]
+fn plr2i_r7_retired_copy() {
+    let mut f = plr2i_with_copy("committed", 2);
+    f.state
+        .retire_tape(remanence_state::RetireTapeInput {
+            tape_uuid: PLR2I_COPY,
+            reason: "retire copy".into(),
+        })
+        .unwrap();
+    assert!(
+        f.state
+            .library_runtime()
+            .tape_state(PLR2I_COPY)
+            .unwrap()
+            .retired
+    );
+    plr2i_statement(&mut f);
+    let rows = f
+        .state
+        .catalog()
+        .find_native_object_instances(&plr2i_id(&f))
+        .unwrap();
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.tape_uuid == PLR2I_COPY)
+            .unwrap()
+            .status,
+        "missing"
+    );
+}
+
+#[test]
+fn plr2i_r8_fenced_copy() {
+    let mut f = plr2i_with_copy("committed", 2);
+    plr2i_fence(&f);
+    assert!(!f
+        .state
+        .catalog()
+        .tape_io_matching_fences(Some(&PLR2I_COPY), None, None)
+        .unwrap()
+        .is_empty());
+    plr2i_statement(&mut f);
+}
+
+#[test]
+fn plr2i_r9_catalogue_order() {
+    let mut f = plr2i_with_copy("committed", 2);
+    let first = [0x31; 16];
+    plr2i_provision(&mut f, first, "FIRST");
+    plr2i_instance(&f, first, "committed", 3);
+    plr2i_condition(
+        &plr2i_stretch_file(&mut f),
+        crate::pb::TornTailCondition::CopyElsewhere,
+        Some("FIRST"),
+        None,
+    );
+}
+
+#[test]
+fn plr2i_r10_recovery_required() {
+    plr2i_statement(&mut plr2i_with_copy("committed", 4));
+}
+#[test]
+fn plr2i_r11_contradiction_after_release() {
+    let mut f = plr2a2a_fixture("open");
+    plr2i_provision(&mut f, PLR2I_COPY, "COPY");
+    f = plr2i_contradiction(f);
+    plr2i_instance(&f, PLR2I_COPY, "committed", 2);
+    plr2i_statement(&mut f);
+    assert!(f.state.library_runtime().contradicted(PLR2I_COPY));
+    assert!(f
+        .state
+        .library_runtime()
+        .projection_lag(PLR2I_COPY)
+        .is_none());
+    assert!(f
+        .state
+        .catalog()
+        .tape_io_matching_fences(Some(&PLR2I_COPY), None, None)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn plr2i_r12_lagging_copy() {
+    let mut f = plr2a2a_fixture("open");
+    plr2i_provision(&mut f, PLR2I_COPY, "COPY");
+    plr2i_lag(&f);
+    plr2i_instance(&f, PLR2I_COPY, "committed", 2);
+    plr2i_statement(&mut f);
+    assert!(f
+        .state
+        .library_runtime()
+        .projection_lag(PLR2I_COPY)
+        .unwrap()
+        .contains("lagging copy"));
+}
+
+#[test]
+fn plr2i_s3_exact_catalogue_identity() {
+    let file = plr2i_catalogue_file("object", Some("left\nmiddle\u{2028}right"));
+    assert_eq!(file.name, "object left\nmiddle\u{2028}right");
+    plr2i_condition(
+        &file,
+        crate::pb::TornTailCondition::StatementNeeded,
+        None,
+        None,
+    );
 }

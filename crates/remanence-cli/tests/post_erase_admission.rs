@@ -991,6 +991,19 @@ fn plr2a2b_u5_named_file_inspection() {
     assert_eq!(value["ok"], false);
     assert_eq!(value["status"], "inspection_only");
     assert_eq!(value["result"]["inspection"]["site"], "inspection");
+    let inspection = &value["result"]["inspection"];
+    assert_eq!(inspection.as_object().unwrap().len(), 14);
+    assert_eq!(value["result"]["mark_measured"], false, "{value}");
+    assert_eq!(inspection["shape"], "nothing_readable");
+    assert_eq!(inspection["path"], "repair");
+    assert_eq!(
+        inspection["stretch"],
+        serde_json::json!({
+            "first_position":f.c-2,"position_count":2,"files":[{
+                "name":"parity_sidecar file 16","condition":"parity","copy_tape":null,"copy_verified_at":null
+            }]
+        })
+    );
     println!(
         "U5 inspection site={}",
         value["result"]["inspection"]["site"]

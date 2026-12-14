@@ -59,6 +59,8 @@ struct PlacedFile {
     mark: u64,
     number: u64,
     name: String,
+    kind: String,
+    object_id: Option<String>,
 }
 
 impl InspectionStretch {
@@ -105,6 +107,8 @@ impl InspectionStretch {
                     mark,
                     number: file.tape_file_number,
                     name,
+                    kind: file.kind.clone(),
+                    object_id: file.object_id.clone(),
                 });
             }
             if placed.last().and_then(|f| f.mark.checked_add(1)) != Some(c) {
@@ -122,18 +126,83 @@ impl InspectionStretch {
     }
 
     /// Only data blocks intersecting the stretch name a file, never its mark alone.
-    fn wire(&self, files: &[PlacedFile]) -> crate::pb::TornTailStretch {
-        crate::pb::TornTailStretch {
+    fn wire(
+        &self,
+        files: &[PlacedFile],
+        index: &remanence_state::CatalogIndex,
+        library: &remanence_state::library_runtime::LibraryRuntime,
+        tape_uuid: [u8; 16],
+    ) -> Result<crate::pb::TornTailStretch, tonic::Status> {
+        Ok(crate::pb::TornTailStretch {
             first_position: self.first,
             position_count: Some(self.count),
             files: files
                 .iter()
                 .filter(|f| f.start < f.mark && f.mark > self.first.unwrap_or(0))
-                .map(|f| crate::pb::TornTailStretchFile {
-                    name: inspection_line(&f.name),
-                })
-                .collect(),
+                .map(|f| f.stretch_file(index, library, tape_uuid))
+                .collect::<Result<_, _>>()
+                .map_err(crate::status_from_state_error)?,
+        })
+    }
+}
+
+impl PlacedFile {
+    /// A copy must be independently readable. Keep catalogue order when several qualify.
+    fn stretch_file(
+        &self,
+        index: &remanence_state::CatalogIndex,
+        library: &remanence_state::library_runtime::LibraryRuntime,
+        tape_uuid: [u8; 16],
+    ) -> Result<crate::pb::TornTailStretchFile, remanence_state::StateError> {
+        use crate::pb::{
+            TapeIndexVerificationState as Verification, TornTailCondition as Condition,
+        };
+        let condition = match self.kind.as_str() {
+            "parity_sidecar" | "parity_map" => Condition::Parity,
+            "object" => Condition::StatementNeeded,
+            _ => Condition::NotCovered,
+        };
+        let mut file = crate::pb::TornTailStretchFile {
+            name: self.name.clone(),
+            condition: condition as i32,
+            copy_tape: None,
+            copy_verified_at: None,
+        };
+        let (Condition::StatementNeeded, Some(id)) = (condition, &self.object_id) else {
+            return Ok(file);
+        };
+        for instance in index.find_native_object_instances(id)? {
+            let Ok(uuid) = <[u8; 16]>::try_from(instance.tape_uuid) else {
+                continue;
+            };
+            if uuid == tape_uuid
+                || instance.status != "committed"
+                || library.tape_state(uuid).is_none_or(|s| s.retired)
+                || !index
+                    .tape_io_matching_fences(Some(&uuid), None, None)?
+                    .is_empty()
+                || library.contradicted(uuid)
+                || library.projection_lag(uuid).is_some()
+            {
+                continue;
+            }
+            let tape = index.get_tape(&uuid)?;
+            let verdict = tape.as_ref().and_then(|t| t.last_verification_state);
+            if verdict == Some(Verification::RecoveryRequired as i32) {
+                continue;
+            }
+            file.condition = Condition::CopyElsewhere as i32;
+            file.copy_tape = Some(
+                tape.as_ref()
+                    .and_then(|t| t.voltag.clone())
+                    .unwrap_or_else(|| uuid::Uuid::from_bytes(uuid).to_string()),
+            );
+            if verdict == Some(Verification::VerifiedComplete as i32) {
+                file.copy_verified_at = tape.and_then(|t| t.last_verified_at_utc);
+            }
+            break;
         }
+        Ok(file)
     }
 }
 
@@ -217,7 +286,17 @@ fn inspect_saved_stretch(
     Ok(())
 }
 
-/// Rule 1 keeps one READ and at most one SPACE; None hands off to existing admission.
+/// Only a physical end of data requires checking consumption of a crash acknowledgement.
+enum BoundaryRead {
+    EndOfData,
+    CrossedFilemark,
+    Inspected(
+        Box<crate::append_admission::TornTailEvidence>,
+        crate::pb::TornTailShape,
+    ),
+}
+
+/// Rule 1 keeps one READ and at most one SPACE, leaving complete files to admission.
 fn inspect_torn_end(
     drive: &mut DriveHandle,
     uuid: &[u8; 16],
@@ -225,13 +304,7 @@ fn inspect_torn_end(
     cursor: remanence_library::TapePosition,
     snapshot: &remanence_state::tape_log::authority::AuthoritySnapshot,
     stretch: &InspectionStretch,
-) -> Result<
-    Option<(
-        crate::append_admission::TornTailEvidence,
-        crate::pb::TornTailShape,
-    )>,
-    tonic::Status,
-> {
+) -> Result<BoundaryRead, tonic::Status> {
     use crate::append_admission::{TornTailEvidence, TornTailIdentity, TornTailSite};
     use crate::pb::TornTailShape;
     use remanence_library::{SpaceKind, TapeIoErrorKind};
@@ -242,7 +315,21 @@ fn inspect_torn_end(
         inspection_locate(drive, cursor.partition, c)?;
     }
     let mut bytes = vec![0; size as usize];
+    let summary = snapshot.tape_summary();
+    let interrupted_closeout = summary.open_session.is_none()
+        && summary.last_session_end.as_ref().is_some_and(|end| {
+            end.cursor.partition == cursor.partition
+                && end.cursor.lba == c
+                && end.tail_file_count == 0
+        })
+        && summary.closeout_due();
     let (moved, whole, read) = match drive.read_block(&mut bytes) {
+        Err(e) if e.is_physical_eod() => return Ok(BoundaryRead::EndOfData),
+        _ if interrupted_closeout => {
+            return Err(tonic::Status::failed_precondition(format!(
+                "TornTailInterruptedCloseout: the session ended at LBA {c} and its closeout sidecar was cut; this build cannot repair it. Copy the tape's files elsewhere with rem tape restore --scan (on a drive outside a library), or wait for a build that can repair it."
+            )));
+        }
         Ok(n) if n == size as usize => {
             let read = drive
                 .last_command_outcome()
@@ -252,8 +339,8 @@ fn inspect_torn_end(
             (n, true, read)
         }
         Ok(n) => return Err(unclassified("READ", c, format!("a block of {n} bytes"))),
-        Err(e) if e.is_physical_eod() || matches!(e.kind, TapeIoErrorKind::FilemarkEncountered) => {
-            return Ok(None)
+        Err(e) if matches!(e.kind, TapeIoErrorKind::FilemarkEncountered) => {
+            return Ok(BoundaryRead::CrossedFilemark)
         }
         Err(e) => {
             let read = e.completion_evidence();
@@ -282,7 +369,6 @@ fn inspect_torn_end(
     );
     record.cursor = Some(cursor);
     record.failing_lba = c;
-    let summary = snapshot.tape_summary();
     let named = summary.open_session.is_none()
         && summary
             .last_session_end
@@ -294,10 +380,14 @@ fn inspect_torn_end(
         TornTailSite::EndedEod
     });
     if moved == 0 {
-        return Ok(Some((record, TornTailShape::NothingReadable)));
+        return Ok(BoundaryRead::Inspected(
+            Box::new(record),
+            TornTailShape::NothingReadable,
+        ));
     }
     record.head.observe_open(uuid, size);
-    if record.head.kind == Some(TapeFileKind::ParitySidecar) {
+    let sidecar = record.head.kind == Some(TapeFileKind::ParitySidecar);
+    if sidecar && !(summary.open_session.is_some() && summary.closeout_due()) {
         return Err(tonic::Status::failed_precondition(
             "TornTailForeignHead: parity sidecar at the committed boundary",
         ));
@@ -328,8 +418,13 @@ fn inspect_torn_end(
     if !whole {
         inspection_locate(drive, cursor.partition, c)?;
     }
+    let shape = if sidecar {
+        TornTailShape::CloseoutSidecar
+    } else {
+        TornTailShape::TornFile
+    };
     match drive.space(1, SpaceKind::Filemarks) {
-        Ok(s) if s.units_traversed == 1 => Ok(None),
+        Ok(s) if s.units_traversed == 1 => Ok(BoundaryRead::CrossedFilemark),
         Ok(s)
             if s.stopped_at_boundary
                 && s.units_traversed == 0
@@ -340,9 +435,11 @@ fn inspect_torn_end(
                             .is_some_and(|s| (s.key, s.asc, s.ascq) == (8, 0, 5))
                 }) =>
         {
-            Ok(Some((record, TornTailShape::TornFile)))
+            Ok(BoundaryRead::Inspected(Box::new(record), shape))
         }
-        Err(e) if e.is_end_of_data_not_found(0x11) => Ok(Some((record, TornTailShape::TornFile))),
+        Err(e) if e.is_end_of_data_not_found(0x11) => {
+            Ok(BoundaryRead::Inspected(Box::new(record), shape))
+        }
         Ok(s) => {
             let answer = drive
                 .last_command_outcome()
@@ -554,7 +651,7 @@ pub(crate) fn supersede_mounted_tail(
         })
         .map(|last| InspectionStretch::new(index, &tape_uuid, last.cursor.lba, size));
     let inspected = if let Some(stretch) = &stretch {
-        inspect_torn_end(
+        match inspect_torn_end(
             drive,
             &tape_uuid,
             size,
@@ -567,7 +664,42 @@ pub(crate) fn supersede_mounted_tail(
             },
             &snapshot,
             stretch,
-        )?
+        )? {
+            BoundaryRead::Inspected(record, shape) => Some((*record, shape)),
+            BoundaryRead::CrossedFilemark => None,
+            BoundaryRead::EndOfData => {
+                // Replay validates a citation against the unique acknowledgement for this key.
+                let (session_id, consumed) = if let Some(open) = &summary.open_session {
+                    (open.session_id, false)
+                } else {
+                    let end = summary
+                        .last_session_end
+                        .as_ref()
+                        .expect("session at committed boundary");
+                    (
+                        end.session_id,
+                        end.crash_ack_audit_sequence.is_some()
+                            || end.proved_eod == Some(end.cursor.lba),
+                    )
+                };
+                let ack = library
+                    .supersede_for_session(
+                        lib::TapeRef {
+                            uuid: tape_uuid,
+                            incarnation: snapshot.log_reference().1,
+                        },
+                        session_id,
+                    )
+                    .map_err(|error| failure(error.to_string()))?;
+                if let Some(ack) = ack.filter(|_| !consumed) {
+                    return Err(failure(format!(
+                        "TornTailAcknowledged: session acknowledged at tape-log sequence {}",
+                        ack.at.sequence
+                    )));
+                }
+                None
+            }
+        }
     } else {
         None
     };
@@ -667,7 +799,7 @@ pub(crate) fn supersede_mounted_tail(
                     .join(", ");
                 return Err(failure(format!("TornTailNearBootstrap: the committed boundary at LBA {} is within the tape's first {} positions, where a repair would rewrite the tape's label; files there: {names}. Copy them elsewhere and retire the tape.", cursor.lba, stretch.count)));
             }
-            Some(stretch.wire(files))
+            Some(stretch.wire(files, index, library, tape_uuid)?)
         } else {
             None
         };

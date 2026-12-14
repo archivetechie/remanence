@@ -21225,7 +21225,10 @@ async fn plr2a2a_daemon_request(
             assert_eq!(
                 inspection.stretch.as_ref().unwrap().files,
                 vec![pb::TornTailStretchFile {
-                    name: format!("object {id}")
+                    name: format!("object {id}"),
+                    condition: crate::pb::TornTailCondition::StatementNeeded as i32,
+                    copy_tape: None,
+                    copy_verified_at: None,
                 }]
             );
         }

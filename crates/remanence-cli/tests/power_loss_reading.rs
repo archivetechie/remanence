@@ -1191,18 +1191,29 @@ fn measured_standalone_verification_initial_and_post_damage_refuse() {
 }
 
 /// An interrupted fourth put is reported as an inspection, never as a discard.
-fn plr2a2b_assert_inspection(output: &Output, expected_error: &str) -> serde_json::Value {
+fn plr2a2b_assert_inspection(output: &Output, expected_error: &str, c: u64) -> serde_json::Value {
     assert_eq!(output.code, ExitCode::from(1), "{output:?}");
     let value = envelope(output);
     assert_eq!(value["ok"], false);
     assert_eq!(value["status"], "inspection_only");
     assert_eq!(value["error"], expected_error);
-    assert_eq!(value["result"]["mark_measured"], false);
+    let inspection = &value["result"]["inspection"];
+    assert_eq!(value["result"]["mark_measured"], true, "{value}");
+    assert_eq!(inspection["shape"], "torn_file");
+    assert_eq!(inspection["path"], "repair");
+    assert_eq!(
+        inspection["stretch"],
+        serde_json::json!({
+            "first_position":c-2,"position_count":2,"files":[{
+                "name":"parity_sidecar file 6","condition":"parity","copy_tape":null,"copy_verified_at":null
+            }]
+        })
+    );
     assert_eq!(
         value["result"]["inspection"]["named_files"],
         serde_json::json!([])
     );
-    assert_eq!(value["result"]["inspection"].as_object().unwrap().len(), 11);
+    assert_eq!(value["result"]["inspection"].as_object().unwrap().len(), 14);
     assert!(!output.out.contains("discarded_object_ids"));
     assert!(!output.err.contains("discarded_object_ids"));
     no_write(output);
@@ -1221,10 +1232,37 @@ fn plr2a2b_u1_json_inspection() {
     let value = plr2a2b_assert_inspection(
         &output,
         "inspection only: this build cannot discard this tail; this command changed nothing on the tape",
+        f.fourth_start,
     );
     let site = value["result"]["inspection"]["site"].as_str().unwrap();
     println!("U1 inspection site={site}");
     assert_eq!(site, "inspection", "{value}");
+
+    // S3 uses the same catalogue identity as the service wire test.
+    let world = f.reset_measured(true);
+    let cfg = remanence_state::load_config(config(&f.root)).unwrap();
+    let conn = rusqlite::Connection::open(cfg.index.sqlite_path).unwrap();
+    let updated = conn
+        .execute(
+            "update tape_files set kind='object', object_id=?1
+         where tape_file_number=X'0000000000000006'",
+            ["left\nmiddle\u{2028}right"],
+        )
+        .unwrap();
+    assert_eq!(updated, 1);
+    drop(conn);
+    let output = command(
+        &f.root,
+        &world,
+        &["tape", "supersede-tail", "--acknowledge-tape", TAPE],
+    );
+    let value = envelope(&output);
+    assert_eq!(
+        value["result"]["inspection"]["stretch"]["files"][0]["name"],
+        "object left\nmiddle\u{2028}right",
+        "{value}"
+    );
+    no_write(&output);
 }
 
 #[test]
@@ -1246,6 +1284,7 @@ fn plr2a2b_u2_json_inspection_refuses_confirmation() {
     plr2a2b_assert_inspection(
         &output,
         "SupersedeInspectionOnly: --confirm-supersede cannot discard a torn tail in this build",
+        f.fourth_start,
     );
 }
 
@@ -1279,11 +1318,28 @@ fn plr2a2b_u3_human_inspection() {
         output.out.lines().next().unwrap(),
         format!("Tape {uuid}: inspection only; this command wrote nothing to the tape and discarded nothing.")
     );
-    assert_eq!(
-        output.out.lines().last().unwrap(),
-        "Whether a filemark or end-of-data mark follows the boundary was not measured."
-    );
-    assert_eq!(output.out.lines().count(), 8);
+    let c = f.fourth_start;
+    let lines = output.out.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 13, "{}", output.out);
+    let object = lines[5]
+        .strip_prefix("Head observed: object ")
+        .unwrap()
+        .strip_suffix('.')
+        .unwrap();
+    assert!(uuid::Uuid::parse_str(object).is_ok());
+    assert_eq!(output.out,format!("Tape {uuid}: inspection only; this command wrote nothing to the tape and discarded nothing.
+Site: inspection.
+Committed boundary: partition 0, block {c}.
+Read at the boundary: one READ at block {c} read a whole block; sense none.
+That READ: bytes accounted 262144; bytes the host reported transferred 262144.
+Head observed: object {object}.
+Files the tape log names after the boundary (from the log, not read from the tape): none.
+Shape: a torn file at the boundary.
+Saved stretch before the boundary: 2 positions from block {}, all read back.
+Files with data in the stretch:
+  parity_sidecar file 6: parity data; needs no other copy.
+Path a repair would take: repair.
+After that block, one SPACE over one filemark crossed none: the file at the boundary has no closing filemark.\n",c-2));
     assert!(output.out.ends_with('\n'));
     assert_eq!(
         output.err.lines().last().unwrap(),
@@ -1333,5 +1389,6 @@ fn plr2a2b_u2b_json_inspection_refuses_empty_confirmation() {
     plr2a2b_assert_inspection(
         &output,
         "SupersedeInspectionOnly: --confirm-supersede cannot discard a torn tail in this build",
+        f.fourth_start,
     );
 }

@@ -489,4 +489,184 @@ Whether a filemark or end-of-data mark follows the boundary was not measured.\n"
         );
         assert_eq!(err, "Tail to discard: object-id\n");
     }
+
+    /// Assert the complete output including newlines, unknowns, and both copy verdicts.
+    #[test]
+    fn plr2i_s1_rendered_inspections() {
+        use crate::torn_tail_inspection::{inspection_json, render};
+        use pb::{SupersedePath as Path, TornTailCondition as Condition, TornTailShape as Shape};
+        let mut i = inspection_preview().inspection.unwrap();
+        let show = |i: &pb::TornTailInspection| render("TEST", &inspection_json(i));
+        let legacy = inspection_json(&i);
+        assert_eq!(legacy["shape"], "unspecified");
+        assert_eq!(legacy["path"], "unspecified");
+        assert!(legacy["stretch"].is_null());
+        assert_eq!(show(&i),"Tape TEST: inspection only; this command wrote nothing to the tape and discarded nothing.\n\
+Site: open-scan.\n\
+Committed boundary: partition 2, block 100.\n\
+Suffix read: started at block 100; READ failed at block 102; blocks read successfully from the start: 2; sense 03/14/00.\n\
+Failed READ: bytes accounted 524288; bytes the host reported transferred unknown.\n\
+Head observed: object header.\n\
+Files the tape log names after the boundary (from the log, not read from the tape): none.\n\
+Whether a filemark or end-of-data mark follows the boundary was not measured.\n");
+        i.site = "inspection".into();
+        i.failing_lba = 100;
+        i.path = Path::Repair as i32;
+        i.stretch = Some(pb::TornTailStretch {
+            first_position: Some(80),
+            position_count: Some(20),
+            files: [
+                ("parity_map file 1", Condition::Parity, None, None),
+                (
+                    "object saved",
+                    Condition::CopyElsewhere,
+                    Some("copy\r\u{2028}A"),
+                    Some("time\t\u{2029}Z"),
+                ),
+                ("object other", Condition::CopyElsewhere, Some("B"), None),
+                ("object unnamed", Condition::CopyElsewhere, None, None),
+                (
+                    "object left\nmiddle\u{2028}right",
+                    Condition::StatementNeeded,
+                    None,
+                    None,
+                ),
+                (
+                    "tape_index_replica file 6",
+                    Condition::NotCovered,
+                    None,
+                    None,
+                ),
+            ]
+            .into_iter()
+            .map(|(name, condition, tape, time)| pb::TornTailStretchFile {
+                name: name.into(),
+                condition: condition as i32,
+                copy_tape: tape.map(str::to_owned),
+                copy_verified_at: time.map(str::to_owned),
+            })
+            .collect(),
+        });
+        let value = inspection_json(&i);
+        let files = &value["stretch"]["files"];
+        assert_eq!(files[1]["copy_tape"], "copy\r\u{2028}A");
+        assert_eq!(files[1]["copy_verified_at"], "time\t\u{2029}Z");
+        assert_eq!(files[4]["name"], "object left\nmiddle\u{2028}right");
+        assert_eq!(
+            files[3],
+            serde_json::json!({"name":"object unnamed","condition":"copy_elsewhere","copy_tape":null,"copy_verified_at":null})
+        );
+        let measured="After that block, one SPACE over one filemark crossed none: the file at the boundary has no closing filemark.";
+        let unmeasured =
+            "Whether a filemark or end-of-data mark follows the boundary was not measured.";
+        for (shape, key, blocks, bytes, head, read, description, last) in [
+            (
+                Shape::TornFile,
+                "torn_file",
+                1,
+                262144,
+                "object lost",
+                "read a whole block",
+                "a torn file at the boundary",
+                measured,
+            ),
+            (
+                Shape::TornFile,
+                "torn_file",
+                0,
+                91484,
+                "unrecognised",
+                "moved part of a block",
+                "a torn file at the boundary",
+                measured,
+            ),
+            (
+                Shape::CloseoutSidecar,
+                "closeout_sidecar",
+                1,
+                262144,
+                "parity-sidecar",
+                "read a whole block",
+                "an interrupted parity closeout sidecar at the boundary",
+                measured,
+            ),
+            (
+                Shape::NothingReadable,
+                "nothing_readable",
+                0,
+                0,
+                "unknown",
+                "read nothing",
+                "nothing readable at the boundary",
+                unmeasured,
+            ),
+        ] {
+            i.shape = shape as i32;
+            i.blocks_read = blocks;
+            i.accounted_bytes = Some(bytes);
+            i.host_bytes = Some(bytes);
+            i.head = head.into();
+            i.read_sense = if blocks == 1 {
+                String::new()
+            } else {
+                "03/11/00".into()
+            };
+            let sense = if blocks == 1 { "none" } else { "03/11/00" };
+            assert_eq!(inspection_json(&i)["shape"], key);
+            assert_eq!(show(&i),format!("Tape TEST: inspection only; this command wrote nothing to the tape and discarded nothing.
+Site: inspection.
+Committed boundary: partition 2, block 100.
+Read at the boundary: one READ at block 100 {read}; sense {sense}.
+That READ: bytes accounted {bytes}; bytes the host reported transferred {bytes}.
+Head observed: {head}.
+Files the tape log names after the boundary (from the log, not read from the tape): none.
+Shape: {description}.
+Saved stretch before the boundary: 20 positions from block 80, all read back.
+Files with data in the stretch:
+  parity_map file 1: parity data; needs no other copy.
+  object saved: another copy on tape copy??A, latest verification complete at time??Z.
+  object other: another copy on tape B, latest verification not recorded as complete.
+  object unnamed: another copy on tape unknown, latest verification not recorded as complete.
+  object left?middle?right: no copy on another tape that a repair may rely on; a repair would need your statement about it.
+  tape_index_replica file 6: not covered by a repair in this build.
+Path a repair would take: repair.
+{last}\n"));
+        }
+        i.shape = 99;
+        i.path = 99;
+        i.stretch = None;
+        i.accounted_bytes = None;
+        i.host_bytes = None;
+        let unknown = inspection_json(&i);
+        assert_eq!(unknown["shape"], "unknown");
+        assert_eq!(unknown["path"], "unknown");
+        let prefix="Tape TEST: inspection only; this command wrote nothing to the tape and discarded nothing.
+Site: inspection.
+Committed boundary: partition 2, block 100.
+Read at the boundary: one READ at block 100 read nothing; sense 03/11/00.
+That READ: bytes accounted unknown; bytes the host reported transferred unknown.
+Head observed: unknown.
+Files the tape log names after the boundary (from the log, not read from the tape): none.
+Shape: not classified.";
+        assert_eq!(show(&i),format!("{prefix}\nSaved stretch before the boundary: not reported.\nFiles with data in the stretch: not reported.\nPath a repair would take: not stated.\n{unmeasured}\n"));
+        i.path = Path::Completion as i32;
+        i.stretch = Some(pb::TornTailStretch::default());
+        let empty=format!("{prefix}\nSaved stretch before the boundary: unknown positions from block unknown, all read back.");
+        assert_eq!(show(&i),format!("{empty}\nFiles with data in the stretch: none.\nPath a repair would take: completion.\n{unmeasured}\n"));
+        i.path = Path::WholeEnd as i32;
+        i.stretch
+            .as_mut()
+            .unwrap()
+            .files
+            .push(pb::TornTailStretchFile {
+                name: "other".into(),
+                condition: 99,
+                ..Default::default()
+            });
+        assert_eq!(
+            inspection_json(&i)["stretch"]["files"][0]["condition"],
+            "unknown"
+        );
+        assert_eq!(show(&i),format!("{empty}\nFiles with data in the stretch:\n  other: condition not reported.\nPath a repair would take: whole end.\n{unmeasured}\n"));
+    }
 }

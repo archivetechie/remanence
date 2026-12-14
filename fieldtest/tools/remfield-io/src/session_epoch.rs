@@ -548,6 +548,24 @@ fn save_crash_preview(
             "host_bytes": inspection.host_bytes,
             "head": inspection.head,
             "named_files": inspection.named_files,
+            "shape": pb::TornTailShape::try_from(inspection.shape)
+                .map(|v| v.as_str_name().trim_start_matches("TORN_TAIL_SHAPE_").to_ascii_lowercase())
+                .unwrap_or_else(|_| "unknown".into()),
+            "stretch": inspection.stretch.as_ref().map(|stretch| json!({
+                "first_position": stretch.first_position,
+                "position_count": stretch.position_count,
+                "files": stretch.files.iter().map(|file| json!({
+                    "name": file.name,
+                    "condition": pb::TornTailCondition::try_from(file.condition)
+                        .map(|v| v.as_str_name().trim_start_matches("TORN_TAIL_CONDITION_").to_ascii_lowercase())
+                        .unwrap_or_else(|_| "unknown".into()),
+                    "copy_tape": file.copy_tape,
+                    "copy_verified_at": file.copy_verified_at,
+                })).collect::<Vec<_>>(),
+            })),
+            "path": pb::SupersedePath::try_from(inspection.path)
+                .map(|v| v.as_str_name().trim_start_matches("SUPERSEDE_PATH_").to_ascii_lowercase())
+                .unwrap_or_else(|_| "unknown".into()),
         });
         save(&evidence.join("crash-preview.json"), &value)?;
         return Err(AppError::new("InspectionOnly: supersede-tail inspected a torn tail at the committed boundary; closeout not attempted; evidence in crash-preview.json"));
@@ -1087,9 +1105,18 @@ mod tests {
         let preview = pb::SupersedeTailResponse {
             tape_log_sequence: 42,
             inspection: Some(pb::TornTailInspection {
-                shape: 0,
-                stretch: None,
-                path: 0,
+                shape: pb::TornTailShape::TornFile as i32,
+                stretch: Some(pb::TornTailStretch {
+                    first_position: Some(98),
+                    position_count: Some(2),
+                    files: vec![pb::TornTailStretchFile {
+                        name: "object saved".into(),
+                        condition: pb::TornTailCondition::CopyElsewhere as i32,
+                        copy_tape: Some("COPY".into()),
+                        copy_verified_at: None,
+                    }],
+                }),
+                path: pb::SupersedePath::Repair as i32,
                 site: "named-file".into(),
                 cursor_partition: 1,
                 cursor_lba: 100,
@@ -1116,6 +1143,11 @@ mod tests {
                     "file_start_lba": 100, "failing_lba": 102, "blocks_read": 2,
                     "read_sense": "03/14/00", "accounted_bytes": 0, "host_bytes": null,
                     "head": "matches object first", "named_files": ["object first"],
+                    "shape": "torn_file", "path": "repair",
+                    "stretch": {"first_position": 98, "position_count": 2, "files": [{
+                        "name": "object saved", "condition": "copy_elsewhere",
+                        "copy_tape": "COPY", "copy_verified_at": null
+                    }]},
                 }
             })
         );

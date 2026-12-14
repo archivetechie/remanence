@@ -800,38 +800,108 @@ eligible ordinary suffix. For an explicit device, add
 refused `put`. The CLI first requests a preview without sending confirmation,
 even when `--confirm-supersede` is supplied.
 
-For a torn tail recorded from a READ medium error, earlier authority, tape,
-fence, identity and media checks can refuse before inspection. Inside the
-torn-tail branch, the first applicable refusal begins `CompleteFileAfterCommit`,
-`TornTailGeometry`, `TornTailForeignHead`, `TornTailIneligible: <reason>`,
-`TornTailContradicted` or `TornTailAcknowledged`, in that order. If the initial
-response is an eligible inspection, human output prints eight lines on stdout
-with this form:
+Authority, tape, fence, identity and media checks can refuse the request before
+inspection. With a committed file and an open session or a session ending at
+the committed boundary, the drive first reads back the saved stretch before
+that boundary. It covers at least 256 positions and at least as many positions
+as there are blocks in 64 MiB, rounded up. Positions include filemarks. If the
+stretch would reach the tape label or its filemark, the drive skips that
+readback and a repairable result is refused with `TornTailNearBootstrap`.
+
+The inspection issues one READ at the boundary. After a whole or partial block
+it checks the head and can issue one SPACE for a closing filemark. A crossed
+filemark hands the suffix to ordinary admission. A physical end of data at the
+boundary also goes to admission unless an acknowledgement for this session
+remains unconsumed. A session ending consumes it by citing it or proving end
+of data at that boundary.
+
+For example, an inspection that finds a torn file can print the following
+lines on stdout.
 
 ```text
 Tape <tape>: inspection only; this command wrote nothing to the tape and discarded nothing.
-Site: <site>.
+Site: inspection.
 Committed boundary: partition <partition>, block <lba>.
-Suffix read: started at block <start>; READ failed at block <failure>; blocks read successfully from the start: <count>; sense <sense>.
-Failed READ: bytes accounted <accounted>; bytes the host reported transferred <host>.
+Read at the boundary: one READ at block <lba> read a whole block; sense <sense>.
+That READ: bytes accounted <accounted>; bytes the host reported transferred <host>.
 Head observed: <head>.
 Files the tape log names after the boundary (from the log, not read from the tape): <names>.
-Whether a filemark or end-of-data mark follows the boundary was not measured.
+Shape: a torn file at the boundary.
+Saved stretch before the boundary: <count> positions from block <first>, all read back.
+Files with data in the stretch:
+  object <id>: another copy on tape <label-or-uuid>, latest verification complete at <time>.
+Path a repair would take: repair.
+After that block, one SPACE over one filemark crossed none: the file at the boundary has no closing filemark.
 ```
 
-The site is `open-first-read`, `open-scan` or `named-file`, as described under
-[`rem put` (standalone)](#rem-put-standalone). For this initial inspection,
-without `--confirm-supersede`, stderr is `error: inspection only: this build cannot discard this tail; this command changed nothing on the tape`.
+The READ can also say `moved part of a block` or `read nothing`. Missing byte
+counts print as `unknown`, and an empty sense prints as `none`. An interrupted
+sidecar under an open session with parity closeout due prints
+`Shape: an interrupted parity closeout sidecar at the boundary.` and the same
+SPACE line. With `Shape: nothing readable at the boundary.` the inspection
+sends no SPACE and ends with
+`Whether a filemark or end-of-data mark follows the boundary was not measured.`
+
+The stretch lists only files with data blocks in it. A filemark alone does
+not put a file on the list. An empty list prints
+`Files with data in the stretch: none.` The per-file lines explain what a
+repair would need.
+
+- `parity data; needs no other copy` covers parity sidecars and maps.
+- `another copy on tape <label-or-uuid>` names the first eligible committed
+  copy in tape UUID and file-number order. The other tape must be known to
+  the library, active, unfenced, free of contradictions and projection lag,
+  and without a recovery-required verdict. Only a complete latest verification
+  supplies a time. Otherwise the line ends with
+  `latest verification not recorded as complete`.
+- `no copy on another tape that a repair may rely on; a repair would need your statement about it`
+  includes objects whose other copies fail those checks.
+- `not covered by a repair in this build` covers other file kinds.
+
+A damaged saved position can refuse with `TornTailDamagedStretch`. An
+inconclusive command can give `TornTailUnclassified`. If a session ended at
+the boundary naming no files and parity closeout is due, any boundary READ
+answer except physical end of data gives `TornTailInterruptedCloseout`.
+Without closeout due, an otherwise repairable result under that empty ending
+gives `TornTailIneligible`. A conflicting head gives `TornTailForeignHead`.
+Other refusals include `CompleteFileAfterCommit`, `TornTailGeometry`,
+`TornTailIneligible`, `TornTailContradicted` and `TornTailAcknowledged`.
+Follow the exit described in the refusal. Retirement refuses while parity
+closeout is due.
+
+For an initial inspection without `--confirm-supersede`, stderr is
+`error: inspection only: this build cannot discard this tail; this command changed nothing on the tape`.
 With `--confirm-supersede` (even an empty value), the inspection still prints and
 stderr is `error: SupersedeInspectionOnly: --confirm-supersede cannot discard a torn tail in this build`.
-Both exit 1, without a confirmation prompt, following-mark measurement, media
-write or discard record. Discarding a torn tail is not available in this release.
+Both exit 1 without a confirmation prompt, media write or discard record.
+Discarding a torn tail is unavailable.
 
-For an initial inspection, standalone `--json` emits an envelope with
-`ok: false`, `status: "inspection_only"`, `error` set to the applicable refusal
-line above without `error: `, and `result` containing `inspection`, `tape_uuid`,
-`tape_log_sequence` and `mark_measured: false`. It exits 1 with or without
-`--confirm-supersede`.
+Standalone `--json` returns `ok: false`, `status: "inspection_only"`, the
+applicable `error` without the `error: ` prefix and a `result` containing
+`tape_uuid`, `tape_log_sequence`, `mark_measured` and `inspection`.
+The inspection contains `site`, `cursor_partition`, `cursor_lba`,
+`file_start_lba`, `failing_lba`, `blocks_read`, `read_sense`, `accounted_bytes`,
+`host_bytes`, `head`, `named_files`, `shape`, `stretch` and `path`.
+At site `inspection`, both LBA fields for the READ name the boundary even on
+success. Only a whole block counts as one block read.
+
+- `shape` is `torn_file`, `closeout_sidecar` or `nothing_readable`.
+  `mark_measured` is true only for the first two.
+- `stretch` holds `first_position`, `position_count` and `files`. Each file
+  has `name`, `condition` (`parity`, `copy_elsewhere`, `statement_needed` or
+  `not_covered`), `copy_tape` and `copy_verified_at`. Missing values are
+  `null`. JSON preserves the exact strings. Human output replaces control
+  characters and Unicode line and paragraph separators in these three text
+  fields with `?`.
+- `path` is `repair`. The client also understands `completion` and `whole_end`
+  (printed as `whole end`). An ordinary whole-end preview has no inspection.
+
+Unset enums read as `unspecified`, unfamiliar enum numbers as `unknown`.
+Their display forms are `not classified`, `condition not reported` and
+`not stated` for shape, condition and path respectively. A null stretch
+prints `not reported` on both stretch lines. Missing position numbers or a
+missing copy label print as `unknown`. Other sites keep the eight-line
+suffix report with the failed READ and the unmeasured-mark line.
 
 For an ordinary suffix, the initial preview lists the findings without requiring
 confirmation. Discard requires a second request with exact typed confirmation,
@@ -839,7 +909,7 @@ the preview's tape-log sequence and matching findings. If the probe before the
 sequence check finds an eligible torn tail, the server refuses with
 `SupersedeInspectionOnly: torn-tail inspection cannot confirm a discard`.
 If the READ first fails on the rescan after confirmation is validated, the caller
-gets admission's diagnostic. Both failures exit 1 without the eight-line
+gets admission's diagnostic. Both failures exit 1 without printing the
 inspection. Earlier checks can refuse before the probe or the stale-sequence
 check. If admission reports
 `TailBeyondKnownState` and the tape log has a latest commit but no open write
@@ -1767,25 +1837,22 @@ eligible ordinary suffix beyond checkpoint authority. Use the same daemon
 endpoint as the refused `put` (`--endpoint <ENDPOINT>`). The CLI first requests
 a preview without confirmation, even when `--confirm-supersede` is supplied.
 
-For a torn tail recorded from a READ medium error, earlier authority, tape,
-fence, identity and media checks can refuse before inspection. The torn-tail
-branch's first applicable refusal begins `CompleteFileAfterCommit`,
-`TornTailGeometry`, `TornTailForeignHead`, `TornTailIneligible: <reason>`,
-`TornTailContradicted` or `TornTailAcknowledged`, in that order. If the initial
-response is an eligible inspection, the human CLI prints the same eight lines as
-[`rem tape supersede-tail` (standalone)](#rem-tape-supersede-tail-standalone):
-its first line is `Tape <tape>: inspection only; this command wrote nothing to the tape and discarded nothing.`
-It reports the site, committed boundary, suffix READ, accounted and host byte
-counts, observed head and names from the tape log. Its last line is
-`Whether a filemark or end-of-data mark follows the boundary was not measured.`
+Authority, tape, fence, identity and media checks can refuse before inspection.
+The daemon uses the same saved-stretch readback, boundary READ, filemark check
+and refusal names as
+[`rem tape supersede-tail` (standalone)](#rem-tape-supersede-tail-standalone).
+The human CLI prints the same inspection lines, including the shape, the
+conditions for each saved file and the repair path. The final line reports
+the missing closing filemark for a torn file or interrupted closeout sidecar.
+If nothing is readable it says the mark was not measured.
+
 For this initial inspection, without `--confirm-supersede`, stderr is
 `error: inspection only: this build cannot discard this tail; this command changed nothing on the tape`.
 With `--confirm-supersede` (even an empty value), the inspection still prints and
 stderr is `error: SupersedeInspectionOnly: --confirm-supersede cannot discard a torn tail in this build`.
-Both exit 1; the CLI sends no confirmation for an inspection. There is no
-following-mark measurement, media write or discard record. Discarding a torn tail
-is not available in this release. The `inspection_only` JSON envelope described
-in the standalone section belongs to standalone `--json`.
+Both exit 1. The CLI sends no confirmation for an inspection. The inspection
+writes no media and records no discard. The `inspection_only` JSON envelope
+belongs to standalone `--json`.
 
 For an ordinary suffix, the initial preview lists the findings without requiring
 confirmation. Discard requires a second request with exact typed confirmation,
@@ -1793,7 +1860,7 @@ the preview's tape-log sequence and matching findings. If the probe before the
 sequence check finds an eligible torn tail, the server refuses with
 `SupersedeInspectionOnly: torn-tail inspection cannot confirm a discard`.
 If the READ first fails on the rescan after confirmation is validated, the caller
-gets admission's diagnostic. Both failures exit 1 without the eight-line
+gets admission's diagnostic. Both failures exit 1 without printing the
 inspection. Earlier checks can refuse before the probe or the stale-sequence
 check. If admission reports `TailBeyondKnownState` and the tape log has a latest commit but no open
 write session, discard is refused in this release; keep the tape closed for

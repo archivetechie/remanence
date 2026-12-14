@@ -122,6 +122,8 @@ crates/remanence-api/src/write_owner/restore.rs::file_range_read_request::text-e
 crates/remanence-api/src/write_owner/restore.rs::stream_one_object::text-equality	1
 crates/remanence-api/src/write_owner/robotics.rs::finish_library_operation::text-contains	1
 crates/remanence-api/src/write_owner/robotics.rs::library_operation_progress::text-equality	1
+crates/remanence-api/src/write_owner/tail_recovery.rs::stretch_file::text-equality	1
+crates/remanence-api/src/write_owner/tail_recovery.rs::stretch_file::text-match	2
 crates/remanence-api/src/write_owner/tail_recovery.rs::supersede_mounted_tail::text-equality	5
 crates/remanence-api/src/write_owner/tail_recovery.rs::supersede_mounted_tail::text-matches	1
 crates/remanence-api/src/write_owner/terminal_finalize.rs::preflight_manual_finalize_cancellable::text-matches	1
@@ -273,6 +275,10 @@ crates/remanence-cli/src/tape_inventory.rs::validate_full_verification::text-equ
 crates/remanence-cli/src/tape_inventory.rs::validate_recovery_required_verification::text-equality	1
 crates/remanence-cli/src/tape_read_rate.rs::measure::text-equality	10
 crates/remanence-cli/src/top.rs::drive_badges::text-equality	1
+crates/remanence-cli/src/torn_tail_inspection.rs::condition_text::text-match	4
+crates/remanence-cli/src/torn_tail_inspection.rs::inspection_json::text-trim_start_matches	3
+crates/remanence-cli/src/torn_tail_inspection.rs::render::text-equality	1
+crates/remanence-cli/src/torn_tail_inspection.rs::render::text-match	6
 crates/remanence-daemon/src/entry.rs::parse_mem_available_bytes::text-starts_with	1
 crates/remanence-daemon/src/entry.rs::reconcile_spool_orphans::text-strip_prefix	1
 crates/remanence-daemon/src/entry.rs::reconcile_spool_orphans::text-strip_suffix	1

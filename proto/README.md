@@ -146,9 +146,26 @@ checks pass, a confirmation request probes the tail again before the ordinary
 sequence check; if it finds an eligible torn tail, the server refuses with
 `SupersedeInspectionOnly: torn-tail inspection cannot confirm a discard`
 instead of returning an inspection, whether the initial response was an ordinary
-preview or an inspection that the client ignored. The CLIs print the eight-line
-inspection only for an initial inspection response; an ordinary preview followed
-by that server refusal exits 1 without those lines. While the ended session
+preview or an inspection that the client ignored. The CLIs print inspection
+lines only for an initial inspection response. An ordinary preview followed
+by that server refusal exits 1 without those lines.
+
+At site `inspection`, `file_start_lba` and `failing_lba` both identify the single
+boundary READ. A whole block gives `blocks_read = 1`, a partial or empty read
+gives zero. `shape` (12) distinguishes a torn file, a closeout sidecar and
+nothing readable. Only the first two include a SPACE check for a closing
+filemark. `stretch` (13) supplies the first position and count, including
+filemarks, and lists only files with data blocks in that interval.
+`TornTailStretchFile` carries the exact catalogue name (1) and condition (2).
+Parity needs no copy. An object needs a statement unless it has an eligible
+copy elsewhere. Other kinds are uncovered. Only `COPY_ELSEWHERE` supplies
+`copy_tape` (3), a label or UUID, and only a complete latest verification
+can supply `copy_verified_at` (4). Both strings are optional. Clients preserve
+the strings in JSON and mask control characters and Unicode line and paragraph
+separators for human display. The inspection emits `REPAIR` for `path` (14).
+A whole-end preview leaves `inspection` absent.
+
+While the ended session
 remains cached, `GetWriteSession` returns its checkpointed receipts. The daemon
 keeps at most 1,024 ended write sessions in this in-memory cache. There is no
 `SessionEndedDetails` status extension.

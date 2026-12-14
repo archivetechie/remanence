@@ -191,10 +191,16 @@ pub(super) fn dispatch(
                     remanence_api::SupersedeTailOutcome::InspectionOnly {
                         inspection,
                         tape_log_sequence,
-                    } => Ok(
-                        json!({"tape_uuid": Uuid::from_bytes(uuid), "tape_log_sequence": tape_log_sequence,
-                            "inspection": crate::torn_tail_inspection::inspection_json(&inspection), "mark_measured": false}),
-                    ),
+                    } => Ok(json!({
+                        "tape_uuid": Uuid::from_bytes(uuid),
+                        "tape_log_sequence": tape_log_sequence,
+                        "inspection": crate::torn_tail_inspection::inspection_json(&inspection),
+                        "mark_measured": matches!(
+                            inspection.shape(),
+                            remanence_api::pb::TornTailShape::TornFile
+                                | remanence_api::pb::TornTailShape::CloseoutSidecar
+                        ),
+                    })),
                 }
             }
             Tape::Finalize {

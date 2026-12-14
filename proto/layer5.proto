@@ -2340,7 +2340,20 @@ message TornTailStretch {
 }
 
 message TornTailStretchFile {
+  // Exact catalogue name. Render control characters safely for display.
   string name = 1;
+  TornTailCondition condition = 2;
+  // Only for COPY_ELSEWHERE. The time requires a complete verification.
+  optional string copy_tape = 3;
+  optional string copy_verified_at = 4;
+}
+
+enum TornTailCondition {
+  TORN_TAIL_CONDITION_UNSPECIFIED = 0;
+  TORN_TAIL_CONDITION_PARITY = 1;
+  TORN_TAIL_CONDITION_COPY_ELSEWHERE = 2;
+  TORN_TAIL_CONDITION_STATEMENT_NEEDED = 3;
+  TORN_TAIL_CONDITION_NOT_COVERED = 4;
 }
 
 // Inspection produces REPAIR; the other paths are reserved for later recovery.
