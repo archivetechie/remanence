@@ -234,8 +234,8 @@ async fn get(
     };
 
     // Restore members one by one; always attempt to close the session
-    // afterwards. A close failure after good reads costs nothing (the daemon
-    // reaps the session), so it warns instead of failing the restore.
+    // afterwards. An unclosed session holds its drive until closed or the
+    // daemon restarts. Warn without failing a successful restore.
     let restore_result = restore_members(
         &mut read_client,
         &session.session_id,
@@ -252,9 +252,10 @@ async fn get(
         })
         .await
     {
+        let id = format_uuid(&session.session_id);
         let _ = writeln!(
             err,
-            "warning: read session close failed ({}); the daemon will reap it",
+            "warning: read session close failed ({}); if `rem session list` (same `--endpoint`) still shows session {id}, close it with `rem session close {id}`",
             status.message(),
         );
     }

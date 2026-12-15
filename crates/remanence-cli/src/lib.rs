@@ -108,6 +108,7 @@ pub use pool_ops::{
 mod media_readiness;
 mod put;
 mod recovery_report;
+mod session_client;
 mod tape_closeout;
 mod tape_finalize;
 #[cfg(test)]
@@ -334,6 +335,7 @@ fn rem_debug_only_reason(cmd: &Command) -> Option<&'static str> {
         | Command::Archive { .. }
         | Command::DaemonClient { .. }
         | Command::OperationClient { .. }
+        | Command::SessionClient { .. }
         | Command::CatalogClient { .. }
         | Command::AuditClient { .. }
         | Command::DriveClient { .. }
@@ -354,6 +356,7 @@ fn rem_only_reason(cmd: &Command) -> Option<&'static str> {
     match cmd {
         Command::DaemonClient { .. }
         | Command::OperationClient { .. }
+        | Command::SessionClient { .. }
         | Command::CatalogClient { .. }
         | Command::AuditClient { .. }
         | Command::DriveClient { .. }
@@ -559,6 +562,21 @@ enum RemCommand {
         /// Operation command to run.
         #[command(subcommand)]
         command: OperationClientCommand,
+    },
+
+    /// Show the sessions that hold drives; close an abandoned read session
+    Session {
+        /// Daemon gRPC endpoint URI.
+        #[arg(long, value_name = "URI", default_value = DEFAULT_DAEMON_ENDPOINT, global = true)]
+        endpoint: String,
+        /// Emit stable CLI-shaped JSON.
+        #[arg(long, global = true)]
+        json: bool,
+        /// Time allowed for setup and for each session lookup.
+        #[arg(long, value_name = "SECONDS", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..), global = true)]
+        busy_after: u64,
+        #[command(subcommand)]
+        command: SessionClientCommand,
     },
 
     /// Query the daemon catalog.
@@ -776,6 +794,17 @@ impl From<RemCommand> for Command {
                 json,
                 command,
             },
+            RemCommand::Session {
+                endpoint,
+                json,
+                busy_after,
+                command,
+            } => Self::SessionClient {
+                endpoint,
+                json,
+                busy_after,
+                command,
+            },
             RemCommand::Catalog {
                 endpoint,
                 json,
@@ -888,6 +917,7 @@ fn state_changing_target(cmd: &Command) -> Option<&str> {
         | Command::Catalog { .. }
         | Command::DaemonClient { .. }
         | Command::OperationClient { .. }
+        | Command::SessionClient { .. }
         | Command::CatalogClient { .. }
         | Command::AuditClient { .. }
         | Command::DriveClient { .. }
@@ -1251,6 +1281,22 @@ enum Command {
         /// Operation command to run.
         #[command(subcommand)]
         command: OperationClientCommand,
+    },
+
+    /// Show the sessions that hold drives; close an abandoned read session
+    #[command(name = "session", hide = true)]
+    SessionClient {
+        /// Daemon gRPC endpoint URI.
+        #[arg(long, value_name = "URI", default_value = DEFAULT_DAEMON_ENDPOINT, global = true)]
+        endpoint: String,
+        /// Emit stable CLI-shaped JSON.
+        #[arg(long, global = true)]
+        json: bool,
+        /// Time allowed for setup and for each session lookup.
+        #[arg(long, value_name = "SECONDS", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..), global = true)]
+        busy_after: u64,
+        #[command(subcommand)]
+        command: SessionClientCommand,
     },
 
     /// Query the daemon catalog.
@@ -1635,6 +1681,17 @@ enum OperationClientCommand {
 
     /// List known operations.
     List,
+}
+
+#[derive(Subcommand, Debug)]
+enum SessionClientCommand {
+    /// List sessions holding drives and check whether they answer.
+    List,
+    /// Close a responsive read session after checking its client has stopped.
+    Close {
+        /// Session UUID from rem session list.
+        session_id: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -4657,6 +4714,21 @@ where
             json,
             command,
         } => return run_operation_client_command(endpoint, *json, command, out, err),
+        Command::SessionClient {
+            endpoint,
+            json,
+            busy_after,
+            command,
+        } => {
+            return session_client::run_session_command(
+                endpoint,
+                *json,
+                *busy_after,
+                command,
+                out,
+                err,
+            )
+        }
         Command::CatalogClient {
             endpoint,
             json,
@@ -5158,6 +5230,7 @@ where
         Command::Catalog { .. } => unreachable!("catalog maintenance dispatched pre-discovery"),
         Command::DaemonClient { .. }
         | Command::OperationClient { .. }
+        | Command::SessionClient { .. }
         | Command::CatalogClient { .. }
         | Command::DriveClient { .. }
         | Command::AlarmsClient { .. } => {
@@ -19361,7 +19434,7 @@ mod tests {
                 "rem-debug help should expose {command}:\n{help}"
             );
         }
-        for command in ["daemon", "op", "daemon-catalog", "dev"] {
+        for command in ["daemon", "op", "session", "daemon-catalog", "dev"] {
             assert!(
                 !help.contains(&format!("\n  {command}")),
                 "rem-debug help should not expose retired or daemon client command {command}:\n{help}"
@@ -19774,6 +19847,33 @@ mod tests {
         assert_eq!(rendered["last_verification_state"], "verified_complete");
         assert_eq!(rendered["last_verified_edition_digest"], "ab".repeat(32));
         assert!(tape_json(&pb::Tape::default())["last_verification_state"].is_null());
+    }
+
+    #[test]
+    fn session_commands_parse_global_flags_and_deadline() {
+        let list = Cli::parse_from(["rem", "session", "list"]);
+        assert!(matches!(list.command, RemCommand::Session {
+            endpoint, json: false, busy_after: 5, command: SessionClientCommand::List
+        } if endpoint == DEFAULT_DAEMON_ENDPOINT));
+        let id = "00000000-0000-4000-8000-000000000001";
+        let close = Cli::parse_from([
+            "rem",
+            "session",
+            "close",
+            id,
+            "--busy-after",
+            "1",
+            "--json",
+            "--endpoint",
+            "unix:test",
+        ]);
+        assert!(matches!(close.command, RemCommand::Session {
+            endpoint, json: true, busy_after: 1, command: SessionClientCommand::Close { session_id }
+        } if endpoint == "unix:test" && session_id == id));
+        assert!(Cli::try_parse_from(["rem", "session", "--busy-after", "0", "list"]).is_err());
+        assert!(Cli::try_parse_from(["rem", "session", "close"]).is_err());
+        let debug: ParsedCli = DebugCli::parse_from(["rem-debug", "session", "list"]).into();
+        assert!(rem_only_reason(&debug.command).is_some());
     }
 
     #[test]
