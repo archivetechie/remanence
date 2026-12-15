@@ -1543,3 +1543,108 @@ fn plr2bw_a7_standalone_repair_stops_after_step_one() {
         2
     );
 }
+
+/// Re-run a marked inner test with real process streams and a bounded lifetime.
+/// Output files keep pipe capacity from masquerading as a drive-actor deadlock.
+fn plr2bw_fr1_child(inner: &str, terminal_stdin: bool) {
+    use std::{
+        fs::File,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    let output = tempfile::tempdir().unwrap();
+    let stdout = output.path().join("stdout");
+    let stderr = output.path().join("stderr");
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", inner, "--nocapture", "--test-threads=1"])
+        .env("PLR2BW_FR1_CHILD", inner)
+        .stdout(File::create(&stdout).unwrap())
+        .stderr(File::create(&stderr).unwrap());
+    let terminal = terminal_stdin.then(plr2bw_fr1_terminal);
+    if let Some((_, slave)) = &terminal {
+        command.stdin(slave.try_clone().unwrap());
+    } else {
+        command.stdin(Stdio::null());
+    }
+    let mut child = command.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let (status, timed_out) = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break (status, false);
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            break (child.wait().unwrap(), true);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let stdout = std::fs::read_to_string(stdout).unwrap();
+    let stderr = std::fs::read_to_string(stderr).unwrap();
+    assert!(
+        !timed_out,
+        "{inner} timed out after 120 s\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        status.success(),
+        "{inner}: {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+/// Keep an unwritten PTY master alive while the child sees a terminal on stdin.
+fn plr2bw_fr1_terminal() -> (std::fs::File, std::fs::File) {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: this opens a new descriptor, transferred to File immediately below.
+    let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    assert!(master >= 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: master is a new, owned descriptor.
+    let master = unsafe { std::fs::File::from_raw_fd(master) };
+    // SAFETY: the live descriptor denotes the PTY master just opened.
+    assert_eq!(unsafe { libc::grantpt(master.as_raw_fd()) }, 0);
+    // SAFETY: same master descriptor; unlockpt prepares its slave for opening.
+    assert_eq!(unsafe { libc::unlockpt(master.as_raw_fd()) }, 0);
+    let mut name = [0 as libc::c_char; 256];
+    // SAFETY: name is a live writable buffer of the supplied length.
+    assert_eq!(
+        unsafe { libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()) },
+        0
+    );
+    // SAFETY: ptsname_r succeeded and terminated the name within the buffer.
+    let slave = unsafe {
+        libc::open(
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    assert!(slave >= 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: slave is a new, owned descriptor.
+    (master, unsafe { std::fs::File::from_raw_fd(slave) })
+}
+
+#[test]
+fn plr2bw_fr1_test_input_on_terminal() {
+    plr2bw_fr1_child("plr2bw_fr1_test_input_on_terminal_inner", true);
+}
+
+/// The test entry's input policy suppresses prompts even with a terminal stdin.
+#[test]
+fn plr2bw_fr1_test_input_on_terminal_inner() {
+    if std::env::var("PLR2BW_FR1_CHILD").as_deref() != Ok("plr2bw_fr1_test_input_on_terminal_inner")
+    {
+        return;
+    }
+    use std::io::IsTerminal;
+    assert!(std::io::stdin().is_terminal());
+    let f = Fixture::new();
+    let world = f.reset_measured(true);
+    let output = command(
+        &f.root,
+        &world,
+        &["tape", "supersede-tail", "--acknowledge-tape", TAPE],
+    );
+    plr2a2b_assert_inspection(
+        &output,
+        "inspection only: nothing was written; supply --confirm-supersede \"SUPERSEDE PLR001L9\"",
+        &f,
+    );
+}

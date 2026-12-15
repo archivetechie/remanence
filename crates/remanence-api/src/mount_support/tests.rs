@@ -6798,3 +6798,44 @@ fn plr2bw_a7_standalone_callback_and_phases() {
         f.actor.finish().unwrap();
     }
 }
+
+/// A repair binding cannot authorize the distinct whole-end discard path.
+#[test]
+fn plr2bw_fr1_whole_end_refuses_repair_binding() {
+    use crate::standalone_write::PLR2BW_FR1_LAST_REQUEST;
+    let fixture = plr2a2a_fixture("empty");
+    plr2i_whole_end(&fixture);
+    let mut f = Plr2bwMount::new(fixture);
+    plr2bw_raise(&f.library, UUID, f.cursor, Some("torn-end"), false);
+    let before = f.tags();
+    let start = f.world.lock().unwrap().command_log.len();
+    PLR2BW_FR1_LAST_REQUEST.with(|last| *last.borrow_mut() = None);
+    let mut confirmed = false;
+    let result = f.actor.supersede_tail_repair(
+        "HAND",
+        |phrase, found, inspection| {
+            confirmed = true;
+            assert_eq!(phrase, "SUPERSEDE HAND");
+            assert!(found.is_empty());
+            assert!(inspection.is_none(), "must exercise the whole-end branch");
+            Ok(Some(crate::pb::SupersedeRepairConfirmation {
+                path: crate::pb::SupersedePath::Repair as i32,
+                restored_state: crate::pb::RestoredStateAnswer::NotRestored as i32,
+                ..Default::default()
+            }))
+        },
+        None,
+    );
+    assert!(confirmed, "whole-end preview must reach the closure");
+    let error = result.expect_err("whole-end preview must refuse a repair binding");
+    assert_eq!(error.to_string(), "supersede-tail received a repair binding for a whole-end preview; nothing was sent after the preview");
+    let sent = PLR2BW_FR1_LAST_REQUEST.with(|last| last.borrow().clone().unwrap());
+    assert!(sent.confirm_supersede.is_none());
+    assert!(sent.observed_tape_log_sequence.is_none());
+    assert!(sent.expected_found.is_empty() && sent.repair.is_none());
+    assert_eq!(f.tags(), before);
+    assert!(!f.world.lock().unwrap().command_log[start..]
+        .iter()
+        .any(|c| matches!(c.opcode, 0x0a | 0x10 | 0x19)));
+    f.actor.finish().unwrap();
+}

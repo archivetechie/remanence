@@ -179,6 +179,12 @@ pub(crate) fn supersede(
 /// Forward each slow phase to the standalone operator from the drive actor.
 pub(crate) type SupersedePhase = Box<dyn FnMut(&str) + Send>;
 
+// Observe the exact request on the caller's thread without sharing test state.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PLR2BW_FR1_LAST_REQUEST: std::cell::RefCell<Option<crate::pb::SupersedeTailRequest>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Both public entry points share this exchange. Only a repair-aware caller
 /// can provide the additional binding, and only for a repair preview.
 pub(crate) fn supersede_repair(
@@ -219,6 +225,8 @@ pub(crate) fn supersede_repair(
                 as SupersedePhase
         })
     };
+    #[cfg(test)]
+    PLR2BW_FR1_LAST_REQUEST.with(|last| *last.borrow_mut() = Some(request.clone()));
     let preview = client
         .supersede_with_phases(request.clone(), forward())
         .map_err(legacy_status)?;
@@ -244,6 +252,8 @@ pub(crate) fn supersede_repair(
     request.confirm_supersede = Some(preview.required_confirmation);
     request.observed_tape_log_sequence = Some(preview.tape_log_sequence);
     request.expected_found = preview.found;
+    #[cfg(test)]
+    PLR2BW_FR1_LAST_REQUEST.with(|last| *last.borrow_mut() = Some(request.clone()));
     client
         .supersede_with_phases(request, forward())
         .map(|reply| SupersedeTailOutcome::Superseded(reply.found))
