@@ -9071,3 +9071,371 @@ mod removal_wait_tests {
         }
     }
 }
+
+/// PLR-2bG: standalone motion observations use current command evidence and
+/// publish confirmation only for the pairs authorized by the recovery contract.
+#[cfg(target_os = "linux")]
+mod recovery_confirmation_tests {
+    use super::*;
+    use crate::motion::{
+        LoadConfirmation, MotionAuthority, MotionAuthorityError, MotionAuthorityFailure,
+        MotionCommand, MotionContext, MotionTicket, PendingMotion,
+    };
+    use crate::outcome::CompletionEvidence;
+
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Good,
+        Check(u8, u8, u8),
+    }
+
+    impl Reply {
+        fn answer(self) -> Result<(), ScsiError> {
+            match self {
+                Self::Good => Ok(()),
+                Self::Check(key, asc, ascq) => Err(ScsiError::CheckCondition {
+                    sense: readiness_fixed_sense(key, asc, ascq),
+                    bytes_transferred: 0,
+                }),
+            }
+        }
+    }
+
+    /// Forward discovery and motion; script only the two independent observations.
+    struct Observations {
+        inner: FixtureTransport,
+        tur: VecDeque<Reply>,
+        position: Option<Reply>,
+    }
+
+    impl SgTransport for Observations {
+        fn execute_in(&mut self, cdb: &[u8], buf: &mut [u8]) -> Result<TransferOutcome, ScsiError> {
+            if cdb.first() == Some(&0x34) {
+                self.position.take().expect("one READ POSITION").answer()?;
+            }
+            self.inner.execute_in(cdb, buf)
+        }
+
+        fn execute_none(&mut self, cdb: &[u8]) -> Result<(), ScsiError> {
+            if cdb.first() == Some(&0) {
+                return self.tur.pop_front().expect("scripted TUR").answer();
+            }
+            self.inner.execute_none(cdb)
+        }
+
+        fn execute_out(&mut self, cdb: &[u8], buf: &[u8]) -> Result<TransferOutcome, ScsiError> {
+            self.inner.execute_out(cdb, buf)
+        }
+    }
+
+    #[derive(Default)]
+    struct MotionState {
+        pending: Option<MotionCommand>,
+        queries: Vec<MotionCommand>,
+        confirmed: usize,
+        unconfirmed: usize,
+        reconciled: usize,
+    }
+
+    /// Startup queries are scoped by endpoint, irrespective of the pending direction.
+    #[derive(Default)]
+    struct Authority(Mutex<MotionState>);
+
+    fn endpoint(command: &MotionCommand) -> &DriveKey {
+        match command {
+            MotionCommand::Load(key) | MotionCommand::Unload(key) => key,
+            MotionCommand::Move { .. } => panic!("standalone fixture has no changer motion"),
+        }
+    }
+
+    impl MotionAuthority for Authority {
+        fn requires_reconciliation(&self, command: &MotionCommand) -> bool {
+            let mut state = self.0.lock().unwrap();
+            state.queries.push(command.clone());
+            state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| endpoint(pending) == endpoint(command))
+        }
+
+        fn reconcile_standalone(&self, key: &DriveKey) -> Result<(), MotionAuthorityError> {
+            let mut state = self.0.lock().unwrap();
+            assert_eq!(
+                endpoint(state.pending.as_ref().expect("pending startup intent")),
+                key
+            );
+            state.reconciled += 1;
+            state.pending = None;
+            Ok(())
+        }
+
+        fn intent(
+            &self,
+            command: &MotionCommand,
+            context: &MotionContext,
+        ) -> Result<MotionTicket, MotionAuthorityError> {
+            assert_eq!(context.load_confirmation, LoadConfirmation::Inventory);
+            let mut state = self.0.lock().unwrap();
+            assert!(state.pending.is_none());
+            state.pending = Some(command.clone());
+            Ok(MotionTicket {
+                sequence: 1,
+                record_uuid: [1; 16],
+            })
+        }
+
+        fn failed(
+            &self,
+            _: MotionTicket,
+            _: &CompletionEvidence,
+        ) -> Result<(), MotionAuthorityError> {
+            panic!("fixture LOAD/UNLOAD completes successfully");
+        }
+
+        fn unconfirmed(&self, pending: &PendingMotion) -> Result<(), MotionAuthorityError> {
+            let mut state = self.0.lock().unwrap();
+            assert_eq!(state.pending.as_ref(), Some(&pending.command));
+            state.unconfirmed += 1;
+            Ok(())
+        }
+
+        fn confirm_inventory(
+            &self,
+            _: &PendingMotion,
+            _: &Library,
+        ) -> Result<(), MotionAuthorityError> {
+            panic!("standalone confirmation must not use changer inventory");
+        }
+
+        fn confirm_standalone(&self, pending: &PendingMotion) -> Result<(), MotionAuthorityError> {
+            let mut state = self.0.lock().unwrap();
+            assert_eq!(state.pending.as_ref(), Some(&pending.command));
+            state.confirmed += 1;
+            state.pending = None;
+            Ok(())
+        }
+
+        fn confirm_readiness(
+            &self,
+            _: &PendingMotion,
+            _: &crate::MediaReadiness,
+            _: Duration,
+        ) -> Result<(), MotionAuthorityError> {
+            panic!("fixture motion is inventory-owned");
+        }
+
+        fn ensure_motion_allowed(&self) -> Result<(), MotionAuthorityError> {
+            Ok(())
+        }
+    }
+
+    fn open(
+        tur: impl IntoIterator<Item = Reply>,
+        position: Reply,
+    ) -> (DriveHandle, Arc<Authority>, RecordingLog) {
+        let inner = FixtureTransport::new().with_responses([
+            lto9_inquiry(),
+            vpd80_response("DRV_STANDALONE"),
+            rp_long_response(0, 0, 10),
+        ]);
+        let (transport, log) = RecordingTransport::new(Observations {
+            inner,
+            tur: tur.into_iter().collect(),
+            position: Some(position),
+        });
+        let mut drive = DriveHandle::open_standalone_with_transport(
+            Path::new("/fixture/plr-2bg-motion"),
+            Box::new(transport),
+            &StaticAllowlist::new(["DRV_STANDALONE"]),
+        )
+        .unwrap();
+        let authority = Arc::new(Authority::default());
+        drive.set_motion_authority(authority.clone());
+        (drive, authority, log)
+    }
+
+    fn count(log: &RecordingLog, opcode: u8) -> usize {
+        log.borrow()
+            .iter()
+            .filter(|cdb| cdb.first() == Some(&opcode))
+            .count()
+    }
+
+    fn assert_counts(
+        authority: &Authority,
+        confirmed: usize,
+        unconfirmed: usize,
+        reconciled: usize,
+    ) {
+        let state = authority.0.lock().unwrap();
+        assert_eq!(
+            (state.confirmed, state.unconfirmed, state.reconciled),
+            (confirmed, unconfirmed, reconciled)
+        );
+    }
+
+    fn assert_evidence_failure(result: Result<(), DriveOpError>) {
+        let error = result.expect_err("motion observations must remain unconfirmed");
+        assert!(
+            matches!(
+                error.kind,
+                crate::DriveOpErrorKind::MotionAuthority(MotionAuthorityError {
+                    kind: MotionAuthorityFailure::EvidenceFailure,
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// M1: a medium-change attention permits exactly one additional confirmation TUR.
+    #[test]
+    fn m1_load_after_medium_change() {
+        let (mut drive, authority, log) =
+            open([Reply::Check(6, 0x28, 0), Reply::Good], Reply::Good);
+        let result = drive.load();
+        assert!(
+            result.is_ok(),
+            "M1 LOAD must confirm after the second TUR: {result:?}"
+        );
+        assert_eq!(count(&log, 0), 2);
+        assert_eq!(count(&log, 0x34), 1);
+        assert_eq!(count(&log, 0x1b), 1);
+        assert_counts(&authority, 1, 0, 0);
+    }
+
+    /// M2: a reset attention then two NoMedium observations confirms UNLOAD.
+    #[test]
+    fn m2_unload_after_reset() {
+        let (mut drive, authority, log) = open(
+            [Reply::Check(6, 0x29, 0), Reply::Check(2, 0x3a, 0)],
+            Reply::Check(2, 0x3a, 0),
+        );
+        let result = drive.unload();
+        assert!(
+            result.is_ok(),
+            "M2 UNLOAD must confirm NoMedium after reset: {result:?}"
+        );
+        assert_eq!(count(&log, 0), 2);
+        assert_eq!(count(&log, 0x34), 1);
+        assert_counts(&authority, 1, 0, 0);
+    }
+
+    /// M3: a repeated attention is unconfirmed after exactly two TURs.
+    #[test]
+    fn m3_second_attention_is_unconfirmed() {
+        let (mut drive, authority, log) = open(
+            [Reply::Check(6, 0x28, 0), Reply::Check(6, 0x28, 0)],
+            Reply::Good,
+        );
+        assert_evidence_failure(drive.load());
+        assert_eq!(count(&log, 0), 2, "M3 must use exactly two TURs");
+        assert_eq!(count(&log, 0x34), 1);
+        assert_counts(&authority, 0, 1, 0);
+    }
+
+    /// M4: the wider changer ready-transition set is not a confirmation retry set.
+    #[test]
+    fn m4_other_attention_is_not_retried() {
+        let (mut drive, authority, log) =
+            open([Reply::Check(6, 0x3b, 0x12), Reply::Good], Reply::Good);
+        let result = drive.load();
+        assert_eq!(count(&log, 0), 1, "M4 must not retry 06/3B/12");
+        assert_evidence_failure(result);
+        assert_counts(&authority, 0, 1, 0);
+    }
+
+    /// M5: two unthreaded observations confirm the pending UNLOAD.
+    #[test]
+    fn m5_unload_unthreaded_confirms() {
+        let (mut drive, authority, log) = open([Reply::Check(2, 4, 2)], Reply::Check(2, 4, 2));
+        let result = drive.unload();
+        assert!(
+            result.is_ok(),
+            "M5 UNLOAD must confirm two unthreaded observations: {result:?}"
+        );
+        assert_eq!(count(&log, 0), 1);
+        assert_eq!(count(&log, 0x34), 1);
+        assert_counts(&authority, 1, 0, 0);
+    }
+
+    /// M6: the same unthreaded observations cannot confirm a pending LOAD.
+    #[test]
+    fn m6_load_unthreaded_is_unconfirmed() {
+        let (mut drive, authority, log) = open([Reply::Check(2, 4, 2)], Reply::Check(2, 4, 2));
+        assert_evidence_failure(drive.load());
+        assert_eq!(count(&log, 0), 1);
+        assert_counts(&authority, 0, 1, 0);
+    }
+
+    /// M7: an unthreaded TUR and a missing-medium position are not an agreeing pair.
+    #[test]
+    fn m7_unload_mixed_observations_are_unconfirmed() {
+        let (mut drive, authority, log) = open([Reply::Check(2, 4, 2)], Reply::Check(2, 0x3a, 0));
+        assert_evidence_failure(drive.unload());
+        assert_eq!(count(&log, 0), 1);
+        assert_eq!(count(&log, 0x34), 1);
+        assert_counts(&authority, 0, 1, 0);
+    }
+
+    /// M8: startup observes once; it does not use live motion's repeated TUR.
+    #[test]
+    fn m8_startup_attention_is_not_retried() {
+        let (mut drive, authority, log) =
+            open([Reply::Check(6, 0x28, 0), Reply::Good], Reply::Good);
+        let key = drive.endpoint.durable_key().unwrap().clone();
+        authority.0.lock().unwrap().pending = Some(MotionCommand::Load(key));
+        let result = drive.reconcile_startup_motion();
+        assert_eq!(count(&log, 0), 1, "M8 startup must issue only one TUR");
+        let error = result.expect_err("startup attention leaves the intent unresolved");
+        assert!(error.starts_with("startup TUR/READ POSITION did not establish inventory:"));
+        assert_eq!(count(&log, 0x34), 1);
+        assert_counts(&authority, 0, 0, 0);
+        assert!(authority.0.lock().unwrap().pending.is_some());
+    }
+
+    /// M9/U1: startup accepts an agreeing unthreaded pair for either pending direction.
+    fn assert_startup_unthreaded(unload: bool) {
+        // Mixed cases run first so the TUR-only mutation fails at their result.
+        for (position, accepted) in [
+            (Reply::Check(2, 0x3a, 0), false),
+            (Reply::Good, false),
+            (Reply::Check(2, 4, 2), true),
+        ] {
+            let (mut drive, authority, log) = open([Reply::Check(2, 4, 2)], position);
+            let key = drive.endpoint.durable_key().unwrap().clone();
+            let command = if unload {
+                MotionCommand::Unload(key.clone())
+            } else {
+                MotionCommand::Load(key.clone())
+            };
+            authority.0.lock().unwrap().pending = Some(command.clone());
+            let result = drive.reconcile_startup_motion();
+            if accepted {
+                assert!(
+                    result.is_ok(),
+                    "M9 startup must reconcile the agreeing unthreaded pair: {result:?}"
+                );
+            } else {
+                let error = result.expect_err("M9 startup must reject mixed observations");
+                assert!(error.starts_with("startup TUR/READ POSITION did not establish inventory:"));
+            }
+            assert_eq!(count(&log, 0), 1);
+            assert_eq!(count(&log, 0x34), 1);
+            assert_counts(&authority, 0, 0, usize::from(accepted));
+            let state = authority.0.lock().unwrap();
+            assert_eq!(state.queries, vec![MotionCommand::Load(key)]);
+            assert_eq!(state.pending, if accepted { None } else { Some(command) });
+        }
+    }
+
+    #[test]
+    fn m9_startup_pending_load() {
+        assert_startup_unthreaded(false);
+    }
+
+    #[test]
+    fn m9_startup_pending_unload() {
+        assert_startup_unthreaded(true);
+    }
+}
