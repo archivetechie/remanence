@@ -247,7 +247,10 @@ pub(crate) fn supersede_repair(
             });
         }
     } else {
-        confirm(&preview.required_confirmation, &preview.found, None).map_err(refusal)?;
+        match confirm(&preview.required_confirmation, &preview.found, None).map_err(refusal)? {
+            None => {}
+            Some(_) => return Err(refusal("supersede-tail received a repair binding for a whole-end preview; nothing was sent after the preview")),
+        }
     }
     request.confirm_supersede = Some(preview.required_confirmation);
     request.observed_tape_log_sequence = Some(preview.tape_log_sequence);

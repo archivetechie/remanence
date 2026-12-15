@@ -495,13 +495,27 @@ pub(crate) fn run_live(args: &[OsString]) -> ExitCode {
             .map(|t| Box::new(t) as Box<dyn SgTransport>)
             .map_err(|e| IoErrorKind::from(&e))
     };
+    run_with_process_io(args, env, enumeration, &mut factory)
+}
+
+/// Share the live stream arrangement without holding either lock across actor work.
+fn run_with_process_io<F, E>(
+    args: &[OsString],
+    env: Environment,
+    enumeration: E,
+    factory: &mut F,
+) -> ExitCode
+where
+    F: FnMut(&Path) -> Result<Box<dyn SgTransport>, IoErrorKind>,
+    E: FnOnce() -> Result<remanence_library::sysfs::DeviceEnumeration, IoErrorKind>,
+{
     run(
         args,
         env,
         enumeration,
-        &mut factory,
-        &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        factory,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
     )
 }
 
@@ -532,6 +546,44 @@ where
         out,
         errors,
         false,
+    )
+}
+
+/// Invoke production parsing/dispatch with isolated paths, injected SCSI IO and live streams.
+pub fn run_with_standalone_test_process_io<F>(
+    args: &[&str],
+    home: &Path,
+    xdg: &Path,
+    system_config: &Path,
+    locks: &Path,
+    devices: Vec<DeviceAttachment>,
+    mut factory: F,
+) -> ExitCode
+where
+    F: FnMut(&Path) -> Result<Box<dyn SgTransport>, IoErrorKind>,
+{
+    let env = Environment {
+        xdg: if xdg.as_os_str().is_empty() {
+            home.join(".local/state")
+        } else {
+            xdg.into()
+        },
+        system_config: system_config.into(),
+        locks: locks.into(),
+        test_input: true,
+        euid: 1000,
+        doctor_checks: None,
+    };
+    run_with_process_io(
+        &args.iter().map(OsString::from).collect::<Vec<_>>(),
+        env,
+        || {
+            Ok(remanence_library::sysfs::DeviceEnumeration {
+                devices,
+                warnings: vec![],
+            })
+        },
+        &mut factory,
     )
 }
 
@@ -1689,7 +1741,7 @@ where
             {
                 writeln!(errors, "warning: active tape-I/O fences ({}); reads remain available; inspect rem tape quarantine list", output.active_fences.len()).map_err(err)?;
             }
-            writing::dispatch(cli, &mut actor, output)
+            writing::dispatch(cli, env, &mut actor, output)
         })();
         let finished = actor.finish().map_err(err);
         let value = result?;

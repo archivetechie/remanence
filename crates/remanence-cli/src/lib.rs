@@ -40,7 +40,7 @@
 mod standalone;
 pub use standalone::{
     run_with_standalone_test_enumeration, run_with_standalone_test_input,
-    run_with_standalone_test_io,
+    run_with_standalone_test_io, run_with_standalone_test_process_io,
 };
 
 use std::collections::{BTreeMap, BTreeSet};

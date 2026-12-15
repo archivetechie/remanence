@@ -4,6 +4,7 @@ use remanence_api::engine::drive_adapter::MountedDrive;
 
 pub(super) fn dispatch(
     cli: &Cli,
+    env: &Environment,
     backend: &mut MountedDrive,
     output: &mut PutOutput<'_>,
 ) -> Result<Value, String> {
@@ -178,8 +179,9 @@ pub(super) fn dispatch(
                                 } else {
                                     write!(output.out, "{preview}").and_then(|_| output.out.flush()).map_err(err)?;
                                 }
+                                use std::io::IsTerminal;
                                 confirm_repair(expected, inspection, confirm_supersede.as_deref(), restored_state.as_deref(),
-                                    original_held, &mut std::io::stdin().lock(), &mut std::io::stderr())
+                                    original_held, !env.test_input && std::io::stdin().is_terminal(), &mut std::io::stdin().lock(), &mut std::io::stderr())
                             })();
                             inspection_error = answer.as_ref().err().cloned();
                             return answer.map(Some);
@@ -201,7 +203,7 @@ pub(super) fn dispatch(
                         };
                         if confirmation != expected { return Err("supersede confirmation did not match".into()); }
                         Ok(None)
-                    }, Some(Box::new(|line| eprintln!("{line}")))).map_err(err)?;
+                    }, Some(Box::new(|line| { let _ = writeln!(std::io::stderr(), "{line}"); }))).map_err(err)?;
                 match outcome {
                     remanence_api::SupersedeTailOutcome::Superseded(discarded) => {
                         Ok(json!({"discarded_object_ids": discarded}))

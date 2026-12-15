@@ -103,6 +103,7 @@ fn run_connected(
                 args.confirm_supersede.as_deref(),
                 args.restored_state.as_deref(),
                 &args.original_held,
+                std::io::stdin().is_terminal(),
                 input,
                 err,
             )?);

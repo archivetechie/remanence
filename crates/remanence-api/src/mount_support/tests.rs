@@ -6121,7 +6121,10 @@ fn plr2i_s3_exact_catalogue_identity() {
     );
 }
 
-use crate::write_owner::tests::{plr2bw_assert_guard, plr2bw_raise, plr2bw_request};
+use crate::write_owner::tests::{
+    plr2bw_assert_guard, plr2bw_damaged_refusal, plr2bw_incomplete_refusal, plr2bw_raise,
+    plr2bw_request,
+};
 
 /// Keep independent authority and command observations across the move into the owner.
 struct Plr2bwMount {
@@ -6194,13 +6197,13 @@ impl Plr2bwMount {
     }
 }
 
-fn plr2bw_mounted_guard(kind: &str) {
+fn plr2bw_mounted_guard(kind: &str, expected: fn(u64, u64) -> String) {
     let mut f = Plr2bwMount::new(plr2a2a_fixture("open"));
     let n = plr2bw_raise(&f.library, UUID, f.cursor, Some(kind), false);
     let before = f.tags();
     for confirm in [false, true] {
         let (reply, ops) = f.call(plr2bw_request(UUID, f.sequence, "HAND", confirm));
-        plr2bw_assert_guard(reply, kind, f.cursor, n, &ops);
+        plr2bw_assert_guard(reply, &expected(f.cursor, n), &ops);
         assert_eq!(f.tags(), before);
     }
     f.actor.finish().unwrap();
@@ -6209,12 +6212,12 @@ fn plr2bw_mounted_guard(kind: &str) {
 #[test]
 fn plr2bw_a1_mounted_incomplete() {
     for kind in ["repair", "repair-failure"] {
-        plr2bw_mounted_guard(kind);
+        plr2bw_mounted_guard(kind, plr2bw_incomplete_refusal);
     }
 }
 #[test]
 fn plr2bw_a2_mounted_damaged() {
-    plr2bw_mounted_guard("damaged-filemark");
+    plr2bw_mounted_guard("damaged-filemark", plr2bw_damaged_refusal);
 }
 
 #[test]
@@ -6838,4 +6841,224 @@ fn plr2bw_fr1_whole_end_refuses_repair_binding() {
         .iter()
         .any(|c| matches!(c.opcode, 0x0a | 0x10 | 0x19)));
     f.actor.finish().unwrap();
+}
+
+/// Observe the complete second request before the actor validates its binding.
+#[test]
+fn plr2bw_fr1_second_request_echoes_binding() {
+    use crate::standalone_write::PLR2BW_FR1_LAST_REQUEST;
+    let mut f = Plr2bwMount::new(plr2a2a_fixture("open"));
+    let preview = f.preview();
+    let binding = plr2bw_echo(UUID, &preview, f.id.clone().into_iter().collect())
+        .repair
+        .unwrap();
+    let before = f.tags();
+    let result = f.actor.supersede_tail_repair(
+        "HAND",
+        |phrase, found, i| {
+            assert_eq!(phrase, preview.required_confirmation);
+            assert_eq!(found, preview.found);
+            assert_eq!(i, preview.inspection.as_ref());
+            Ok(Some(binding.clone()))
+        },
+        None,
+    );
+    let request = PLR2BW_FR1_LAST_REQUEST.with(|last| last.borrow().clone().unwrap());
+    assert_eq!(request.repair, Some(binding));
+    assert_eq!(
+        request.confirm_supersede,
+        Some(preview.required_confirmation)
+    );
+    assert_eq!(
+        request.observed_tape_log_sequence,
+        Some(preview.tape_log_sequence)
+    );
+    assert_eq!(request.expected_found, preview.found);
+    assert!(result.unwrap_err().to_string().contains(PLR2BW_INTERIM));
+    assert_eq!(f.tags(), before);
+    f.actor.finish().unwrap();
+}
+
+/// Plant a retained library decision after a real open-session preview.
+/// Reopening releases the preview actor's native lease; the contradiction uses
+/// the ended control's later-reference/retained-prefix authority fixture.
+fn plr2bw_fr1_open_guard(contradicted: bool) {
+    use remanence_state::{authority::TapeAuthorityView, library_log as lib};
+    use sha2::{Digest, Sha256};
+    let fixture = plr2a2a_fixture("open");
+    let config = fixture.state.config().clone();
+    let mut f = Plr2bwMount::new(fixture);
+    let preview = f.preview();
+    let request = plr2bw_echo(UUID, &preview, f.id.clone().into_iter().collect());
+    f.actor.finish().unwrap();
+    let Plr2bwMount {
+        actor,
+        world,
+        paths,
+        library,
+        _root: root,
+        cursor,
+        sequence,
+        ..
+    } = f;
+    drop(actor);
+    drop(library);
+    let mut state = StateHandle::open_with_config(paths.clone(), config.clone()).unwrap();
+    let authority = remanence_state::TapeAuthority::open(
+        paths.journal_dir.join("tapes"),
+        UUID,
+        &paths.sqlite_path,
+    )
+    .unwrap();
+    let mut lease = authority.acquire_exclusive().unwrap();
+    let snapshot = lease.freeze().unwrap();
+    assert_eq!(
+        snapshot
+            .tape_summary()
+            .open_session
+            .as_ref()
+            .unwrap()
+            .session_id,
+        [0xc7; 16]
+    );
+    assert_eq!(snapshot.log_reference().0, preview.tape_log_sequence);
+    let runtime = state.library_runtime();
+    let native = paths
+        .journal_dir
+        .join("tapes")
+        .join(format!("{}.remtape", uuid::Uuid::from_bytes(UUID).simple()));
+    let retained = std::fs::read(&native).unwrap();
+    if contradicted {
+        state.write_handle().project_tape_log(&snapshot).unwrap();
+        lease
+            .end_session(
+                [0xc7; 16],
+                "2026-12-15T00:00:00Z".into(),
+                remanence_state::tape_log::SessionEndReason::CleanClose,
+                None,
+                std::iter::empty(),
+            )
+            .unwrap();
+        let later = lease.freeze().unwrap();
+        runtime.refresh_native(&later).unwrap();
+        let at = runtime.native_reference(&later).unwrap();
+        runtime
+            .append(|a, v| {
+                a.verification_verdict(
+                    lib::VerificationVerdict {
+                        tape: at.tape,
+                        at: Some(at),
+                        outcome: lib::VerificationOutcome::VerifiedComplete,
+                        operation: [0x61; 16],
+                        damaged: lib::Bounded(vec![]),
+                        unprotected: None,
+                        modes: 1,
+                        edition_digest: None,
+                        progress: None,
+                    },
+                    AuditActor::System,
+                    SourceLayer::Layer4,
+                    v,
+                )
+            })
+            .unwrap();
+    } else {
+        let at = runtime.native_reference(&snapshot).unwrap();
+        runtime
+            .append(|a, v| {
+                a.supersede_tail(
+                    lib::SupersedeTail {
+                        at,
+                        operation: None,
+                        session_id: Some([0xc7; 16]),
+                        preview_digest: Some(Sha256::digest([]).into()),
+                        tail_file_count: 0,
+                    },
+                    AuditActor::System,
+                    SourceLayer::Layer5,
+                    v,
+                )
+            })
+            .unwrap();
+    }
+    drop(runtime);
+    drop(lease);
+    drop(authority);
+    if contradicted {
+        drop(state);
+        std::fs::write(&native, &retained).unwrap();
+        state = StateHandle::open_with_config(paths, config).unwrap();
+        let runtime = state.library_runtime();
+        for fence in state
+            .catalog()
+            .tape_io_admission_conflicts(&UUID, None)
+            .unwrap()
+        {
+            let n = fence
+                .quarantine_id
+                .strip_prefix("library:")
+                .unwrap()
+                .parse()
+                .unwrap();
+            runtime
+                .append(|a, v| {
+                    a.fence_released(
+                        lib::FenceReleased {
+                            fence: n,
+                            evidence: "fixture isolates open-session contradiction".into(),
+                            forced: false,
+                            detail: lib::Bounded(vec![]),
+                        },
+                        AuditActor::System,
+                        SourceLayer::Layer4,
+                        v,
+                    )
+                })
+                .unwrap();
+        }
+        state.write_handle().project_tape_log(&snapshot).unwrap();
+        assert!(runtime.contradicted(UUID));
+        assert!(runtime.projection_lag(UUID).is_none());
+    }
+    assert_eq!(std::fs::read(native).unwrap(), retained);
+    let expected = if contradicted {
+        format!(
+            "TornTailContradicted: {}",
+            crate::tape_admission::contradiction_text(UUID, "supersede-tail")
+        )
+    } else {
+        format!(
+            "TornTailAcknowledged: session acknowledged at tape-log sequence {}",
+            preview.tape_log_sequence
+        )
+    };
+    let before = plr2a2a_native_bytes(&state);
+    let mut f = Plr2bwMount::new(Plr2a2aFixture {
+        root,
+        world,
+        state,
+        cursor,
+        sequence,
+        acknowledged_sequence: None,
+        commands: Arc::new(Mutex::new(Vec::new())),
+    });
+    assert_eq!(f.refusal(request, "open session", &expected), expected);
+    for (path, bytes) in before {
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            bytes,
+            "refusal appended native evidence"
+        );
+    }
+    f.actor.finish().unwrap();
+}
+
+#[test]
+fn plr2bw_fr1_open_contradicted() {
+    plr2bw_fr1_open_guard(true);
+}
+
+#[test]
+fn plr2bw_fr1_open_acknowledged() {
+    plr2bw_fr1_open_guard(false);
 }

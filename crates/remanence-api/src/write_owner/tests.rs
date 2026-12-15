@@ -21418,23 +21418,25 @@ pub(crate) fn plr2bw_request(
 
 pub(crate) fn plr2bw_assert_guard(
     result: Result<pb::SupersedeTailResponse, Status>,
-    kind: &str,
-    c: u64,
-    n: u64,
+    expected: &str,
     ops: &[u8],
 ) {
     let status = result.expect_err("entry fence must refuse");
-    let expected = if kind == "damaged-filemark" {
-        format!("TornTailDamagedFilemark: the filemark at LBA {} did not read when the tape was fenced (fence {n}); supersede-tail cannot repair it. Copy the tape's files elsewhere, then retire it with rem tape retire.",c-1)
-    } else {
-        format!("TornTailRepairIncomplete: a repair of this tape was started (fence {n}) and did not complete; this build cannot resume it. The tape stays closed for writing and readable.")
-    };
     assert_eq!(status.message(), expected);
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);
     assert!(ops.is_empty(), "{ops:?}");
 }
 
-async fn plr2bw_daemon_guard(kind: &str) {
+/// Freeze the refusal independently of the planted fence kind.
+pub(crate) fn plr2bw_incomplete_refusal(_: u64, n: u64) -> String {
+    format!("TornTailRepairIncomplete: a repair of this tape was started (fence {n}) and did not complete; this build cannot resume it. The tape stays closed for writing and readable.")
+}
+
+pub(crate) fn plr2bw_damaged_refusal(c: u64, n: u64) -> String {
+    format!("TornTailDamagedFilemark: the filemark at LBA {} did not read when the tape was fenced (fence {n}); supersede-tail cannot repair it. Copy the tape's files elsewhere, then retire it with rem tape retire.",c-1)
+}
+
+async fn plr2bw_daemon_guard(kind: &str, expected: fn(u64, u64) -> String) {
     let f = Plr2bwDaemon::new(false, false).await;
     let tape = [0xd2; 16];
     let n = plr2bw_raise(
@@ -21454,7 +21456,7 @@ async fn plr2bw_daemon_guard(kind: &str) {
             .iter()
             .map(|c| c.opcode)
             .collect::<Vec<_>>();
-        plr2bw_assert_guard(reply, kind, f.cursor, n, &ops);
+        plr2bw_assert_guard(reply, &expected(f.cursor, n), &ops);
         assert_eq!(plr2a2a_daemon_recovery_tags(&f.state), before);
     }
 }
@@ -21462,12 +21464,12 @@ async fn plr2bw_daemon_guard(kind: &str) {
 #[tokio::test]
 async fn plr2bw_a1_daemon_incomplete() {
     for kind in ["repair", "repair-failure"] {
-        plr2bw_daemon_guard(kind).await;
+        plr2bw_daemon_guard(kind, plr2bw_incomplete_refusal).await;
     }
 }
 #[tokio::test]
 async fn plr2bw_a2_daemon_damaged() {
-    plr2bw_daemon_guard("damaged-filemark").await;
+    plr2bw_daemon_guard("damaged-filemark", plr2bw_damaged_refusal).await;
 }
 
 #[tokio::test]

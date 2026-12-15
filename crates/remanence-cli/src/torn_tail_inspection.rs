@@ -37,17 +37,17 @@ fn prompt(
 
 /// Use the display name only to ask for a statement. The service checks each
 /// bare id against retained placement, including when a name was a fallback.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn confirm_repair(
     expected: &str,
     inspection: &pb::TornTailInspection,
     phrase: Option<&str>,
     restored: Option<&str>,
     originals: &[String],
+    interactive: bool,
     input: &mut dyn std::io::BufRead,
     err: &mut dyn std::io::Write,
 ) -> Result<pb::SupersedeRepairConfirmation, String> {
-    use std::io::IsTerminal;
-    let interactive = std::io::stdin().is_terminal();
     let mut collect = || -> Result<_, String> {
         let phrase = match phrase {
             None if interactive => prompt(
@@ -359,4 +359,85 @@ pub(crate) fn daemon_put_error(status: tonic::Status) -> crate::DaemonClientErro
         error.message = decorate_put(error.message, &sentence);
     }
     error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The caller's policy controls prompting and whether input may be read.
+    #[test]
+    fn plr2bw_fr1_confirm_repair_interactivity() {
+        let inspection = pb::TornTailInspection {
+            native_reference: Some(pb::SupersedeNativeReference {
+                sequence: Some(7),
+                record_digest: Some(vec![3; 32]),
+                binding: Some(pb::supersede_native_reference::SupersedePreviewBinding {
+                    session_id: Some(vec![4; 16]),
+                    cursor_partition: Some(0),
+                    cursor_lba: Some(12),
+                }),
+            }),
+            path: pb::SupersedePath::Repair as i32,
+            shape: pb::TornTailShape::TornFile as i32,
+            ..Default::default()
+        };
+        let mut input = std::io::Cursor::new(b"SUPERSEDE TEST\nno\n");
+        let mut errors = Vec::new();
+        let binding = confirm_repair(
+            "SUPERSEDE TEST",
+            &inspection,
+            None,
+            None,
+            &[],
+            true,
+            &mut input,
+            &mut errors,
+        )
+        .unwrap();
+        assert_eq!(
+            binding,
+            pb::SupersedeRepairConfirmation {
+                preview_reference: inspection.native_reference.clone(),
+                restored_state: pb::RestoredStateAnswer::NotRestored as i32,
+                originals_held: vec![],
+                path: inspection.path,
+                shape: inspection.shape,
+            }
+        );
+        assert_eq!(input.position(), input.get_ref().len() as u64);
+        let prompts = String::from_utf8(errors).unwrap();
+        assert!(prompts.contains("Type \"SUPERSEDE TEST\""));
+        assert!(prompts.contains("Was the state restored"));
+
+        struct NoRead;
+        impl std::io::Read for NoRead {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                panic!("non-interactive read");
+            }
+        }
+        impl std::io::BufRead for NoRead {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                panic!("non-interactive fill_buf");
+            }
+            fn consume(&mut self, _: usize) {
+                panic!("non-interactive consume");
+            }
+        }
+        let error = confirm_repair(
+            "SUPERSEDE TEST",
+            &inspection,
+            None,
+            None,
+            &[],
+            false,
+            &mut NoRead,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "inspection only: nothing was written; supply --confirm-supersede \"SUPERSEDE TEST\""
+        );
+    }
 }

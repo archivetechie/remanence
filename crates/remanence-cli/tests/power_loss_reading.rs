@@ -223,16 +223,36 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_plain_pool(false)
+    }
+    /// A plain pool leaves a named object, rather than a sidecar, in the stretch.
+    fn with_plain_pool(plain: bool) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_owned();
         let mut world = VirtualWorld::single_drive("PLR-LIB", BAY, SERIAL, 0x400, 0);
         world.put_tape_in_drive(BAY, TAPE, None, VirtualTape::empty(1 << 30, 262144));
         let world = Arc::new(Mutex::new(world));
-        let output = command(
-            &root,
-            &world,
-            &["tape", "init", "--label", TAPE, "--generation", "L9"],
-        );
+        let mut init = vec!["tape", "init", "--label", TAPE, "--generation", "L9"];
+        if plain {
+            let output = run(
+                &root,
+                &world,
+                &[
+                    "rem",
+                    "--allow-untrusted-state-volume",
+                    "--json",
+                    "pool",
+                    "new",
+                    "plain",
+                    "--scheme",
+                    "none",
+                ],
+                Arc::new(Mutex::new(None)),
+            );
+            assert_eq!(output.code, ExitCode::SUCCESS, "{output:?}");
+            init.extend(["--pool", "plain"]);
+        }
+        let output = command(&root, &world, &init);
         assert_eq!(output.code, ExitCode::SUCCESS, "init: {output:?}");
         for n in 0..3 {
             let path = root.join(format!("file-{n}.txt"));
@@ -1332,7 +1352,7 @@ fn plr2a2b_u2_json_inspection_refuses_confirmation() {
             "--acknowledge-tape",
             TAPE,
             "--confirm-supersede",
-            "SUPERSEDE TAPE",
+            "SUPERSEDE PLR001L9",
         ],
     );
     plr2a2b_assert_inspection(
@@ -1546,7 +1566,7 @@ fn plr2bw_a7_standalone_repair_stops_after_step_one() {
 
 /// Re-run a marked inner test with real process streams and a bounded lifetime.
 /// Output files keep pipe capacity from masquerading as a drive-actor deadlock.
-fn plr2bw_fr1_child(inner: &str, terminal_stdin: bool) {
+fn plr2bw_fr1_child(inner: &str, terminal_stdin: bool) -> (String, String) {
     use std::{
         fs::File,
         process::{Command, Stdio},
@@ -1589,6 +1609,78 @@ fn plr2bw_fr1_child(inner: &str, terminal_stdin: bool) {
         status.success(),
         "{inner}: {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
+    (stdout, stderr)
+}
+
+/// Exercise exactly the live stream arrangement with an actor-thread phase line.
+#[test]
+fn plr2bw_fr1_live_writers() {
+    let (stdout, stderr) = plr2bw_fr1_child("plr2bw_fr1_live_writers_inner", false);
+    let result: serde_json::Value = serde_json::from_str(
+        stdout
+            .lines()
+            .find_map(|line| line.find('{').map(|at| &line[at..]))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["status"], "inspection_only");
+    assert_eq!(result["ok"], false);
+    assert!(
+        stderr.contains("Looking after the committed boundary."),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn plr2bw_fr1_live_writers_inner() {
+    if std::env::var("PLR2BW_FR1_CHILD").as_deref() != Ok("plr2bw_fr1_live_writers_inner") {
+        return;
+    }
+    let f = Fixture::new();
+    let world = f.reset_measured(true);
+    let trace = Arc::new(Mutex::new(IoTrace::default()));
+    let code = remanence_cli::run_with_standalone_test_process_io(
+        &[
+            "rem",
+            "--allow-untrusted-state-volume",
+            "--json",
+            "tape",
+            "supersede-tail",
+            "--acknowledge-tape",
+            TAPE,
+            "--device",
+            DEVICE,
+            "--allow-device",
+            SERIAL,
+        ],
+        &f.root.join("home"),
+        &f.root.join("xdg-state"),
+        &f.root.join("absent-config.toml"),
+        &f.root.join("locks"),
+        vec![DeviceAttachment {
+            sg_path: DEVICE.into(),
+            sysfs_path: "/virtual/plr-sys".into(),
+        }],
+        |_| {
+            Ok(Box::new(CaptureTransport {
+                inner: ModelTransport::new(world.clone(), DeviceRole::Drive { bay: BAY }),
+                world: world.clone(),
+                root: f.root.clone(),
+                capture: Arc::new(Mutex::new(None)),
+                trace: trace.clone(),
+            }) as Box<dyn SgTransport>)
+        },
+    );
+    assert_eq!(code, ExitCode::FAILURE);
+    let trace = trace.lock().unwrap();
+    assert_eq!(
+        trace.commands.iter().filter(|cmd| cmd[0] == 0x11).count(),
+        1
+    );
+    assert!(!trace
+        .commands
+        .iter()
+        .any(|cmd| matches!(cmd[0], 0x0a | 0x10 | 0x19)));
 }
 
 /// Keep an unwritten PTY master alive while the child sees a terminal on stdin.
@@ -1646,5 +1738,74 @@ fn plr2bw_fr1_test_input_on_terminal_inner() {
         &output,
         "inspection only: nothing was written; supply --confirm-supersede \"SUPERSEDE PLR001L9\"",
         &f,
+    );
+}
+
+/// A bare original id reaches the repair; omitting it sends only the preview.
+#[test]
+fn plr2bw_fr1_original_held_statement() {
+    let f = Fixture::with_plain_pool(true);
+    let args = [
+        "tape",
+        "supersede-tail",
+        "--acknowledge-tape",
+        TAPE,
+        "--confirm-supersede",
+        "SUPERSEDE PLR001L9",
+        "--restored-state",
+        "no",
+    ];
+    let world = f.reset_measured(true);
+    let output = command(&f.root, &world, &args);
+    no_write(&output);
+    assert_eq!(output.code, ExitCode::FAILURE, "{output:?}");
+    let value = envelope(&output);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["status"], "inspection_only");
+    let error = value["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("inspection only: nothing was written; "),
+        "{value}"
+    );
+    assert!(error.contains("--original-held"), "{value}");
+    let inspection = &value["result"]["inspection"];
+    assert_eq!(inspection["path"], "repair");
+    let files = inspection["stretch"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["condition"], "statement_needed");
+    let id = files[0]["name"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("object ")
+        .unwrap();
+    assert_eq!(
+        output
+            .trace
+            .commands
+            .iter()
+            .filter(|cmd| cmd[0] == 0x11)
+            .count(),
+        1
+    );
+    let world = f.reset_measured(true);
+    let mut args = args.to_vec();
+    args.extend(["--original-held", id]);
+    let output = command(&f.root, &world, &args);
+    no_write(&output);
+    assert_eq!(output.code, ExitCode::FAILURE, "{output:?}");
+    assert!(
+        output.out.contains(
+            "SupersedeRepairInterim: this development build stops the repair after step 1."
+        ),
+        "{output:?}"
+    );
+    assert_eq!(
+        output
+            .trace
+            .commands
+            .iter()
+            .filter(|cmd| cmd[0] == 0x11)
+            .count(),
+        2
     );
 }
