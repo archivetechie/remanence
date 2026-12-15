@@ -4476,6 +4476,37 @@ pub(crate) fn refuse_sealed_tape(index: &CatalogIndex, tape: TapeUuid) -> Result
     Ok(())
 }
 
+/// Observe the reservation at the worker handoff, isolated by library and tape.
+#[cfg(test)]
+pub(crate) mod before_closeout_wake {
+    type Key = ([u8; 16], super::TapeUuid);
+    type Observers = std::collections::HashMap<Key, std::sync::mpsc::Sender<bool>>;
+    static OBSERVERS: std::sync::LazyLock<std::sync::Mutex<Observers>> =
+        std::sync::LazyLock::new(Default::default);
+
+    pub(crate) fn observe(key: Key) -> std::sync::mpsc::Receiver<bool> {
+        let (send, receive) = std::sync::mpsc::channel();
+        assert!(OBSERVERS.lock().unwrap().insert(key, send).is_none());
+        receive
+    }
+
+    pub(super) fn check(state: &super::ApiState, tape: super::TapeUuid) {
+        if let Some(runtime) = state.catalog.library_runtime() {
+            let key = (runtime.manifest().library_uuid(), tape);
+            let observer = OBSERVERS.lock().unwrap().remove(&key);
+            if let Some(send) = observer {
+                let acquired = state
+                    .drive_pool
+                    .as_ref()
+                    .unwrap()
+                    .reserve_tape(tape)
+                    .is_ok();
+                send.send(acquired).unwrap();
+            }
+        }
+    }
+}
+
 /// Maintenance owns the exact tape and drive through the closeout barrier and
 /// publication; a disconnected operation watcher does not release ownership.
 pub(crate) async fn closeout_tape(
@@ -4497,14 +4528,22 @@ pub(crate) async fn closeout_tape(
             .map_err(status_from_state_error)
     });
     let result = match fenced {
-        Err(error) => Err(error),
-        Ok(true) => Err(crate::closeout_obligation::RetryCause::Operator.attach(
-            Status::failed_precondition("terminal recovery blocked by active tape-I/O fence"),
-        )),
+        Err(error) => {
+            drop(reservation);
+            Err(error)
+        }
+        Ok(true) => {
+            drop(reservation);
+            Err(crate::closeout_obligation::RetryCause::Operator.attach(
+                Status::failed_precondition("terminal recovery blocked by active tape-I/O fence"),
+            ))
+        }
         Ok(false) => {
             closeout_tape_reserved(state, tape_uuid, expected_pool, progress, reservation).await
         }
     };
+    #[cfg(test)]
+    before_closeout_wake::check(state, tape_uuid);
     state.closeout_work.wake_tape(tape_uuid);
     result
 }
@@ -5450,6 +5489,7 @@ mod tests {
                     supersede_tail(
                         &state,
                         pb::SupersedeTailRequest {
+                            repair: None,
                             observed_tape_log_sequence: None,
                             tape_uuid: POOL_TAPE_A.to_vec(),
                             ..Default::default()

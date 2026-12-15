@@ -1636,6 +1636,7 @@ fn acknowledge_typed_tail(
         BARCODE,
         AuditActor::System,
         false,
+        None,
         |required, found, sequence| {
             recovery["preview"] = typed_tail_preview(required, found, sequence, receipts, &before);
             preview = Some((required.to_owned(), found.to_vec(), sequence));
@@ -1676,6 +1677,7 @@ fn acknowledge_typed_tail(
         BARCODE,
         AuditActor::System,
         true,
+        None,
         |required, current, current_sequence| {
             if current_sequence != sequence || required != confirmation || current != found {
                 return Err("supersede preview changed before confirmation".into());

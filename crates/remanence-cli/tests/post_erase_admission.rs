@@ -1033,7 +1033,21 @@ fn plr2a2b_u5_named_file_inspection() {
     assert_eq!(value["status"], "inspection_only");
     assert_eq!(value["result"]["inspection"]["site"], "inspection");
     let inspection = &value["result"]["inspection"];
-    assert_eq!(inspection.as_object().unwrap().len(), 14);
+    assert_eq!(inspection.as_object().unwrap().len(), 15);
+    let summary = snapshot.summary();
+    let sequence = summary.last_closed_sequence;
+    let digest = snapshot.record_evidence(sequence).unwrap().unwrap().digest;
+    let session = summary.last_session_end.as_ref().unwrap().session_id;
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(
+        inspection["native_reference"],
+        serde_json::json!({
+            "sequence":sequence, "record_digest":hex(&digest),
+            "binding":{"session_id":hex(&session), "cursor_partition":summary.cursor.partition,"cursor_lba":f.c}
+        })
+    );
+    assert_eq!(value["result"]["tape_log_sequence"], sequence);
+    assert_eq!(summary.cursor.lba, f.c);
     assert_eq!(value["result"]["mark_measured"], false, "{value}");
     assert_eq!(inspection["shape"], "nothing_readable");
     assert_eq!(inspection["path"], "repair");

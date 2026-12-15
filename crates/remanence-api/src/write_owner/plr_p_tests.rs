@@ -272,3 +272,55 @@ async fn plr_p_closeout_refuses_before_dispatch() {
         .await
         .unwrap();
 }
+
+/// Both early exits must hand the same tape back before waking closeout.
+#[tokio::test]
+async fn plr2bw_a11_reservation_at_wake() {
+    let mut acquired = Vec::new();
+    for fenced in [false, true] {
+        let root = DurabilityRoot::new(BARCODE, true);
+        let world = model_world(BARCODE, true);
+        typed_due_tape(&root, world.clone()).await;
+        let mut state = root.api_state();
+        state.library_snapshot = Some(library_snapshot_cell(
+            world.lock().unwrap().library_snapshot(),
+        ));
+        let (changer, _changer_rx) = mpsc::channel(2);
+        let (drive, _drive_rx) = mpsc::channel(2);
+        state.drive_pool = Some(DrivePool::new_for_library(
+            LIBRARY,
+            changer,
+            HashMap::from([(BAY, drive)]),
+            Arc::new(HashMap::from([(BAY, AtomicBool::new(false))])),
+        ));
+        let progress = crate::closeout_progress::CloseoutProgress::for_owner(
+            &TerminalAuthority::from_api(&state).unwrap(),
+            TAPE,
+            true,
+        )
+        .unwrap();
+        if fenced {
+            fence_tape(&root);
+        } else {
+            state.index_path = Arc::new(root.path().to_owned());
+            assert!(state.index().is_err());
+        }
+        let observation = crate::mount::before_closeout_wake::observe((
+            root.state.library_runtime().manifest().library_uuid(),
+            TAPE,
+        ));
+        let status = crate::mount::closeout_tape(&state, TAPE, None, progress)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            status.code(),
+            if fenced {
+                tonic::Code::FailedPrecondition
+            } else {
+                tonic::Code::Internal
+            }
+        );
+        acquired.push(observation.try_recv().unwrap());
+    }
+    assert_eq!(acquired, [true, true], "catalogue error, then fenced");
+}

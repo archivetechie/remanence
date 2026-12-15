@@ -208,7 +208,8 @@ crates/remanence-api/src/tape_verification.rs::record_started::audit-append	1
 crates/remanence-api/src/write_owner/cleaning_source.rs::fence::audit-append	1
 crates/remanence-api/src/write_owner/cleaning_source.rs::release::audit-append	1
 crates/remanence-api/src/write_owner/mounted_commands.rs::event::AuditEvent::SessionOpened	1
-crates/remanence-api/src/write_owner/tail_recovery.rs::supersede_mounted_tail::audit-append	3
+crates/remanence-api/src/write_owner/tail_recovery.rs::release_recovery_fences::audit-append	1
+crates/remanence-api/src/write_owner/tail_recovery.rs::supersede_mounted_tail::audit-append	1
 crates/remanence-api/src/write_owner/write_session.rs::raise_tape_io_fence::audit-append	1
 crates/remanence-state/src/library_log/store.rs::record_lost_fence::audit-append	1
 crates/remanence-state/src/library_runtime/motion.rs::confirm_inventory::audit-append	2

@@ -67,7 +67,7 @@ crates/remanence-api/src/write_owner/cleaning_source.rs::<module>::library_log	1
 crates/remanence-api/src/write_owner/reconcile.rs::<module>::library_log	1
 crates/remanence-api/src/write_owner/robotics.rs::<module>::library_log	1
 crates/remanence-api/src/write_owner/session_tail.rs::write_file::library_log	1
-crates/remanence-api/src/write_owner/tail_recovery.rs::supersede_mounted_tail::library_log	1
+crates/remanence-api/src/write_owner/tail_recovery.rs::<module>::library_log	1
 crates/remanence-api/src/write_owner/terminal_finalize.rs::accept_manual_finalize_library::library_log	1
 crates/remanence-api/src/write_owner/terminal_finalize.rs::finish_terminal_tail::library_log	2
 crates/remanence-api/src/write_owner/terminal_finalize.rs::preflight_manual_finalize_cancellable::library_log	1

@@ -15,6 +15,12 @@ pub(crate) struct TapeSupersedeArgs {
     /// Supply the exact confirmation phrase returned by the recovery preview.
     #[arg(long)]
     confirm_supersede: Option<String>,
+    /// Was this state restored from an older copy?
+    #[arg(long, value_parser = ["no", "yes"])]
+    restored_state: Option<String>,
+    /// State that you hold this original. Repeat for each requested object.
+    #[arg(long, value_name = "object-id")]
+    original_held: Vec<String>,
     /// Daemon gRPC endpoint.
     #[arg(long, default_value = super::DEFAULT_DAEMON_ENDPOINT)]
     endpoint: String,
@@ -62,12 +68,15 @@ fn run_connected(
 ) -> ExitCode {
     let result = (|| -> Result<(), String> {
         let mut request = pb::SupersedeTailRequest {
+            repair: None,
             observed_tape_log_sequence: None,
             tape_uuid: tape.as_bytes().to_vec(),
             ack_tape_uuid: tape.as_bytes().to_vec(),
             confirm_supersede: None,
             expected_found: Vec::new(),
         };
+        writeln!(err, "{}", crate::torn_tail_inspection::LOOK_ESTIMATE)
+            .map_err(|e| e.to_string())?;
         let preview = runtime
             .block_on(client.supersede_tail(request.clone()))
             .map_err(|e| e.to_string())?
@@ -82,37 +91,52 @@ fn run_connected(
                 )
             )
             .map_err(|e| e.to_string())?;
-            return Err(
-                crate::torn_tail_inspection::refusal(args.confirm_supersede.is_some()).into(),
-            );
-        }
-        writeln!(err, "Tail to discard: {}", preview.found.join(", "))
-            .map_err(|e| e.to_string())?;
-        let confirmation = match &args.confirm_supersede {
-            Some(value) => value.clone(),
-            None => {
-                if !std::io::stdin().is_terminal() {
-                    return Err(format!(
-                        "non-interactive supersede requires --confirm-supersede {:?}",
-                        preview.required_confirmation
-                    ));
-                }
-                write!(
-                    err,
-                    "Type {:?} to discard this tail: ",
-                    preview.required_confirmation
-                )
-                .map_err(|e| e.to_string())?;
-                err.flush().map_err(|e| e.to_string())?;
-                let mut line = String::new();
-                input.read_line(&mut line).map_err(|e| e.to_string())?;
-                line.trim_end_matches(['\r', '\n']).to_owned()
+            if inspection.path != pb::SupersedePath::Repair as i32 {
+                return Err(
+                    crate::torn_tail_inspection::refusal(args.confirm_supersede.is_some()).into(),
+                );
             }
-        };
-        if confirmation != preview.required_confirmation {
-            return Err("supersede confirmation did not match".into());
+            out.flush().map_err(|e| e.to_string())?;
+            request.repair = Some(crate::torn_tail_inspection::confirm_repair(
+                &preview.required_confirmation,
+                inspection,
+                args.confirm_supersede.as_deref(),
+                args.restored_state.as_deref(),
+                &args.original_held,
+                input,
+                err,
+            )?);
+            writeln!(err, "{}", crate::torn_tail_inspection::REPAIR_ESTIMATE)
+                .map_err(|e| e.to_string())?;
+        } else {
+            writeln!(err, "Tail to discard: {}", preview.found.join(", "))
+                .map_err(|e| e.to_string())?;
+            let confirmation = match &args.confirm_supersede {
+                Some(value) => value.clone(),
+                None => {
+                    if !std::io::stdin().is_terminal() {
+                        return Err(format!(
+                            "non-interactive supersede requires --confirm-supersede {:?}",
+                            preview.required_confirmation
+                        ));
+                    }
+                    write!(
+                        err,
+                        "Type {:?} to discard this tail: ",
+                        preview.required_confirmation
+                    )
+                    .map_err(|e| e.to_string())?;
+                    err.flush().map_err(|e| e.to_string())?;
+                    let mut line = String::new();
+                    input.read_line(&mut line).map_err(|e| e.to_string())?;
+                    line.trim_end_matches(['\r', '\n']).to_owned()
+                }
+            };
+            if confirmation != preview.required_confirmation {
+                return Err("supersede confirmation did not match".into());
+            }
         }
-        request.confirm_supersede = Some(confirmation);
+        request.confirm_supersede = Some(preview.required_confirmation);
         request.observed_tape_log_sequence = Some(preview.tape_log_sequence);
         request.expected_found = preview.found;
         let completed = runtime
@@ -173,6 +197,8 @@ mod tests {
                 tape_uuid: uuid.into(),
                 ack_tape_uuid: uuid::Uuid::nil().to_string(),
                 confirm_supersede: None,
+                restored_state: None,
+                original_held: vec![],
                 endpoint: "invalid://must-not-connect".into(),
             },
             &mut std::io::empty(),
@@ -198,6 +224,11 @@ mod tests {
             let mut requests = self.requests.lock().unwrap();
             requests.push(request.into_inner());
             let mut reply = self.preview.clone();
+            if requests.len() == 2 && requests[1].repair.is_some() {
+                return Err(Status::failed_precondition(
+                    "SupersedeRepairInterim: this development build stops the repair after step 1.",
+                ));
+            }
             reply.completed = requests.len() == 2;
             Ok(tonic::Response::new(reply))
         }
@@ -341,6 +372,7 @@ mod tests {
         pb::SupersedeTailResponse {
             tape_log_sequence: 41,
             inspection: Some(pb::TornTailInspection {
+                native_reference: None,
                 shape: 0,
                 stretch: None,
                 path: 0,
@@ -363,6 +395,15 @@ mod tests {
     fn catalog_exchange(
         preview: pb::SupersedeTailResponse,
         confirmation: Option<&str>,
+    ) -> (ExitCode, String, String, Vec<pb::SupersedeTailRequest>) {
+        catalog_with_answers(preview, confirmation, None, &[])
+    }
+
+    fn catalog_with_answers(
+        preview: pb::SupersedeTailResponse,
+        confirmation: Option<&str>,
+        restored: Option<&str>,
+        originals: &[&str],
     ) -> (ExitCode, String, String, Vec<pb::SupersedeTailRequest>) {
         let runtime = crate::daemon_runtime().unwrap();
         let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -391,6 +432,8 @@ mod tests {
             tape_uuid: tape.to_string(),
             ack_tape_uuid: tape.to_string(),
             confirm_supersede: confirmation.map(str::to_owned),
+            restored_state: restored.map(str::to_owned),
+            original_held: originals.iter().map(|id| (*id).to_owned()).collect(),
             endpoint: "unused".into(),
         };
         let mut out = Vec::new();
@@ -434,7 +477,7 @@ Files the tape log names after the boundary (from the log, not read from the tap
 Whether a filemark or end-of-data mark follows the boundary was not measured.\n");
         assert_eq!(
             err,
-            "error: inspection only: this build cannot discard this tail; this command changed nothing on the tape\n"
+            "Looking after the committed boundary. This can take minutes, up to 3,600 s.\nerror: inspection only: this build cannot discard this tail; this command changed nothing on the tape\n"
         );
         assert!(!out.contains("Tail to discard") && !err.contains("Tail to discard"));
     }
@@ -451,7 +494,7 @@ Whether a filemark or end-of-data mark follows the boundary was not measured.\n"
         assert_eq!(code, ExitCode::FAILURE);
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].confirm_supersede, None);
-        assert_eq!(err, "error: SupersedeInspectionOnly: --confirm-supersede cannot discard a torn tail in this build\n");
+        assert_eq!(err, "Looking after the committed boundary. This can take minutes, up to 3,600 s.\nerror: SupersedeInspectionOnly: --confirm-supersede cannot discard a torn tail in this build\n");
         assert_eq!(out, "Tape 07070707-0707-0707-0707-070707070707: inspection only; this command wrote nothing to the tape and discarded nothing.\n\
 Site: open-scan.\n\
 Committed boundary: partition 2, block 100.\n\
@@ -487,7 +530,7 @@ Whether a filemark or end-of-data mark follows the boundary was not measured.\n"
             out,
             "Tape 07070707-0707-0707-0707-070707070707 tail superseded; append is available.\n"
         );
-        assert_eq!(err, "Tail to discard: object-id\n");
+        assert_eq!(err, "Looking after the committed boundary. This can take minutes, up to 3,600 s.\nTail to discard: object-id\n");
     }
 
     /// Assert the complete output including newlines, unknowns, and both copy verdicts.
@@ -556,7 +599,7 @@ Whether a filemark or end-of-data mark follows the boundary was not measured.\n"
             files[3],
             serde_json::json!({"name":"object unnamed","condition":"copy_elsewhere","copy_tape":null,"copy_verified_at":null})
         );
-        let measured="After that block, one SPACE over one filemark crossed none: the file at the boundary has no closing filemark.";
+        let measured = "One SPACE probed for the closing filemark and crossed none.";
         let unmeasured =
             "Whether a filemark or end-of-data mark follows the boundary was not measured.";
         for (shape, key, blocks, bytes, head, read, description, last) in [
@@ -576,7 +619,7 @@ Whether a filemark or end-of-data mark follows the boundary was not measured.\n"
                 0,
                 91484,
                 "unrecognised",
-                "moved part of a block",
+                "failed after accounting for 91484 bytes",
                 "a torn file at the boundary",
                 measured,
             ),
@@ -630,7 +673,12 @@ Files with data in the stretch:
   object left?middle?right: no copy on another tape that a repair may rely on; a repair would need your statement about it.
   tape_index_replica file 6: not covered by a repair in this build.
 Path a repair would take: repair.
-{last}\n"));
+{last}
+C is the committed boundary at block 100. The repair will record the end of data again after the filemark at C−1, discarding everything after C.
+If an orchestrator wrote this tape, the repair runs on your statement only.
+Looking after C on each call can take minutes, up to 3,600 s. Reload time is unmeasured.
+Allow 30-77 s each for four long LOCATEs and five REWINDs (six on standalone), measured near BOT on one drive.
+The final SPACE to end of data can take up to 3,600 s.\n"));
         }
         i.shape = 99;
         i.path = 99;
@@ -668,5 +716,157 @@ Shape: not classified.";
             "unknown"
         );
         assert_eq!(show(&i),format!("{empty}\nFiles with data in the stretch:\n  other: condition not reported.\nPath a repair would take: whole end.\n{unmeasured}\n"));
+    }
+
+    #[test]
+    fn plr2bw_a7_daemon_exchange() {
+        use crate::torn_tail_inspection::inspection_json;
+        use pb::supersede_native_reference::SupersedePreviewBinding;
+        let mut preview = inspection_preview();
+        preview.required_confirmation = "SUPERSEDE LABEL".into();
+        let inspection = preview.inspection.as_mut().unwrap();
+        assert_eq!(
+            inspection_json(inspection)["native_reference"],
+            serde_json::Value::Null
+        );
+        inspection.native_reference = Some(pb::SupersedeNativeReference {
+            binding: Some(SupersedePreviewBinding::default()),
+            ..Default::default()
+        });
+        assert_eq!(
+            inspection_json(inspection)["native_reference"],
+            serde_json::json!({
+                "sequence":null,"record_digest":null,"binding":{"session_id":null,"cursor_partition":null,"cursor_lba":null}
+            })
+        );
+        let reference = pb::SupersedeNativeReference {
+            sequence: Some(41),
+            record_digest: Some(vec![0xab; 32]),
+            binding: Some(SupersedePreviewBinding {
+                session_id: Some(vec![0xcd; 16]),
+                cursor_partition: Some(0),
+                cursor_lba: Some(100),
+            }),
+        };
+        inspection.native_reference = Some(reference.clone());
+        inspection.site = "inspection".into();
+        inspection.cursor_partition = 0;
+        inspection.failing_lba = 100;
+        inspection.blocks_read = 1;
+        inspection.path = pb::SupersedePath::Repair as i32;
+        inspection.shape = pb::TornTailShape::TornFile as i32;
+        inspection.stretch = Some(pb::TornTailStretch {
+            first_position: Some(98),
+            position_count: Some(2),
+            files: ["object retained", "object second"]
+                .map(|name| pb::TornTailStretchFile {
+                    name: name.into(),
+                    condition: pb::TornTailCondition::StatementNeeded as i32,
+                    ..Default::default()
+                })
+                .to_vec(),
+        });
+        let phrase = Some("SUPERSEDE LABEL");
+        let ids = ["retained", "second"];
+        let (code, out, err, requests) =
+            catalog_with_answers(preview.clone(), phrase, Some("no"), &ids);
+        assert_eq!(requests.len(), 2);
+        let empty = pb::SupersedeTailRequest {
+            tape_uuid: vec![7; 16],
+            ack_tape_uuid: vec![7; 16],
+            ..Default::default()
+        };
+        assert_eq!(requests[0], empty);
+        assert_eq!(
+            requests[1],
+            pb::SupersedeTailRequest {
+                confirm_supersede: Some("SUPERSEDE LABEL".into()),
+                observed_tape_log_sequence: Some(41),
+                expected_found: vec![],
+                repair: Some(pb::SupersedeRepairConfirmation {
+                    preview_reference: Some(reference),
+                    path: pb::SupersedePath::Repair as i32,
+                    shape: pb::TornTailShape::TornFile as i32,
+                    restored_state: pb::RestoredStateAnswer::NotRestored as i32,
+                    originals_held: vec!["retained".into(), "second".into()]
+                }),
+                ..empty
+            }
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(out.contains("  object retained: no copy on another tape"));
+        assert!(out.contains("C is the committed boundary at block 100. The repair will record the end of data again after the filemark at C−1, discarding everything after C.
+If an orchestrator wrote this tape, the repair runs on your statement only.
+Looking after C on each call can take minutes, up to 3,600 s. Reload time is unmeasured.
+Allow 30-77 s each for four long LOCATEs and five REWINDs (six on standalone), measured near BOT on one drive.
+The final SPACE to end of data can take up to 3,600 s."));
+        assert!(err.starts_with("Looking after the committed boundary. This can take minutes, up to 3,600 s.\nLooking after C on each call can take minutes, up to 3,600 s. Reload time is unmeasured.
+Allow 30-77 s each for four long LOCATEs and five REWINDs (six on standalone), measured near BOT on one drive.
+The final SPACE to end of data can take up to 3,600 s.\nerror: "),"{err}");
+        assert!(err.contains("SupersedeRepairInterim:"));
+        for (answer, originals, missing) in [
+            (None, &ids[..], "--restored-state"),
+            (
+                Some("no"),
+                &["object retained", "second"][..],
+                "--original-held retained",
+            ),
+            (Some("no"), &["retained"][..], "--original-held second"),
+        ] {
+            let (code, _, err, requests) =
+                catalog_with_answers(preview.clone(), phrase, answer, originals);
+            assert_eq!(requests.len(), 1);
+            assert_eq!(code, ExitCode::FAILURE);
+            assert!(
+                err.contains("inspection only: nothing was written; ") && err.contains(missing),
+                "{err}"
+            );
+        }
+        preview
+            .inspection
+            .as_mut()
+            .unwrap()
+            .stretch
+            .as_mut()
+            .unwrap()
+            .files[0]
+            .name = "object file 1".into();
+        let (_, _, err, requests) =
+            catalog_with_answers(preview, phrase, Some("no"), &["file 1", "second"]);
+        assert_eq!(requests.len(), 1);
+        assert!(err.contains("no object id"), "{err}");
+    }
+
+    #[test]
+    fn plr2bw_a10_daemon_and_json_read_counts() {
+        for n in [262144, 91484] {
+            let mut preview = inspection_preview();
+            let i = preview.inspection.as_mut().unwrap();
+            i.site = "inspection".into();
+            i.blocks_read = 0;
+            i.failing_lba = i.cursor_lba;
+            i.accounted_bytes = Some(n);
+            i.host_bytes = Some(n);
+            i.read_sense = "03/11/00".into();
+            i.path = pb::SupersedePath::Repair as i32;
+            i.shape = pb::TornTailShape::TornFile as i32;
+            let json = crate::torn_tail_inspection::inspection_json(i);
+            let standalone = crate::torn_tail_inspection::render("TEST", &json);
+            let (_, daemon, _, requests) = catalog_exchange(preview, None);
+            assert_eq!(requests.len(), 1);
+            for rendered in [daemon, standalone] {
+                assert!(
+                    rendered.contains(&format!(
+                        "READ at block 100 failed after accounting for {n} bytes; sense 03/11/00."
+                    )),
+                    "{rendered}"
+                );
+                assert!(rendered
+                    .contains("One SPACE probed for the closing filemark and crossed none."));
+                assert!(
+                    !rendered.contains("part of a block") && !rendered.contains("After that block")
+                );
+            }
+        }
     }
 }

@@ -1,7 +1,170 @@
 //! Explicit tail recovery shared by the mounted and library drive actors.
+use crate::pb;
 use remanence_library::{DriveHandle, DriveHandleSource};
 use remanence_state::authority::TapeAuthorityView;
-use remanence_state::{AuditActor, SourceLayer};
+use remanence_state::{
+    library_log as lib, library_runtime::LibraryRuntime, AuditActor, SourceLayer,
+};
+
+/// Subtypes of an append refusal. Only the live typed cause can give detail this meaning.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RefusalKind {
+    Repair,
+    RepairFailure,
+    DamagedFilemark,
+    Other,
+}
+
+pub(super) fn refusal_kind(raise: &lib::FenceRaised) -> Option<RefusalKind> {
+    if raise.cause != lib::FenceCause::AppendAdmissionRefused {
+        return None;
+    }
+    raise
+        .detail
+        .0
+        .iter()
+        .find_map(|lib::DiagnosticEntry(key, value)| {
+            let lib::DiagnosticValue::Text(text) = value else {
+                return None;
+            };
+            if key.as_str() != "kind" {
+                return None;
+            }
+            Some(match text.as_str() {
+                "repair" => RefusalKind::Repair,
+                "repair-failure" => RefusalKind::RepairFailure,
+                "damaged-filemark" => RefusalKind::DamagedFilemark,
+                _ => RefusalKind::Other,
+            })
+        })
+}
+
+/// The actor checks before readiness. Recheck on entering recovery after catch-up.
+pub(super) fn refuse_incomplete(
+    library: &LibraryRuntime,
+    tape: lib::Id,
+) -> Result<(), tonic::Status> {
+    for (n, raise) in library.active_tape_fences(tape) {
+        if raise.kind == lib::FenceKind::Write
+            && matches!(
+                refusal_kind(&raise),
+                Some(RefusalKind::Repair | RefusalKind::RepairFailure)
+            )
+        {
+            return Err(tonic::Status::failed_precondition(format!(
+                "TornTailRepairIncomplete: a repair of this tape was started (fence {n}) and did not complete; this build cannot resume it. The tape stays closed for writing and readable."
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn refuse_damaged_filemark(
+    library: &LibraryRuntime,
+    tape: lib::Id,
+) -> Result<(), tonic::Status> {
+    for (n, raise) in library.active_tape_fences(tape) {
+        if raise.kind == lib::FenceKind::Write
+            && refusal_kind(&raise) == Some(RefusalKind::DamagedFilemark)
+        {
+            let lba = raise
+                .detail
+                .0
+                .iter()
+                .find_map(|lib::DiagnosticEntry(key, value)| match value {
+                    lib::DiagnosticValue::Unsigned(c) if key.as_str() == "boundary_lba" => {
+                        c.checked_sub(1)
+                    }
+                    _ => None,
+                })
+                .map_or_else(|| "unknown".into(), |lba| lba.to_string());
+            return Err(tonic::Status::failed_precondition(format!(
+                "TornTailDamagedFilemark: the filemark at LBA {lba} did not read when the tape was fenced (fence {n}); supersede-tail cannot repair it. Copy the tape's files elsewhere, then retire it with rem tape retire."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the entire entry set before publishing even the first release.
+/// A repair's own raise, when supplied, follows the ordered entry set.
+fn release_recovery_fences(
+    library: &LibraryRuntime,
+    tape: lib::Id,
+    mut candidates: Vec<u64>,
+    allow_suffix: bool,
+    own: Option<u64>,
+    actor: AuditActor,
+    evidence: &str,
+) -> Result<(), tonic::Status> {
+    #[cfg(test)]
+    run_before_release(library);
+    let identity = library.tape_state(tape).map(|state| state.tape);
+    for n in candidates.iter().copied().chain(own) {
+        let refuse = |reason: &str| {
+            let published = if own.is_some() {
+                " The tape is repaired and its records are published."
+            } else {
+                ""
+            };
+            tonic::Status::failed_precondition(format!(
+                "SupersedeReleaseRefused: fence {n} is {reason}; nothing was released.{published}"
+            ))
+        };
+        let raise = library
+            .fence_for_quarantine_id(&format!("library:{n}"))
+            .ok_or_else(|| refuse("unreadable"))?;
+        if raise.kind != lib::FenceKind::Write
+            || identity.is_none_or(|tape| raise.scope != lib::FenceScope::Tape(tape))
+        {
+            return Err(refuse("out of scope"));
+        }
+        if !(raise.cause == lib::FenceCause::AppendAdmissionRefused
+            || allow_suffix && raise.cause == lib::FenceCause::SessionSuffixContradiction)
+        {
+            return Err(refuse(&format!("of cause {:?}", raise.cause)));
+        }
+        if refusal_kind(&raise) == Some(RefusalKind::DamagedFilemark) {
+            return Err(refuse("of kind damaged-filemark"));
+        }
+    }
+    candidates.sort_unstable();
+    for fence in candidates.into_iter().chain(own) {
+        library
+            .append(|authority, view| {
+                authority.fence_released(
+                    lib::FenceReleased {
+                        detail: lib::Bounded(vec![]),
+                        fence,
+                        evidence: evidence.into(),
+                        forced: false,
+                    },
+                    actor.clone(),
+                    SourceLayer::Layer5,
+                    view,
+                )
+            })
+            .map_err(|e| tonic::Status::failed_precondition(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// A structural component can be recognised even when the named identity is undecided.
+fn refuse_structural_head(
+    kind: Option<remanence_parity::TapeFileKind>,
+    c: u64,
+) -> Result<(), tonic::Status> {
+    use remanence_parity::TapeFileKind;
+    let name = match kind {
+        Some(TapeFileKind::ParityMap) => "parity map",
+        Some(TapeFileKind::TapeIndexReplica) => "tape-index replica",
+        Some(TapeFileKind::IndexSeparationExtent) => "index separation extent",
+        _ => return Ok(()),
+    };
+    Err(tonic::Status::failed_precondition(format!(
+        "TornTailStructuralHead: the block at LBA {c} begins a {name}, a structural component; supersede-tail cannot repair it in this build. The tape stays closed for writing and readable. Copy the tape's files elsewhere, then retire it with rem tape retire."
+    )))
+}
 
 /// Recovery either completed the acknowledged discard or only inspected a torn tail.
 #[derive(Debug)]
@@ -11,6 +174,7 @@ pub(crate) enum SupersedeResult {
     Superseded(Vec<String>),
     InspectionOnly {
         inspection: crate::pb::TornTailInspection,
+        required_confirmation: String,
         sequence: u64,
     },
 }
@@ -125,6 +289,16 @@ impl InspectionStretch {
         }
     }
 
+    /// Apply the identical intersection to the display and the retained object ids.
+    fn protected_files<'a>(
+        &'a self,
+        files: &'a [PlacedFile],
+    ) -> impl Iterator<Item = &'a PlacedFile> {
+        files
+            .iter()
+            .filter(|f| f.start < f.mark && f.mark > self.first.unwrap_or(0))
+    }
+
     /// Only data blocks intersecting the stretch name a file, never its mark alone.
     fn wire(
         &self,
@@ -136,9 +310,8 @@ impl InspectionStretch {
         Ok(crate::pb::TornTailStretch {
             first_position: self.first,
             position_count: Some(self.count),
-            files: files
-                .iter()
-                .filter(|f| f.start < f.mark && f.mark > self.first.unwrap_or(0))
+            files: self
+                .protected_files(files)
                 .map(|f| f.stretch_file(index, library, tape_uuid))
                 .collect::<Result<_, _>>()
                 .map_err(crate::status_from_state_error)?,
@@ -415,6 +588,7 @@ fn inspect_torn_end(
             "TornTailForeignHead: bootstrap header at the committed boundary",
         ));
     }
+    refuse_structural_head(record.head.kind, c)?;
     if !whole {
         inspection_locate(drive, cursor.partition, c)?;
     }
@@ -454,6 +628,117 @@ fn inspect_torn_end(
     }
 }
 
+/// Actor-owned inputs kept outside normal write-session configuration.
+pub(crate) struct RepairInput<'a> {
+    pub(super) confirmation: Option<&'a pb::SupersedeRepairConfirmation>,
+    // Reload will use the actual actor store, which can differ from the state store.
+    pub(super) _calibration_store: &'a remanence_state::CalibrationControlStore,
+    pub(super) phases: Option<crate::standalone_write::SupersedePhase>,
+}
+
+fn path_changed(preview: i32, current: pb::SupersedePath) -> tonic::Status {
+    let name = |path: pb::SupersedePath| path.as_str_name().trim_start_matches("SUPERSEDE_PATH_");
+    let previous = pb::SupersedePath::try_from(preview)
+        .map_or_else(|_| format!("unknown ({preview})"), |p| name(p).to_owned());
+    tonic::Status::failed_precondition(format!("TailPreviewPathChanged: the preview's path was {previous}, this call's is {}. Preview supersede-tail again.",name(current)))
+}
+
+/// The native digest covers a single frame. Independently require the actual
+/// session and both coordinates, retaining presence even when a value is zero.
+fn check_preview_reference(
+    preview: Option<&pb::SupersedeNativeReference>,
+    current: &pb::SupersedeNativeReference,
+) -> Result<(), tonic::Status> {
+    let stale = |field: &str| {
+        tonic::Status::failed_precondition(format!(
+        "TailPreviewStale: missing, malformed or changed {field}. Preview supersede-tail again."
+    ))
+    };
+    let echoed = preview.ok_or_else(|| stale("native reference"))?;
+    if echoed.sequence != current.sequence {
+        return Err(stale("tape-log sequence"));
+    }
+    if echoed.record_digest != current.record_digest {
+        return Err(stale("record digest"));
+    }
+    let bound = echoed
+        .binding
+        .as_ref()
+        .ok_or_else(|| stale("preview binding"))?;
+    let actual = current.binding.as_ref().expect("fresh repair binding");
+    if bound.session_id != actual.session_id {
+        return Err(stale("session id"));
+    }
+    if bound.cursor_partition != actual.cursor_partition {
+        return Err(stale("cursor partition"));
+    }
+    if bound.cursor_lba != actual.cursor_lba {
+        return Err(stale("cursor LBA"));
+    }
+    Ok(())
+}
+
+/// Resolve statements against retained placement, never against rendered names.
+fn check_repair_conditions(
+    repair: &pb::SupersedeRepairConfirmation,
+    stretch: &InspectionStretch,
+    wire: &pb::TornTailStretch,
+) -> Result<(), tonic::Status> {
+    use pb::TornTailCondition as Condition;
+    let refuse = |message: String| tonic::Status::failed_precondition(message);
+    match pb::RestoredStateAnswer::try_from(repair.restored_state) {
+        Ok(pb::RestoredStateAnswer::NotRestored) => {}
+        Ok(pb::RestoredStateAnswer::Restored) => return Err(refuse("TornTailRestoredState: this state was restored from an older copy. The tape stays readable and closed for writing. Keep it so, withdraw it with rem tape retire, or start the service from a newer copy of the state directory.".into())),
+        _ => return Err(refuse("SupersedeRestoredStateRequired: say whether this state was restored from an older copy with --restored-state no or yes.".into())),
+    }
+    let placed = stretch.placement.as_ref().expect("validated placement");
+    let mut required = std::collections::BTreeSet::new();
+    let mut missing = Vec::new();
+    for (file, shown) in stretch.protected_files(placed).zip(&wire.files) {
+        match shown.condition() {
+            Condition::NotCovered | Condition::Unspecified => return Err(refuse(format!(
+                "TornTailNotCovered: {} ({}) lies in the stretch and no condition covers that kind; the tape stays closed for writing and readable. Copy the tape's files elsewhere, then retire it.",
+                inspection_line(&file.name), inspection_line(&file.kind)
+            ))),
+            Condition::StatementNeeded => {
+                if let Some(id) = &file.object_id {
+                    required.insert(id);
+                    if !repair.originals_held.contains(id) {
+                        missing.push(inspection_line(id));
+                    }
+                } else {
+                    missing.push(inspection_line(&file.name));
+                }
+            },
+            Condition::Parity | Condition::CopyElsewhere => {}
+        }
+    }
+    if !missing.is_empty() {
+        return Err(refuse(format!("TornTailOriginalNeeded: {} requires a retained object id and a statement that you hold the original. The tape stays closed for writing and readable. Copy the tape's files elsewhere, then retire it.",missing.join(", "))));
+    }
+    if let Some(extra) = repair
+        .originals_held
+        .iter()
+        .find(|id| !required.contains(id))
+    {
+        return Err(refuse(format!("SupersedeStatementMismatch: {} is not a requested object id. Preview supersede-tail again.",inspection_line(extra))));
+    }
+    Ok(())
+}
+
+/// Step 1 permits only append refusals. The ordinary whole-end path also
+/// admits a session suffix contradiction and retains its separate release rule.
+fn check_repair_fences(library: &LibraryRuntime, tape: lib::Id) -> Result<(), tonic::Status> {
+    for (n, raise) in library.active_tape_fences(tape) {
+        if raise.cause != lib::FenceCause::AppendAdmissionRefused {
+            return Err(tonic::Status::failed_precondition(format!(
+                "TornTailFenced: fence {n} has cause {:?}; the repair runs only while every fence on the tape refuses appends; nothing was written.",raise.cause
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Explicit recovery shared by standalone ownership and the library drive actor.
 /// Confirmation, rescan, source publication, and mutation all retain the same exclusive lease.
 #[allow(clippy::too_many_arguments)]
@@ -466,6 +751,7 @@ pub(crate) fn supersede_mounted_tail(
     acknowledge: &str,
     actor: AuditActor,
     confirmation_supplied: bool,
+    mut input: Option<RepairInput<'_>>,
     confirm: impl FnOnce(&str, &[String], u64) -> Result<(), String>,
 ) -> Result<SupersedeResult, tonic::Status> {
     use crate::append_admission::{admit_append_boundary, context, AppendAuthority};
@@ -502,7 +788,6 @@ pub(crate) fn supersede_mounted_tail(
             "tape is sealed, retired, or requires terminal recovery".into(),
         ));
     }
-    use remanence_state::library_log as lib;
     library
         .tape_state(tape_uuid)
         .ok_or_else(|| failure("tail recovery requires Reprovision authority".into()))?;
@@ -520,6 +805,8 @@ pub(crate) fn supersede_mounted_tail(
             "release the unrelated tape I/O fence before superseding".into(),
         ));
     }
+    refuse_incomplete(library, tape_uuid)?;
+    refuse_damaged_filemark(library, tape_uuid)?;
     // The shared predicate validated each locator's live typed source before release.
     let suffix_fences: Vec<u64> = conflicts
         .iter()
@@ -650,6 +937,10 @@ pub(crate) fn supersede_mounted_tail(
                 })
         })
         .map(|last| InspectionStretch::new(index, &tape_uuid, last.cursor.lba, size));
+    if let Some(phase) = input.as_mut().and_then(|input| input.phases.as_mut()) {
+        phase("Looking after the committed boundary. This can take minutes, up to 3,600 s.");
+    }
+    let repair = input.as_ref().and_then(|input| input.confirmation);
     let inspected = if let Some(stretch) = &stretch {
         match inspect_torn_end(
             drive,
@@ -761,6 +1052,7 @@ pub(crate) fn supersede_mounted_tail(
                 "TornTailForeignHead: bootstrap header at the committed boundary".into(),
             ));
         }
+        refuse_structural_head(record.head.kind, summary.cursor.lba)?;
         let ineligible = |reason: &str| failure(format!("TornTailIneligible: {reason}"));
         let cursor = record
             .cursor
@@ -899,7 +1191,65 @@ pub(crate) fn supersede_mounted_tail(
                 ack.at.sequence
             )));
         }
-        if confirmation_supplied {
+        let mut required_confirmation = String::new();
+        let mut native_reference = None;
+        if let Some((_, shape)) = &inspected {
+            required_confirmation = format!("SUPERSEDE {label}");
+            let at = library
+                .native_reference(&snapshot)
+                .map_err(|e| failure(e.to_string()))?;
+            let current = pb::SupersedeNativeReference {
+                sequence: Some(at.sequence),
+                record_digest: Some(at.record_digest.to_vec()),
+                binding: Some(pb::supersede_native_reference::SupersedePreviewBinding {
+                    session_id: Some(session_id.to_vec()),
+                    cursor_partition: Some(cursor.partition),
+                    cursor_lba: Some(cursor.lba),
+                }),
+            };
+            if confirmation_supplied {
+                // Step 1. Complete every check before any durable repair action.
+                let repair = repair.ok_or_else(|| {
+                    failure("SupersedeInspectionOnly: torn-tail inspection cannot confirm a repair without its binding".into())
+                })?;
+                confirm(&required_confirmation, &[], sequence).map_err(failure)?;
+                check_preview_reference(repair.preview_reference.as_ref(), &current)?;
+                if repair.path != pb::SupersedePath::Repair as i32 {
+                    return Err(path_changed(repair.path, pb::SupersedePath::Repair));
+                }
+                if !matches!(
+                    pb::TornTailShape::try_from(repair.shape),
+                    Ok(pb::TornTailShape::TornFile
+                        | pb::TornTailShape::CloseoutSidecar
+                        | pb::TornTailShape::NothingReadable)
+                ) {
+                    return Err(failure(format!(
+                        "TailPreviewStale: invalid repair shape {}. Preview supersede-tail again.",
+                        repair.shape
+                    )));
+                }
+                check_repair_conditions(
+                    repair,
+                    stretch.as_ref().expect("rule 1 stretch"),
+                    inspection_stretch.as_ref().expect("rule 1 files"),
+                )?;
+                check_repair_fences(library, tape_uuid)?;
+                let change = if repair.shape != *shape as i32 {
+                    format!(
+                        " The shape changed from {} to {}.",
+                        repair.shape().as_str_name(),
+                        shape.as_str_name()
+                    )
+                } else {
+                    String::new()
+                };
+                return Err(failure(format!("SupersedeRepairInterim: this development build stops the repair after step 1.{change}")));
+            }
+            native_reference = Some(current);
+        } else if confirmation_supplied {
+            if let Some(repair) = repair {
+                return Err(path_changed(repair.path, pb::SupersedePath::Unspecified));
+            }
             return Err(failure(
                 "SupersedeInspectionOnly: torn-tail inspection cannot confirm a discard".into(),
             ));
@@ -927,7 +1277,9 @@ pub(crate) fn supersede_mounted_tail(
             }
         };
         return Ok(SupersedeResult::InspectionOnly {
+            required_confirmation,
             inspection: crate::pb::TornTailInspection {
+                native_reference,
                 site: if inspected.is_some() {
                     "inspection"
                 } else {
@@ -960,9 +1312,7 @@ pub(crate) fn supersede_mounted_tail(
             sequence,
         });
     }
-    let (found, missing_filemark, already_recovered) = match admission
-        .expect("hand-off to admission")
-    {
+    let whole_end = match admission.expect("hand-off to admission") {
         Err(crate::append_admission::AdmissionError {
             kind: crate::append_admission::AdmissionErrorKind::TailBeyondKnownState { .. },
             ..
@@ -974,16 +1324,25 @@ pub(crate) fn supersede_mounted_tail(
         Err(crate::append_admission::AdmissionError {
             kind: crate::append_admission::AdmissionErrorKind::TailBeyondKnownState { found, .. },
             ..
-        }) => (found, false, false),
+        }) => Some((found, false, false)),
         Err(crate::append_admission::AdmissionError {
             kind: crate::append_admission::AdmissionErrorKind::MissingBootstrapFilemark,
             ..
-        }) => (Vec::new(), true, false),
+        }) => Some((Vec::new(), true, false)),
         Err(e) => return Err(failure(e.to_string())),
-        Ok(_) if repaired_tail => (Vec::new(), false, false),
-        Ok(_) if !suffix_fences.is_empty() || prior_empty_recovery => (Vec::new(), false, true),
-        Ok(_) => return Err(failure("no foreign tail requires superseding".into())),
+        Ok(_) if repaired_tail => Some((Vec::new(), false, false)),
+        Ok(_) if !suffix_fences.is_empty() || prior_empty_recovery => {
+            Some((Vec::new(), false, true))
+        }
+        Ok(_) => None,
     };
+    // Preserve independent admission errors. A confirmed repair can neither
+    // authorize a whole-end discard nor release an already-recovered suffix.
+    if let Some(repair) = repair.filter(|_| confirmation_supplied) {
+        return Err(path_changed(repair.path, pb::SupersedePath::WholeEnd));
+    }
+    let (found, missing_filemark, already_recovered) =
+        whole_end.ok_or_else(|| failure("no foreign tail requires superseding".into()))?;
     confirm(&format!("SUPERSEDE {label}"), &found, sequence).map_err(failure)?;
     let mut ctx = make_context();
     ctx.confirmed_discard = Some(found.clone());
@@ -1066,25 +1425,15 @@ pub(crate) fn supersede_mounted_tail(
                 .project_tape_log(&lease.freeze().map_err(crate::status_from_state_error)?)
                 .map_err(crate::status_from_state_error)?;
         }
-        for fence in suffix_fences {
-            library
-                .append(|authority, view| {
-                    authority.fence_released(
-                        lib::FenceReleased {
-                            detail: lib::Bounded(vec![]),
-                            fence,
-                            evidence:
-                                "operator acknowledgment and repeated physical boundary proof"
-                                    .into(),
-                            forced: false,
-                        },
-                        actor.clone(),
-                        SourceLayer::Layer5,
-                        view,
-                    )
-                })
-                .map_err(|e| failure(e.to_string()))?;
-        }
+        release_recovery_fences(
+            library,
+            tape_uuid,
+            suffix_fences,
+            true,
+            None,
+            actor,
+            "operator acknowledgment and repeated physical boundary proof",
+        )?;
         return Ok(SupersedeResult::Superseded(found));
     }
     if sequence == 0 {
@@ -1277,25 +1626,38 @@ pub(crate) fn supersede_mounted_tail(
     index
         .project_tape_log(&lease.freeze().map_err(crate::status_from_state_error)?)
         .map_err(crate::status_from_state_error)?;
-    for fence in suffix_fences {
-        library
-            .append(|authority, view| {
-                authority.fence_released(
-                    lib::FenceReleased {
-                        detail: lib::Bounded(vec![]),
-                        fence,
-                        evidence: "operator acknowledgment and successful physical tail recovery"
-                            .into(),
-                        forced: false,
-                    },
-                    actor.clone(),
-                    SourceLayer::Layer5,
-                    view,
-                )
-            })
-            .map_err(|e| failure(e.to_string()))?;
-    }
+    release_recovery_fences(
+        library,
+        tape_uuid,
+        suffix_fences,
+        true,
+        None,
+        actor,
+        "operator acknowledgment and successful physical tail recovery",
+    )?;
     Ok(SupersedeResult::Superseded(found))
+}
+
+/// Simulate another owner resolving a candidate between entry and release.
+#[cfg(test)]
+type ReleaseHook = Box<dyn FnOnce() + Send>;
+#[cfg(test)]
+static BEFORE_RELEASE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<lib::Id, ReleaseHook>>,
+> = std::sync::LazyLock::new(Default::default);
+#[cfg(test)]
+pub(crate) fn before_release(id: lib::Id, action: ReleaseHook) {
+    assert!(BEFORE_RELEASE.lock().unwrap().insert(id, action).is_none());
+}
+#[cfg(test)]
+fn run_before_release(library: &LibraryRuntime) {
+    let hook = BEFORE_RELEASE
+        .lock()
+        .unwrap()
+        .remove(&library.manifest().library_uuid());
+    if let Some(action) = hook {
+        action();
+    }
 }
 
 /// Per-library test cut: parallel fixtures cannot consume another runtime's cut.

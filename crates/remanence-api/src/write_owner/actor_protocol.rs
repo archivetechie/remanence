@@ -125,6 +125,7 @@ pub(crate) enum DriveCommand {
     },
     SupersedeMounted {
         request: pb::SupersedeTailRequest,
+        phases: Option<crate::standalone_write::SupersedePhase>,
         reply: oneshot::Sender<Result<pb::SupersedeTailResponse, Status>>,
     },
     WaitReady {

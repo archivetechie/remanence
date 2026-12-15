@@ -162,6 +162,36 @@ pub(crate) fn supersede(
     acknowledge: &str,
     confirm: impl FnOnce(&str, &[String]) -> Result<(), String>,
 ) -> Result<SupersedeTailOutcome, MountError> {
+    supersede_repair(
+        client,
+        state,
+        acknowledge,
+        |expected, found, inspection| {
+            if inspection.is_none() {
+                confirm(expected, found)?;
+            }
+            Ok(None)
+        },
+        None,
+    )
+}
+
+/// Forward each slow phase to the standalone operator from the drive actor.
+pub(crate) type SupersedePhase = Box<dyn FnMut(&str) + Send>;
+
+/// Both public entry points share this exchange. Only a repair-aware caller
+/// can provide the additional binding, and only for a repair preview.
+pub(crate) fn supersede_repair(
+    client: &crate::engine::drive_adapter::MountedCommands,
+    state: &mut remanence_state::StateHandle,
+    acknowledge: &str,
+    confirm: impl FnOnce(
+        &str,
+        &[String],
+        Option<&crate::pb::TornTailInspection>,
+    ) -> Result<Option<crate::pb::SupersedeRepairConfirmation>, String>,
+    phases: Option<SupersedePhase>,
+) -> Result<SupersedeTailOutcome, MountError> {
     let uuid = client.tape_uuid();
     let row = state
         .catalog()
@@ -174,27 +204,48 @@ pub(crate) fn supersede(
         return Err(refusal("acknowledgment does not identify the loaded tape"));
     }
     let mut request = crate::pb::SupersedeTailRequest {
+        repair: None,
         observed_tape_log_sequence: None,
         tape_uuid: uuid.to_vec(),
         ack_tape_uuid: uuid.to_vec(),
         confirm_supersede: None,
         expected_found: vec![],
     };
+    // The actor owns each message. Both calls forward to the same phase sink.
+    let phases = phases.map(|sink| std::sync::Arc::new(std::sync::Mutex::new(sink)));
+    let forward = || {
+        phases.clone().map(|sink| {
+            Box::new(move |line: &str| sink.lock().unwrap_or_else(|e| e.into_inner())(line))
+                as SupersedePhase
+        })
+    };
     let preview = client
-        .supersede_tail(request.clone())
+        .supersede_with_phases(request.clone(), forward())
         .map_err(legacy_status)?;
     if let Some(inspection) = preview.inspection {
-        return Ok(SupersedeTailOutcome::InspectionOnly {
-            inspection,
-            tape_log_sequence: preview.tape_log_sequence,
-        });
+        if inspection.path == crate::pb::SupersedePath::Repair as i32 {
+            request.repair = confirm(
+                &preview.required_confirmation,
+                &preview.found,
+                Some(&inspection),
+            )
+            .ok()
+            .flatten();
+        }
+        if request.repair.is_none() {
+            return Ok(SupersedeTailOutcome::InspectionOnly {
+                inspection,
+                tape_log_sequence: preview.tape_log_sequence,
+            });
+        }
+    } else {
+        confirm(&preview.required_confirmation, &preview.found, None).map_err(refusal)?;
     }
-    confirm(&preview.required_confirmation, &preview.found).map_err(refusal)?;
     request.confirm_supersede = Some(preview.required_confirmation);
     request.observed_tape_log_sequence = Some(preview.tape_log_sequence);
     request.expected_found = preview.found;
     client
-        .supersede_tail(request)
+        .supersede_with_phases(request, forward())
         .map(|reply| SupersedeTailOutcome::Superseded(reply.found))
         .map_err(legacy_status)
 }

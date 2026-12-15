@@ -164,8 +164,26 @@ pub(super) fn dispatch(
             Tape::SupersedeTail {
                 acknowledge_tape,
                 confirm_supersede,
+                restored_state,
+                original_held,
             } => {
-                let outcome = backend.supersede_tail_confirmed(acknowledge_tape, |expected, found| {
+                let mut inspection_error = None;
+                let outcome = backend.supersede_tail_repair(acknowledge_tape, |expected, found, inspection| {
+                        if let Some(inspection) = inspection {
+                            use crate::torn_tail_inspection::{confirm_repair, inspection_json, render};
+                            let preview = render(&Uuid::from_bytes(uuid).to_string(), &inspection_json(inspection));
+                            let answer = (|| {
+                                if cli.json {
+                                    eprint!("{preview}");
+                                } else {
+                                    write!(output.out, "{preview}").and_then(|_| output.out.flush()).map_err(err)?;
+                                }
+                                confirm_repair(expected, inspection, confirm_supersede.as_deref(), restored_state.as_deref(),
+                                    original_held, &mut std::io::stdin().lock(), &mut std::io::stderr())
+                            })();
+                            inspection_error = answer.as_ref().err().cloned();
+                            return answer.map(Some);
+                        }
                         eprintln!("Tail to discard: {}", found.join(", "));
                         let confirmation = match confirm_supersede {
                             Some(value) => value.clone(),
@@ -182,8 +200,8 @@ pub(super) fn dispatch(
                             }
                         };
                         if confirmation != expected { return Err("supersede confirmation did not match".into()); }
-                        Ok(())
-                    }).map_err(err)?;
+                        Ok(None)
+                    }, Some(Box::new(|line| eprintln!("{line}")))).map_err(err)?;
                 match outcome {
                     remanence_api::SupersedeTailOutcome::Superseded(discarded) => {
                         Ok(json!({"discarded_object_ids": discarded}))
@@ -194,6 +212,7 @@ pub(super) fn dispatch(
                     } => Ok(json!({
                         "tape_uuid": Uuid::from_bytes(uuid),
                         "tape_log_sequence": tape_log_sequence,
+                        "inspection_error": inspection_error,
                         "inspection": crate::torn_tail_inspection::inspection_json(&inspection),
                         "mark_measured": matches!(
                             inspection.shape(),

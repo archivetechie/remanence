@@ -459,6 +459,7 @@ async fn x22_supersede(
 ) -> Result<(pb::SupersedeTailResponse, pb::SupersedeTailResponse), tonic::Status> {
     let mut catalog = pb::catalog_client::CatalogClient::new(client.channel.clone());
     let mut request = pb::SupersedeTailRequest {
+        repair: None,
         observed_tape_log_sequence: None,
         tape_uuid: tape.to_vec(),
         ack_tape_uuid: tape.to_vec(),
@@ -1258,6 +1259,7 @@ async fn between_sessions_tail_reads_reselects_and_refuses_discard() {
             assert_eq!(x22_read_on(&client, UUID, &restored.a.0, None).await.unwrap(), restored.a.1);
             let mut catalog = pb::catalog_client::CatalogClient::new(client.channel.clone());
             let preview = x22_rpc(catalog.supersede_tail(pb::SupersedeTailRequest {
+                repair: None,
                 observed_tape_log_sequence: None,
                 tape_uuid: UUID.to_vec(), ack_tape_uuid: UUID.to_vec(),
                 confirm_supersede: None, expected_found: Vec::new(),

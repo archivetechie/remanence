@@ -566,6 +566,7 @@ async fn b10_fix_supersede_tail_wakes_parked_worker() {
     crate::closeout_obligation::spawn(state.clone());
     wait_parked(&state).await;
     let mut request = pb::SupersedeTailRequest {
+        repair: None,
         tape_uuid: TAPE.to_vec(),
         ack_tape_uuid: TAPE.to_vec(),
         ..Default::default()

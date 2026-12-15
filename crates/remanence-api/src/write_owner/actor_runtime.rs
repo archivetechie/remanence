@@ -582,7 +582,7 @@ pub(crate) struct MountedFinish {
 pub(super) fn drive_loop(
     bay: u16,
     drive: &mut DriveHandle,
-    cfg: WriteOwnerConfig,
+    mut cfg: WriteOwnerConfig,
     actor_tx: mpsc::Sender<DriveCommand>,
     mut rx: mpsc::Receiver<DriveCommand>,
 ) -> Option<MountedFinish> {
@@ -730,8 +730,14 @@ pub(super) fn drive_loop(
                 let result = super::mounted_commands::finalize(&mut index, &cfg, drive, request);
                 let _ = reply.send(result);
             }
-            DriveCommand::SupersedeMounted { request, reply } => {
-                let result = super::mounted_commands::supersede(&mut index, &cfg, drive, request);
+            DriveCommand::SupersedeMounted {
+                request,
+                phases,
+                reply,
+            } => {
+                let result = super::mounted_commands::supersede(
+                    &mut index, &mut cfg, drive, request, phases,
+                );
                 let _ = reply.send(result);
             }
             DriveCommand::WaitReady {
@@ -940,6 +946,10 @@ pub(super) fn drive_loop(
                         &request.tape_uuid,
                         "tape_uuid",
                     )?;
+                    if let Some(library) = cfg.authority.runtime() {
+                        super::tail_recovery::refuse_incomplete(library, tape_uuid)?;
+                        super::tail_recovery::refuse_damaged_filemark(library, tape_uuid)?;
+                    }
                     super::readiness::session_open_short_probe_or_load_inner(
                         &mut index,
                         drive,
@@ -992,6 +1002,11 @@ pub(super) fn drive_loop(
                         &Uuid::from_bytes(tape_uuid).to_string(),
                         actor,
                         request.confirm_supersede.is_some(),
+                        Some(super::tail_recovery::RepairInput {
+                            confirmation: request.repair.as_ref(),
+                            _calibration_store: &cfg.calibration_store,
+                            phases: None,
+                        }),
                         |required, found, sequence| {
                             preview = Some(pb::SupersedeTailResponse {
                                 found: found.to_vec(),
@@ -1023,13 +1038,14 @@ pub(super) fn drive_loop(
                         (
                             Ok(super::tail_recovery::SupersedeResult::InspectionOnly {
                                 inspection,
+                                required_confirmation,
                                 sequence,
                             }),
                             _,
                         ) => Ok(crate::pb::SupersedeTailResponse {
                             inspection: Some(inspection),
                             found: Vec::new(),
-                            required_confirmation: String::new(),
+                            required_confirmation,
                             completed: false,
                             tape_log_sequence: sequence,
                         }),

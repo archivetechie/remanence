@@ -358,6 +358,7 @@ fn t4_tail_recovery_refuses_lag_before_catalog_admission() {
             "wrong-acknowledgment",
             AuditActor::System,
             false,
+            None,
             |_, _, _| panic!("refusal must precede confirmation and media I/O"),
         )
         .unwrap_err()

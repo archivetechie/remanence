@@ -4553,6 +4553,7 @@ fn plr2a2a_standalone(confirm: bool) -> Result<crate::pb::SupersedeTailResponse,
         ..
     } = plr2a2a_fixture("open");
     let paths = state.paths().clone();
+    let library = state.library_runtime();
     let library_uuid = state.library_runtime().manifest().library_uuid();
     let files = state.catalog().list_tape_files(&UUID).unwrap();
     let id = files
@@ -4572,6 +4573,7 @@ fn plr2a2a_standalone(confirm: bool) -> Result<crate::pb::SupersedeTailResponse,
     let commands = world.lock().unwrap().command_log.len();
     let result = actor
         .supersede_tail(crate::pb::SupersedeTailRequest {
+            repair: None,
             tape_uuid: UUID.to_vec(),
             ack_tape_uuid: UUID.to_vec(),
             confirm_supersede: confirm.then(String::new),
@@ -4586,6 +4588,9 @@ fn plr2a2a_standalone(confirm: bool) -> Result<crate::pb::SupersedeTailResponse,
     assert_eq!(plr2a2a_recovery_tags(&paths, library_uuid), before);
     if let Ok(response) = &result {
         assert_eq!(response.tape_log_sequence, sequence);
+        crate::write_owner::tests::plr2bw_assert_reference(
+            &paths, &library, UUID, response, cursor,
+        );
         assert_eq!(response.inspection.as_ref().unwrap().cursor_lba, cursor);
         assert_eq!(
             response
@@ -4611,7 +4616,7 @@ fn plr2a2a_t6_standalone_inspection() {
     plr2i_assert_wire(&inspection);
     assert_eq!(inspection.blocks_read, 1);
     assert!(response.found.is_empty());
-    assert!(response.required_confirmation.is_empty());
+    assert_eq!(response.required_confirmation, "SUPERSEDE HAND");
     assert!(!response.completed);
 }
 #[test]
@@ -4641,6 +4646,7 @@ fn plr2a2a_t8_standalone_ordinary_preview() {
     let (mut actor, _reopen) = own_mount!(mount, mounted, state);
     let response = actor
         .supersede_tail(crate::pb::SupersedeTailRequest {
+            repair: None,
             tape_uuid: UUID.to_vec(),
             ack_tape_uuid: UUID.to_vec(),
             confirm_supersede: None,
@@ -5179,6 +5185,7 @@ fn plr2i_h_no_committed_file() {
     let (mut actor, _reopen) = own_mount!(mount, mounted, state);
     let start = world.lock().unwrap().command_log.len();
     let r = actor.supersede_tail(crate::pb::SupersedeTailRequest {
+        repair: None,
         tape_uuid: UUID.to_vec(),
         ack_tape_uuid: UUID.to_vec(),
         confirm_supersede: None,
@@ -5191,8 +5198,8 @@ fn plr2i_h_no_committed_file() {
             .map(|c| c.opcode)
             .collect::<Vec<_>>(),
         [
-            0, 1, 146, 52, 8, 1, 5, 26, 21, 5, 26, 1, 146, 52, 8, 5, 26, 21, 5, 26, 1, 146, 52, 8,
-            8, 146, 52
+            1, 146, 52, 8, 0, 1, 146, 52, 8, 1, 5, 26, 21, 5, 26, 1, 146, 52, 8, 5, 26, 21, 5, 26,
+            1, 146, 52, 8, 8, 146, 52
         ]
     );
     assert!(r.unwrap().inspection.is_none());
@@ -6112,4 +6119,682 @@ fn plr2i_s3_exact_catalogue_identity() {
         None,
         None,
     );
+}
+
+use crate::write_owner::tests::{plr2bw_assert_guard, plr2bw_raise, plr2bw_request};
+
+/// Keep independent authority and command observations across the move into the owner.
+struct Plr2bwMount {
+    actor: crate::engine::drive_adapter::MountedDrive,
+    world: SharedVirtualWorld,
+    paths: remanence_state::StatePaths,
+    library: remanence_state::library_runtime::LibraryRuntime,
+    _root: tempfile::TempDir,
+    cursor: u64,
+    sequence: u64,
+    id: Option<String>,
+}
+
+impl Plr2bwMount {
+    fn new(f: Plr2a2aFixture) -> Self {
+        let Plr2a2aFixture {
+            root,
+            world,
+            mut state,
+            cursor,
+            sequence,
+            ..
+        } = f;
+        let paths = state.paths().clone();
+        let library = state.library_runtime();
+        let id = state
+            .catalog()
+            .list_tape_files(&UUID)
+            .unwrap()
+            .into_iter()
+            .find_map(|file| file.object_id);
+        let mut mount = backend(&mut state, &world, &root.path().join("locks"), fault()).unwrap();
+        let mounted = mount.mount(target()).unwrap();
+        let (actor, _reopen) = own_mount!(mount, mounted, state);
+        Self {
+            actor,
+            world,
+            paths,
+            library,
+            _root: root,
+            cursor,
+            sequence,
+            id,
+        }
+    }
+    fn tags(&self) -> Vec<remanence_state::library_log::Tag> {
+        plr2a2a_recovery_tags(&self.paths, self.library.manifest().library_uuid())
+    }
+    fn call(
+        &self,
+        request: crate::pb::SupersedeTailRequest,
+    ) -> (
+        Result<crate::pb::SupersedeTailResponse, tonic::Status>,
+        Vec<u8>,
+    ) {
+        let start = self.world.lock().unwrap().command_log.len();
+        let result = self.actor.supersede_tail(request).map_err(|e| e.status);
+        let ops = self.world.lock().unwrap().command_log[start..]
+            .iter()
+            .map(|c| c.opcode)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ops.iter()
+                .filter(|&&op| matches!(op, 0x0a | 0x10 | 0x19))
+                .count(),
+            0,
+            "{ops:?}"
+        );
+        (result, ops)
+    }
+}
+
+fn plr2bw_mounted_guard(kind: &str) {
+    let mut f = Plr2bwMount::new(plr2a2a_fixture("open"));
+    let n = plr2bw_raise(&f.library, UUID, f.cursor, Some(kind), false);
+    let before = f.tags();
+    for confirm in [false, true] {
+        let (reply, ops) = f.call(plr2bw_request(UUID, f.sequence, "HAND", confirm));
+        plr2bw_assert_guard(reply, kind, f.cursor, n, &ops);
+        assert_eq!(f.tags(), before);
+    }
+    f.actor.finish().unwrap();
+}
+
+#[test]
+fn plr2bw_a1_mounted_incomplete() {
+    for kind in ["repair", "repair-failure"] {
+        plr2bw_mounted_guard(kind);
+    }
+}
+#[test]
+fn plr2bw_a2_mounted_damaged() {
+    plr2bw_mounted_guard("damaged-filemark");
+}
+
+#[test]
+fn plr2bw_a4_reprove_after_failed_read() {
+    let mut f = Plr2bwMount::new(plr2a2a_fixture("empty"));
+    let before = f.tags();
+    let (preview, first) = f.call(plr2bw_request(UUID, f.sequence, "HAND", false));
+    assert_eq!(
+        preview.unwrap().inspection.unwrap().shape,
+        crate::pb::TornTailShape::NothingReadable as i32
+    );
+    let (confirmed, second) = f.call(plr2bw_request(UUID, f.sequence, "HAND", true));
+    let error = confirmed.unwrap_err();
+    assert!(
+        error.message().starts_with("SupersedeInspectionOnly:"),
+        "{error}"
+    );
+    for ops in [&first, &second] {
+        assert!(ops.starts_with(&[1, 146, 52, 8, 0]), "{ops:?}");
+    }
+    f.world
+        .lock()
+        .unwrap()
+        .tapes
+        .get_mut("HAND")
+        .unwrap()
+        .records[0] = media([0x82; 16]).records.remove(0);
+    let (wrong, ops) = f.call(plr2bw_request(UUID, f.sequence, "HAND", true));
+    assert_eq!(ops, [1, 146, 52, 8]);
+    let message = wrong.unwrap_err().message().to_owned();
+    assert!(
+        message.contains(&uuid::Uuid::from_bytes([0x82; 16]).to_string()),
+        "{message}"
+    );
+    assert_eq!(f.tags(), before);
+    f.actor.finish().unwrap();
+}
+
+/// Plant full structural signatures, including all three blocks for a complete parity map.
+fn plr2bw_structural(case: &str) -> (Plr2a2aFixture, &'static str) {
+    use remanence_parity::*;
+    let f = match case {
+        "due" => plr2i_parity(),
+        "mismatch" => plr2a2a_fixture("named"),
+        "undecided" => plr2a2a_fixture("torn-prefix"),
+        _ => plr2a2a_fixture("empty"),
+    };
+    let mut blocks = encode_parity_map_tape_file(
+        &ParityMapPayload {
+            tape_uuid: UUID,
+            sequence: 1,
+            canonical_map_digest: [0; 32],
+            writer_version: None,
+            write_timestamp: None,
+            directory: SidecarEpochDirectory {
+                directory_scope_tape_file_count: 1,
+                directory_scope_total_data_ordinals: 0,
+                directory_scope_highest_protected_ordinal: 0,
+                is_final_directory: true,
+                entries: vec![],
+            },
+        },
+        BLOCK,
+    )
+    .unwrap()
+    .blocks;
+    let (kind, name) = match case {
+        "index" | "undecided" | "mismatch" => {
+            blocks[0][..8].copy_from_slice(&derive_tape_index_replica_header_magic(&UUID));
+            (TapeFileKind::TapeIndexReplica, "tape-index replica")
+        }
+        "extent" => {
+            blocks[0][..8].copy_from_slice(&derive_index_separation_header_magic(&UUID));
+            (
+                TapeFileKind::IndexSeparationExtent,
+                "index separation extent",
+            )
+        }
+        _ => (TapeFileKind::ParityMap, "parity map"),
+    };
+    assert_eq!(
+        scan::classify_tape_file_head(&blocks[0], &UUID, BLOCK, false),
+        kind
+    );
+    {
+        let mut w = f.world.lock().unwrap();
+        let tape = w.tapes.get_mut("HAND").unwrap();
+        if matches!(case, "mismatch" | "undecided") {
+            tape.records[f.cursor as usize] = Record::Block(blocks.remove(0));
+        } else if case == "complete" {
+            tape.records.extend(blocks.into_iter().map(Record::Block));
+            tape.records.push(Record::Filemark);
+        } else {
+            tape.records.push(Record::Block(blocks.remove(0)));
+        }
+        let keep = tape.records.len();
+        w.power_cut_during_write(BAY, keep).unwrap();
+    }
+    (f, name)
+}
+
+async fn plr2bw_heads(case: &str, daemon: bool, confirm: bool) {
+    let (f, kind) = plr2bw_structural(case);
+    let c = f.cursor;
+    let request = plr2bw_request(UUID, f.sequence, "HAND", confirm);
+    let (reply, ops) = if daemon {
+        let before = plr2a2a_recovery_tags(
+            f.state.paths(),
+            f.state.library_runtime().manifest().library_uuid(),
+        );
+        let start = f.world.lock().unwrap().command_log.len();
+        let result = crate::write_owner::tests::plr2bw_library_head(
+            &f.state,
+            f.world.clone(),
+            "HAND",
+            SERIAL,
+            request,
+        )
+        .await;
+        let ops = f.world.lock().unwrap().command_log[start..]
+            .iter()
+            .map(|c| c.opcode)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            plr2a2a_recovery_tags(
+                f.state.paths(),
+                f.state.library_runtime().manifest().library_uuid()
+            ),
+            before
+        );
+        (result, ops)
+    } else {
+        let mut f = Plr2bwMount::new(f);
+        let before = f.tags();
+        let result = f.call(request);
+        assert_eq!(f.tags(), before);
+        f.actor.finish().unwrap();
+        result
+    };
+    let expected = if case == "mismatch" {
+        "TornTailForeignHead:".to_owned()
+    } else {
+        format!("TornTailStructuralHead: the block at LBA {c} begins a {kind}, a structural component; supersede-tail cannot repair it in this build. The tape stays closed for writing and readable. Copy the tape's files elsewhere, then retire it with rem tape retire.")
+    };
+    if !confirm || matches!(case, "complete" | "undecided") {
+        assert!(
+            !ops.contains(&0x11),
+            "unexpected SPACE {case} {ops:?} {reply:?}"
+        );
+    }
+    let status = reply.unwrap_err();
+    assert!(
+        status.message().starts_with(&expected),
+        "{case} daemon={daemon} confirm={confirm} {status}"
+    );
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert!(!ops.contains(&0x11), "unexpected SPACE {case} {ops:?}");
+    assert!(ops.ends_with(&[146, 52, 8, 8, 8]), "{ops:?}");
+    assert!(!ops.iter().any(|&op| matches!(op, 0x0a | 0x10 | 0x19)));
+}
+
+#[tokio::test]
+async fn plr2bw_a9_structural_preview() {
+    for case in ["map", "due", "index", "extent"] {
+        for daemon in [false, true] {
+            plr2bw_heads(case, daemon, false).await;
+        }
+    }
+}
+#[tokio::test]
+async fn plr2bw_a9_structural_confirmed() {
+    for case in ["map", "due", "index", "extent"] {
+        for daemon in [false, true] {
+            plr2bw_heads(case, daemon, true).await;
+        }
+    }
+}
+#[tokio::test]
+async fn plr2bw_a9_named_differs() {
+    for daemon in [false, true] {
+        for confirm in [false, true] {
+            plr2bw_heads("mismatch", daemon, confirm).await;
+        }
+    }
+}
+#[tokio::test]
+async fn plr2bw_a9_named_undecided() {
+    for daemon in [false, true] {
+        for confirm in [false, true] {
+            plr2bw_heads("undecided", daemon, confirm).await;
+        }
+    }
+}
+#[tokio::test]
+async fn plr2bw_a9_complete() {
+    for daemon in [false, true] {
+        for confirm in [false, true] {
+            plr2bw_heads("complete", daemon, confirm).await;
+        }
+    }
+}
+
+/// Order observations follow actual FenceReleased projection, independent of the entry ordering.
+fn plr2bw_release_case(case: &str) {
+    let fixture = plr2a2a_fixture("empty");
+    plr2i_whole_end(&fixture);
+    let mut f = Plr2bwMount::new(fixture);
+    let mut raised = Vec::new();
+    for (kind, suffix) in [
+        (None, false),
+        (Some("torn-end"), false),
+        (Some("timeout"), false),
+        (Some("other"), false),
+        (Some("timeout"), false),
+        (None, false),
+        (Some("torn-end"), false),
+        (None, true),
+    ] {
+        raised.push(plr2bw_raise(&f.library, UUID, f.cursor, kind, suffix));
+    }
+    if case == "damaged" {
+        raised.push(plr2bw_raise(
+            &f.library,
+            UUID,
+            f.cursor,
+            Some("damaged-filemark"),
+            false,
+        ));
+    }
+    let conn = rusqlite::Connection::open(&f.paths.sqlite_path).unwrap();
+    conn.execute_batch("create table observed_releases(id text);
+        create trigger remember_release after update of state on tape_io_fences
+        when new.state='released' begin insert into observed_releases values(new.quarantine_id); end;").unwrap();
+    let ids = raised
+        .iter()
+        .map(|n| format!("library:{n}"))
+        .collect::<Vec<_>>();
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(
+            conn.execute(
+                "update tape_io_fences set updated_at_utc=?1 where quarantine_id=?2",
+                rusqlite::params![format!("2026-12-01T00:00:0{i}Z"), id]
+            )
+            .unwrap(),
+            1
+        );
+    }
+    let read_ids = |sql: &str| {
+        conn.prepare(sql)
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(read_ids("select quarantine_id from tape_io_fences where state='active' order by updated_at_utc desc,fence_id"),ids.iter().rev().cloned().collect::<Vec<_>>());
+    // A later candidate in both projection order and numeric order.
+    let stale = raised[1];
+    let before = f.tags();
+    if case == "stale" {
+        use remanence_state::library_log as lib;
+        let library = f.library.clone();
+        crate::write_owner::before_release(
+            library.manifest().library_uuid(),
+            Box::new(move || {
+                library
+                    .append(|a, v| {
+                        a.fence_released(
+                            lib::FenceReleased {
+                                fence: stale,
+                                evidence: "another owner".into(),
+                                forced: false,
+                                detail: lib::Bounded(vec![]),
+                            },
+                            AuditActor::System,
+                            SourceLayer::Layer4,
+                            v,
+                        )
+                    })
+                    .unwrap();
+            }),
+        );
+    }
+    let (result, _) = f.call(plr2bw_request(UUID, f.sequence, "HAND", true));
+    let active = raised
+        .iter()
+        .filter(|&&n| f.library.active_fence(n).is_some())
+        .count();
+    let released = read_ids("select id from observed_releases order by rowid");
+    match case {
+        "damaged" => {
+            assert_eq!(active, raised.len(), "remaining fences {released:?}");
+            assert!(released.is_empty());
+            assert!(result
+                .unwrap_err()
+                .message()
+                .starts_with("TornTailDamagedFilemark:"));
+        }
+        "stale" => {
+            assert_eq!(active, raised.len() - 1, "remaining fences {released:?}");
+            assert_eq!(released, [ids[1].clone()]);
+            assert_eq!(
+                result.unwrap_err().message(),
+                format!(
+                    "SupersedeReleaseRefused: fence {stale} is unreadable; nothing was released."
+                )
+            );
+        }
+        _ => {
+            assert_eq!(released, ids, "numeric raise order, {result:?}");
+            assert_eq!(active, 0);
+            assert!(result.unwrap().completed);
+        }
+    }
+    let mut expected = before;
+    expected.extend(std::iter::repeat_n(
+        remanence_state::library_log::Tag::FenceReleased,
+        released.len(),
+    ));
+    assert_eq!(f.tags(), expected);
+    f.actor.finish().unwrap();
+}
+
+#[test]
+fn plr2bw_a3_sorted() {
+    plr2bw_release_case("sorted");
+}
+#[test]
+fn plr2bw_a3_damaged() {
+    plr2bw_release_case("damaged");
+}
+#[test]
+fn plr2bw_a3_stale() {
+    plr2bw_release_case("stale");
+}
+
+use crate::write_owner::tests::{
+    plr2bw_assert_reference, plr2bw_echo, plr2bw_invalid_echoes, PLR2BW_INTERIM,
+};
+
+impl Plr2bwMount {
+    fn preview(&self) -> crate::pb::SupersedeTailResponse {
+        let preview = self
+            .call(plr2bw_request(UUID, self.sequence, "HAND", false))
+            .0
+            .unwrap();
+        assert_eq!(preview.required_confirmation, "SUPERSEDE HAND");
+        plr2bw_assert_reference(&self.paths, &self.library, UUID, &preview, self.cursor);
+        preview
+    }
+    fn valid(&self) -> crate::pb::SupersedeTailRequest {
+        plr2bw_echo(UUID, &self.preview(), self.id.clone().into_iter().collect())
+    }
+    fn refusal(
+        &self,
+        request: crate::pb::SupersedeTailRequest,
+        case: &str,
+        expected: &str,
+    ) -> String {
+        let before = self.tags();
+        let error = self.call(request).0.unwrap_err();
+        assert!(
+            error.message().starts_with(expected),
+            "{case} expected {expected}, got {error}"
+        );
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(self.tags(), before);
+        error.message().to_owned()
+    }
+}
+
+#[test]
+fn plr2bw_a5_conditions() {
+    let mut f = Plr2bwMount::new(plr2a2a_fixture("open"));
+    let valid = f.valid();
+    let mut request = valid.clone();
+    request.repair = None;
+    f.refusal(
+        request,
+        "absent repair",
+        "SupersedeInspectionOnly: torn-tail inspection cannot confirm a repair without its binding",
+    );
+    let mut request = valid.clone();
+    request.repair.as_mut().unwrap().restored_state =
+        crate::pb::RestoredStateAnswer::Restored as i32;
+    f.refusal(request, "restored", "TornTailRestoredState:");
+    let mut request = valid.clone();
+    request.repair.as_mut().unwrap().originals_held.clear();
+    f.refusal(
+        request,
+        "missing statement",
+        &format!("TornTailOriginalNeeded: {}", f.id.as_ref().unwrap()),
+    );
+    let mut request = valid.clone();
+    request
+        .repair
+        .as_mut()
+        .unwrap()
+        .originals_held
+        .push("unrelated".into());
+    f.refusal(
+        request,
+        "extra statement",
+        "SupersedeStatementMismatch: unrelated",
+    );
+    let n = plr2bw_raise(&f.library, UUID, f.cursor, None, true);
+    f.refusal(
+        valid,
+        "suffix fence",
+        &format!("TornTailFenced: fence {n} has cause SessionSuffixContradiction;"),
+    );
+    f.actor.finish().unwrap();
+}
+
+#[test]
+fn plr2bw_a5_uncovered_and_idless() {
+    for kind in ["tape_index_replica", "object"] {
+        let mut f = Plr2bwMount::new(plr2a2a_fixture("open"));
+        let conn = rusqlite::Connection::open(&f.paths.sqlite_path).unwrap();
+        assert_eq!(
+            conn.execute(
+                "update tape_files set kind=?1, object_id=null where object_id=?2",
+                rusqlite::params![kind, f.id.as_ref().unwrap()]
+            )
+            .unwrap(),
+            1
+        );
+        let preview = f.preview();
+        let file = &preview
+            .inspection
+            .as_ref()
+            .unwrap()
+            .stretch
+            .as_ref()
+            .unwrap()
+            .files[0];
+        assert_eq!(file.name, format!("{kind} file 1"));
+        if kind == "object" {
+            for id in ["object file 1", "file 1"] {
+                f.refusal(
+                    plr2bw_echo(UUID, &preview, vec![id.into()]),
+                    "fallback",
+                    "TornTailOriginalNeeded: object file 1",
+                );
+            }
+        } else {
+            f.refusal(
+                plr2bw_echo(UUID, &preview, vec![]),
+                "uncovered",
+                "TornTailNotCovered: tape_index_replica file 1 (tape_index_replica)",
+            );
+        }
+        f.actor.finish().unwrap();
+    }
+}
+
+#[test]
+fn plr2bw_a5_contradiction_control() {
+    let mut f = Plr2bwMount::new(plr2a2a_fixture("contradicted"));
+    assert!(f.library.contradicted(UUID));
+    for confirm in [false, true] {
+        f.refusal(
+            plr2bw_request(UUID, f.sequence, "HAND", confirm),
+            "contradiction",
+            "TornTailContradicted:",
+        );
+    }
+    f.actor.finish().unwrap();
+}
+
+#[test]
+fn plr2bw_a6_mounted_binding_and_a8_interim() {
+    for case in ["open", "named"] {
+        let mut f = Plr2bwMount::new(plr2a2a_fixture(case));
+        let before = f.tags();
+        let valid = f.valid();
+        for (field, expected, request) in plr2bw_invalid_echoes(&valid) {
+            f.refusal(request, field, expected);
+        }
+        assert_eq!(f.refusal(valid, case, PLR2BW_INTERIM), PLR2BW_INTERIM);
+        assert_eq!(f.tags(), before);
+        f.actor.finish().unwrap();
+    }
+}
+
+#[test]
+fn plr2bw_a6_changed_path() {
+    for fenced in [false, true] {
+        let mut f = Plr2bwMount::new(plr2a2a_fixture("open"));
+        if fenced {
+            plr2bw_raise(&f.library, UUID, f.cursor, Some("torn-end"), false);
+        }
+        let valid = f.valid();
+        {
+            let mut w = f.world.lock().unwrap();
+            let tape = w.tapes.get_mut("HAND").unwrap();
+            tape.records.truncate(f.cursor as usize);
+            tape.missing_eod_sense = None;
+        }
+        f.refusal(
+            valid,
+            "whole end",
+            "TailPreviewPathChanged: the preview's path was REPAIR, this call's is WHOLE_END.",
+        );
+        f.actor.finish().unwrap();
+    }
+}
+
+#[test]
+fn plr2bw_a6_changed_shape() {
+    let mut f = Plr2bwMount::new(plr2a2a_fixture("open"));
+    let valid = f.valid();
+    {
+        let mut w = f.world.lock().unwrap();
+        let tape = w.tapes.get_mut("HAND").unwrap();
+        tape.records.truncate(f.cursor as usize);
+        tape.torn_read_bytes = None;
+        assert!(tape.missing_eod_sense.is_some());
+    }
+    let status = f.refusal(valid, "shape change", PLR2BW_INTERIM);
+    assert!(
+        status.contains("TORN_FILE") && status.contains("NOTHING_READABLE"),
+        "{status}"
+    );
+    f.actor.finish().unwrap();
+}
+
+#[test]
+fn plr2bw_a7_standalone_callback_and_phases() {
+    for proceed in [false, true] {
+        let mut f = Plr2bwMount::new(plr2a2a_fixture("open"));
+        let before = f.tags();
+        let start = f.world.lock().unwrap().command_log.len();
+        let phases = Arc::new(Mutex::new(Vec::new()));
+        let log = phases.clone();
+        let expected = f.library.current_native_reference(UUID).unwrap().unwrap();
+        let result = f.actor.supersede_tail_repair(
+            "HAND",
+            |phrase, found, i| {
+                assert_eq!(phrase, "SUPERSEDE HAND");
+                assert!(found.is_empty());
+                let i = i.unwrap();
+                let reference = i.native_reference.as_ref().unwrap();
+                assert_eq!(
+                    reference.record_digest.as_deref(),
+                    Some(expected.record_digest.as_slice())
+                );
+                assert_eq!(reference.sequence, Some(expected.sequence));
+                if !proceed {
+                    return Err("declined".into());
+                }
+                Ok(Some(crate::pb::SupersedeRepairConfirmation {
+                    preview_reference: i.native_reference.clone(),
+                    path: i.path,
+                    shape: i.shape,
+                    restored_state: crate::pb::RestoredStateAnswer::NotRestored as i32,
+                    originals_held: vec![f.id.clone().unwrap()],
+                }))
+            },
+            Some(Box::new(move |line| {
+                log.lock().unwrap().push(line.to_owned())
+            })),
+        );
+        if proceed {
+            assert!(result.unwrap_err().to_string().contains(PLR2BW_INTERIM));
+        } else {
+            assert!(matches!(
+                result,
+                Ok(crate::SupersedeTailOutcome::InspectionOnly { .. })
+            ));
+        }
+        let count = if proceed { 2 } else { 1 };
+        assert_eq!(phases.lock().unwrap().len(), count);
+        let ops = f.world.lock().unwrap().command_log[start..]
+            .iter()
+            .map(|c| c.opcode)
+            .collect::<Vec<_>>();
+        assert_eq!(ops.iter().filter(|&&op| op == 0x11).count(), count);
+        assert!(!ops.iter().any(|&op| matches!(op, 0x0a | 0x10 | 0x19)));
+        assert_eq!(f.tags(), before);
+        f.actor.finish().unwrap();
+    }
 }

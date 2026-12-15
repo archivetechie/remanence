@@ -2297,7 +2297,37 @@ message SupersedeTailRequest {
   optional string confirm_supersede = 3;
   repeated string expected_found = 4;
   optional uint64 observed_tape_log_sequence = 5;
+  SupersedeRepairConfirmation repair = 6;
 }
+
+// A repair confirmation echoes the native dependency and the observed route.
+message SupersedeRepairConfirmation {
+  SupersedeNativeReference preview_reference = 1;
+  RestoredStateAnswer restored_state = 2;
+  repeated string originals_held = 3;
+  SupersedePath path = 4;
+  TornTailShape shape = 5;
+}
+
+// The digest authenticates one frame. It cannot stand in for the session or cursor.
+message SupersedeNativeReference {
+  optional uint64 sequence = 1;
+  optional bytes record_digest = 2;
+  SupersedePreviewBinding binding = 3;
+
+  message SupersedePreviewBinding {
+    optional bytes session_id = 1;
+    optional uint32 cursor_partition = 2;
+    optional uint64 cursor_lba = 3;
+  }
+}
+
+enum RestoredStateAnswer {
+  RESTORED_STATE_ANSWER_UNSPECIFIED = 0;
+  RESTORED_STATE_ANSWER_NOT_RESTORED = 1;
+  RESTORED_STATE_ANSWER_RESTORED = 2;
+}
+
 message SupersedeTailResponse {
   repeated string found = 1;
   string required_confirmation = 2;
@@ -2322,6 +2352,7 @@ message TornTailInspection {
   TornTailShape shape = 12;
   TornTailStretch stretch = 13;
   SupersedePath path = 14;
+  SupersedeNativeReference native_reference = 15;
 }
 
 // Physical result of the inspection's bounded READ and mark probe.

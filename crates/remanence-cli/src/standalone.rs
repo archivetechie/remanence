@@ -320,6 +320,12 @@ enum Tape {
         /// Confirm discarding the reported suffix with SUPERSEDE followed by its label.
         #[arg(long)]
         confirm_supersede: Option<String>,
+        /// Was this state restored from an older copy?
+        #[arg(long, value_parser = ["no", "yes"])]
+        restored_state: Option<String>,
+        /// State that you hold this original. Repeat for each requested object.
+        #[arg(long, value_name = "object-id")]
+        original_held: Vec<String>,
     },
     /// Refused in this release; changes nothing.
     ImportJournals {
@@ -692,7 +698,7 @@ fn render_result(
             command: Tape::Finalize { .. }
         }
     ) && result.as_ref().is_ok_and(|v| v["finalized"] == false);
-    let inspection_error = match (&cli.command, &result) {
+    let inspection_error = match (&cli.command, &mut result) {
         (
             Command::Tape {
                 command:
@@ -701,14 +707,24 @@ fn render_result(
                     },
             },
             Ok(v),
-        ) if v.get("inspection").is_some() => Some(crate::torn_tail_inspection::refusal(
-            confirm_supersede.is_some(),
-        )),
+        ) if v.get("inspection").is_some() && v.get("repaired") != Some(&Value::Bool(true)) => {
+            let why = v
+                .as_object_mut()
+                .and_then(|object| object.remove("inspection_error"));
+            Some(
+                why.as_ref()
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| {
+                        crate::torn_tail_inspection::refusal(confirm_supersede.is_some())
+                    })
+                    .to_owned(),
+            )
+        }
         _ => None,
     };
     let value = match &result {
         Ok(v) if inspection_error.is_some() => {
-            json!({"ok":false,"status":"inspection_only","error":inspection_error.unwrap(),"result":v})
+            json!({"ok":false,"status":"inspection_only","error":inspection_error.as_deref().unwrap(),"result":v})
         }
         Ok(v) if incomplete_verification => {
             json!({"ok":false,"status":"failed","error":"full verification incomplete","result":v})
@@ -734,15 +750,18 @@ fn render_result(
     } else {
         match &result {
             Ok(v) if inspection_error.is_some() => {
-                let _ = write!(
-                    out,
-                    "{}",
-                    crate::torn_tail_inspection::render(
-                        v["tape_uuid"].as_str().unwrap_or_default(),
-                        &v["inspection"]
-                    )
-                );
-                let _ = writeln!(errors, "error: {}", inspection_error.unwrap());
+                // A repair preview was presented before collecting the statements.
+                if v["inspection"]["path"] != "repair" {
+                    let _ = write!(
+                        out,
+                        "{}",
+                        crate::torn_tail_inspection::render(
+                            v["tape_uuid"].as_str().unwrap_or_default(),
+                            &v["inspection"]
+                        )
+                    );
+                }
+                let _ = writeln!(errors, "error: {}", inspection_error.as_deref().unwrap());
             }
             Ok(v) if matches!(cli.command, Command::Setup { .. }) => {
                 let _ = writeln!(
@@ -4314,8 +4333,8 @@ mod tests {
         let cli = super::Cli::try_parse_from(args).unwrap();
         assert!(
             matches!(cli.command, super::Command::Tape { command: super::Tape::SupersedeTail {
-            acknowledge_tape, confirm_supersede: Some(confirmation)
-        } } if acknowledge_tape == "HAND" && confirmation == "SUPERSEDE HAND")
+            acknowledge_tape, confirm_supersede: Some(confirmation),restored_state:None,original_held
+        } } if acknowledge_tape == "HAND" && confirmation == "SUPERSEDE HAND" && original_held.is_empty())
         );
     }
 

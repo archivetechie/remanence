@@ -940,6 +940,7 @@ fn fresh_state_rollback_refuses_complete_tail_then_explicit_supersede_repairs() 
         assert_eq!(fences[0].reason, "append_admission_refused");
         let preview = owner
             .supersede_tail(pb::SupersedeTailRequest {
+                repair: None,
                 observed_tape_log_sequence: None,
                 tape_uuid: UUID.to_vec(),
                 ack_tape_uuid: UUID.to_vec(),
@@ -951,6 +952,7 @@ fn fresh_state_rollback_refuses_complete_tail_then_explicit_supersede_repairs() 
         assert!(!preview.found.is_empty());
         let completed = owner
             .supersede_tail(pb::SupersedeTailRequest {
+                repair: None,
                 observed_tape_log_sequence: Some(preview.tape_log_sequence),
                 tape_uuid: UUID.to_vec(),
                 ack_tape_uuid: UUID.to_vec(),
@@ -1962,6 +1964,7 @@ fn supersede_requires_mounted_generation_before_any_modifying_command() {
     for confirmation in [None, Some("SUPERSEDE HAND".into())] {
         let error = owner
             .supersede_tail(pb::SupersedeTailRequest {
+                repair: None,
                 observed_tape_log_sequence: None,
                 tape_uuid: UUID.to_vec(),
                 ack_tape_uuid: UUID.to_vec(),

@@ -53,7 +53,7 @@ ObservedEndpoint.ownership             discovery emits library, standalone or un
 SupersedeTailRequest.tape_uuid          required; the RPC handler refuses empty or non-16-byte values via decode_uuid_bytes before dispatch
 SupersedeTailRequest.ack_tape_uuid      required; the RPC handler refuses empty or non-16-byte values via decode_uuid_bytes and rejects an acknowledgment unequal to tape_uuid
 SupersedeTailResponse.completed        every response sets it; false is the read-only preview or inspection-only response without completed recovery, true is successful mutation, and errors return RPC status rather than an unknown boolean
-SupersedeTailResponse.required_confirmation ordinary previews and completed recovery carry the nonempty SUPERSEDE phrase for the tape label or UUID; inspection-only carries an empty phrase, which must not authorize recovery
+SupersedeTailResponse.required_confirmation ordinary and repair previews and completed recovery carry the nonempty SUPERSEDE phrase for the tape label or UUID. An unset-path inspection carries an empty phrase and cannot authorize recovery
 
 # Objects area, decided 2026-08-06. Derived from `objects` / `object_files`.
 ObjectRecord.object_id        primary key of the objects table

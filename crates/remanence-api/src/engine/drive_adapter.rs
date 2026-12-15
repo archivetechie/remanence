@@ -334,6 +334,33 @@ impl MountedDrive {
             .map_err(crate::standalone_write::legacy_status)
     }
 
+    /// Inspect on this mount, then confirm the exact preview on the same actor.
+    /// A declined repair returns the inspection without submitting another request.
+    pub fn supersede_tail_repair(
+        &mut self,
+        acknowledge: &str,
+        confirm: impl FnOnce(
+            &str,
+            &[String],
+            Option<&pb::TornTailInspection>,
+        )
+            -> std::result::Result<Option<pb::SupersedeRepairConfirmation>, String>,
+        phases: Option<crate::standalone_write::SupersedePhase>,
+    ) -> std::result::Result<crate::SupersedeTailOutcome, crate::MountError> {
+        self.standalone_tail_recovery_admission()?;
+        crate::standalone_write::supersede_repair(
+            &self.client,
+            &mut self
+                .owner
+                .as_mut()
+                .ok_or_else(|| crate::mount_support::refusal("mounted drive finished"))?
+                .state,
+            acknowledge,
+            confirm,
+            phases,
+        )
+    }
+
     /// Explicit tail recovery may cross only its exact typed recoverable write fences.
     /// Endpoint and unrelated tape quarantines retain the ordinary refusal.
     fn standalone_tail_recovery_admission(&mut self) -> std::result::Result<(), crate::MountError> {
@@ -830,8 +857,20 @@ impl MountedCommands {
         &self,
         request: pb::SupersedeTailRequest,
     ) -> Result<pb::SupersedeTailResponse> {
+        self.supersede_with_phases(request, None)
+    }
+
+    pub(crate) fn supersede_with_phases(
+        &self,
+        request: pb::SupersedeTailRequest,
+        phases: Option<crate::standalone_write::SupersedePhase>,
+    ) -> Result<pb::SupersedeTailResponse> {
         let (reply, rx) = oneshot::channel();
-        self.send(DriveCommand::SupersedeMounted { request, reply })?;
+        self.send(DriveCommand::SupersedeMounted {
+            request,
+            phases,
+            reply,
+        })?;
         receive(rx)
     }
     /// Durable successes survive subsequent failures and remain available to render.

@@ -74,11 +74,25 @@ struct CaptureTransport {
 impl SgTransport for CaptureTransport {
     fn execute_in(&mut self, cdb: &[u8], buf: &mut [u8]) -> Result<TransferOutcome, ScsiError> {
         self.trace.lock().unwrap().commands.push(cdb.to_vec());
-        let result = self.inner.execute_in(cdb, buf);
+        let mut result = self.inner.execute_in(cdb, buf);
         if cdb.first() == Some(&0x08) && result.as_ref().is_err_and(missing_signature) {
             self.trace.lock().unwrap().missing_reads += 1;
         }
         if cdb.first() == Some(&0x08) && result.as_ref().is_err_and(measured_missing_signature) {
+            // A10 also needs a failed variable READ with a zero residual.
+            // The model supplies the partial case only (n < transfer_len).
+            if self.world.lock().unwrap().tapes[TAPE].torn_read_bytes == Some(buf.len() as u32) {
+                if let Err(ScsiError::CheckCondition {
+                    sense,
+                    bytes_transferred,
+                    ..
+                }) = &mut result
+                {
+                    sense[3..7].fill(0);
+                    *bytes_transferred = buf.len() as u32;
+                    buf.fill(0);
+                }
+            }
             self.trace.lock().unwrap().measured_missing_reads += 1;
         }
         result
@@ -1191,7 +1205,12 @@ fn measured_standalone_verification_initial_and_post_damage_refuse() {
 }
 
 /// An interrupted fourth put is reported as an inspection, never as a discard.
-fn plr2a2b_assert_inspection(output: &Output, expected_error: &str, c: u64) -> serde_json::Value {
+fn plr2a2b_assert_inspection(
+    output: &Output,
+    expected_error: &str,
+    f: &Fixture,
+) -> serde_json::Value {
+    let c = f.fourth_start;
     assert_eq!(output.code, ExitCode::from(1), "{output:?}");
     let value = envelope(output);
     assert_eq!(value["ok"], false);
@@ -1213,7 +1232,42 @@ fn plr2a2b_assert_inspection(output: &Output, expected_error: &str, c: u64) -> s
         value["result"]["inspection"]["named_files"],
         serde_json::json!([])
     );
-    assert_eq!(value["result"]["inspection"].as_object().unwrap().len(), 14);
+    assert_eq!(value["result"]["inspection"].as_object().unwrap().len(), 15);
+    assert!(value["result"].get("inspection_error").is_none());
+    let cfg = remanence_state::load_config(config(&f.root)).unwrap();
+    let id = uuid::Uuid::parse_str(value["result"]["tape_uuid"].as_str().unwrap()).unwrap();
+    let snapshot = remanence_state::tape_log::store::Store::open(
+        cfg.journal.dir.join("tapes"),
+        *id.as_bytes(),
+        &cfg.index.sqlite_path,
+    )
+    .unwrap()
+    .snapshot()
+    .unwrap();
+    let summary = snapshot.summary();
+    let sequence = summary.last_closed_sequence;
+    let digest = snapshot.record_evidence(sequence).unwrap().unwrap().digest;
+    let session = summary.open_session.as_ref().unwrap().session_id;
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(
+        inspection["native_reference"],
+        serde_json::json!({
+            "sequence":sequence, "record_digest":hex(&digest),
+            "binding":{"session_id":hex(&session), "cursor_partition":summary.cursor.partition,"cursor_lba":c}
+        })
+    );
+    assert_eq!(value["result"]["tape_log_sequence"], sequence);
+    assert_eq!(summary.cursor.lba, c);
+    assert_eq!(
+        output
+            .trace
+            .commands
+            .iter()
+            .filter(|cmd| cmd[0] == 0x11)
+            .count(),
+        1
+    );
+
     assert!(!output.out.contains("discarded_object_ids"));
     assert!(!output.err.contains("discarded_object_ids"));
     no_write(output);
@@ -1231,8 +1285,8 @@ fn plr2a2b_u1_json_inspection() {
     );
     let value = plr2a2b_assert_inspection(
         &output,
-        "inspection only: this build cannot discard this tail; this command changed nothing on the tape",
-        f.fourth_start,
+        "inspection only: nothing was written; supply --confirm-supersede \"SUPERSEDE PLR001L9\"",
+        &f,
     );
     let site = value["result"]["inspection"]["site"].as_str().unwrap();
     println!("U1 inspection site={site}");
@@ -1283,8 +1337,8 @@ fn plr2a2b_u2_json_inspection_refuses_confirmation() {
     );
     plr2a2b_assert_inspection(
         &output,
-        "SupersedeInspectionOnly: --confirm-supersede cannot discard a torn tail in this build",
-        f.fourth_start,
+        "inspection only: nothing was written; supply --restored-state no or yes",
+        &f,
     );
 }
 
@@ -1320,7 +1374,7 @@ fn plr2a2b_u3_human_inspection() {
     );
     let c = f.fourth_start;
     let lines = output.out.lines().collect::<Vec<_>>();
-    assert_eq!(lines.len(), 13, "{}", output.out);
+    assert_eq!(lines.len(), 18, "{}", output.out);
     let object = lines[5]
         .strip_prefix("Head observed: object ")
         .unwrap()
@@ -1339,11 +1393,16 @@ Saved stretch before the boundary: 2 positions from block {}, all read back.
 Files with data in the stretch:
   parity_sidecar file 6: parity data; needs no other copy.
 Path a repair would take: repair.
-After that block, one SPACE over one filemark crossed none: the file at the boundary has no closing filemark.\n",c-2));
+One SPACE probed for the closing filemark and crossed none.
+C is the committed boundary at block {c}. The repair will record the end of data again after the filemark at C−1, discarding everything after C.
+If an orchestrator wrote this tape, the repair runs on your statement only.
+Looking after C on each call can take minutes, up to 3,600 s. Reload time is unmeasured.
+Allow 30-77 s each for four long LOCATEs and five REWINDs (six on standalone), measured near BOT on one drive.
+The final SPACE to end of data can take up to 3,600 s.\n",c-2));
     assert!(output.out.ends_with('\n'));
     assert_eq!(
         output.err.lines().last().unwrap(),
-        "error: inspection only: this build cannot discard this tail; this command changed nothing on the tape"
+        "error: inspection only: nothing was written; supply --confirm-supersede \"SUPERSEDE PLR001L9\""
     );
     no_write(&output);
 }
@@ -1388,7 +1447,99 @@ fn plr2a2b_u2b_json_inspection_refuses_empty_confirmation() {
     );
     plr2a2b_assert_inspection(
         &output,
-        "SupersedeInspectionOnly: --confirm-supersede cannot discard a torn tail in this build",
-        f.fourth_start,
+        "inspection only: nothing was written; supply --confirm-supersede \"SUPERSEDE PLR001L9\"",
+        &f,
+    );
+}
+
+#[test]
+fn plr2bw_a10_standalone_read_counts_and_probe() {
+    let f = Fixture::new();
+    for bytes in [262144, 91484] {
+        let world = f.reset_measured(true);
+        {
+            let mut w = world.lock().unwrap();
+            let tape = w.tapes.get_mut(TAPE).unwrap();
+            tape.records.truncate(f.fourth_start as usize);
+            tape.torn_read_bytes = Some(bytes);
+        }
+        let output = run(
+            &f.root,
+            &world,
+            &[
+                "rem",
+                "--allow-untrusted-state-volume",
+                "tape",
+                "supersede-tail",
+                "--acknowledge-tape",
+                TAPE,
+                "--device",
+                DEVICE,
+                "--allow-device",
+                SERIAL,
+            ],
+            Arc::new(Mutex::new(None)),
+        );
+        assert_eq!(output.code, ExitCode::FAILURE, "{output:?}");
+        no_write(&output);
+        assert!(
+            output.out.contains(&format!(
+                "READ at block {} failed after accounting for {bytes} bytes; sense 03/11/00.",
+                f.fourth_start
+            )),
+            "{output:?}"
+        );
+        assert!(output
+            .out
+            .contains("One SPACE probed for the closing filemark and crossed none."));
+        assert!(
+            !output.out.contains("part of a block") && !output.out.contains("After that block")
+        );
+    }
+}
+
+#[test]
+fn plr2bw_a10_reference() {
+    let reference = include_str!("../../../docs/reference-cli.md");
+    assert!(reference.contains("One SPACE probed for the closing filemark and crossed none."));
+    assert!(reference.contains("failed after accounting for <count> bytes"));
+    assert!(reference.contains("An unlabelled copy tape prints its UUID"));
+    assert!(reference.contains("only when \x60copy_tape\x60 is null"));
+}
+
+#[test]
+fn plr2bw_a7_standalone_repair_stops_after_step_one() {
+    let f = Fixture::new();
+    let world = f.reset_measured(true);
+    let output = command(
+        &f.root,
+        &world,
+        &[
+            "tape",
+            "supersede-tail",
+            "--acknowledge-tape",
+            TAPE,
+            "--confirm-supersede",
+            "SUPERSEDE PLR001L9",
+            "--restored-state",
+            "no",
+        ],
+    );
+    no_write(&output);
+    assert_eq!(output.code, ExitCode::FAILURE, "{output:?}");
+    assert!(
+        output.out.contains(
+            "SupersedeRepairInterim: this development build stops the repair after step 1."
+        ),
+        "{output:?}"
+    );
+    assert_eq!(
+        output
+            .trace
+            .commands
+            .iter()
+            .filter(|cmd| cmd[0] == 0x11)
+            .count(),
+        2
     );
 }

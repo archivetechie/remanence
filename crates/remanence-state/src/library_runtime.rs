@@ -1789,6 +1789,20 @@ impl LibraryRuntime {
             })
     }
 
+    /// Snapshot active raises for the current tape incarnation under the live log lock.
+    /// The catalogue can lag a committed raise. Include all causes and fence kinds.
+    pub fn active_tape_fences(&self, tape: lib::Id) -> Vec<(u64, lib::FenceRaised)> {
+        self.0.authority.with_fold(|fold| {
+            let Some(identity) = fold.tapes.get(&tape) else {
+                return Vec::new();
+            };
+            fold.active_tape_fences(&tape)
+                .filter(|(_, raise)| raise.scope == lib::FenceScope::Tape(identity.tape))
+                .map(|(sequence, raise)| (sequence, raise.clone()))
+                .collect()
+        })
+    }
+
     /// Exact source identity and cause of active tape raises.
     pub fn active_fence(&self, sequence: u64) -> Option<lib::FenceRaised> {
         self.0.authority.active_fence(sequence)

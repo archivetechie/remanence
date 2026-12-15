@@ -831,10 +831,10 @@ Saved stretch before the boundary: <count> positions from block <first>, all rea
 Files with data in the stretch:
   object <id>: another copy on tape <label-or-uuid>, latest verification complete at <time>.
 Path a repair would take: repair.
-After that block, one SPACE over one filemark crossed none: the file at the boundary has no closing filemark.
+One SPACE probed for the closing filemark and crossed none.
 ```
 
-The READ can also say `moved part of a block` or `read nothing`. Missing byte
+The READ can also say `failed after accounting for <count> bytes` or `read nothing`. Missing byte
 counts print as `unknown`, and an empty sense prints as `none`. An interrupted
 sidecar under an open session with parity closeout due prints
 `Shape: an interrupted parity closeout sidecar at the boundary.` and the same
@@ -899,8 +899,9 @@ success. Only a whole block counts as one block read.
 Unset enums read as `unspecified`, unfamiliar enum numbers as `unknown`.
 Their display forms are `not classified`, `condition not reported` and
 `not stated` for shape, condition and path respectively. A null stretch
-prints `not reported` on both stretch lines. Missing position numbers or a
-missing copy label print as `unknown`. Other sites keep the eight-line
+prints `not reported` on both stretch lines. Missing position numbers print as `unknown`.
+An unlabelled copy tape prints its UUID. The copy tape prints as `unknown`
+only when `copy_tape` is null. Other sites keep the eight-line
 suffix report with the failed READ and the unmeasured-mark line.
 
 For an ordinary suffix, the initial preview lists the findings without requiring

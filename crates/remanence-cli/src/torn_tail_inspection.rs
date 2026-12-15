@@ -15,9 +15,140 @@ pub(crate) fn refusal(confirmation_supplied: bool) -> &'static str {
     }
 }
 
+pub(crate) const LOOK_ESTIMATE: &str =
+    "Looking after the committed boundary. This can take minutes, up to 3,600 s.";
+pub(crate) const REPAIR_ESTIMATE: &str =
+    "Looking after C on each call can take minutes, up to 3,600 s. Reload time is unmeasured.\n\
+     Allow 30-77 s each for four long LOCATEs and five REWINDs (six on standalone), measured near BOT on one drive.\n\
+     The final SPACE to end of data can take up to 3,600 s.";
+
+fn prompt(
+    input: &mut dyn std::io::BufRead,
+    err: &mut dyn std::io::Write,
+    question: &str,
+) -> Result<String, String> {
+    write!(err, "{question} ")
+        .and_then(|_| err.flush())
+        .map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    input.read_line(&mut line).map_err(|e| e.to_string())?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+/// Use the display name only to ask for a statement. The service checks each
+/// bare id against retained placement, including when a name was a fallback.
+pub(crate) fn confirm_repair(
+    expected: &str,
+    inspection: &pb::TornTailInspection,
+    phrase: Option<&str>,
+    restored: Option<&str>,
+    originals: &[String],
+    input: &mut dyn std::io::BufRead,
+    err: &mut dyn std::io::Write,
+) -> Result<pb::SupersedeRepairConfirmation, String> {
+    use std::io::IsTerminal;
+    let interactive = std::io::stdin().is_terminal();
+    let mut collect = || -> Result<_, String> {
+        let phrase = match phrase {
+            None if interactive => prompt(
+                input,
+                err,
+                &format!("Type {expected:?} to confirm this repair."),
+            )?,
+            other => other.unwrap_or_default().to_owned(),
+        };
+        if phrase.is_empty() {
+            return Err(format!("supply --confirm-supersede {expected:?}"));
+        }
+        let answer = match restored {
+            None if interactive => prompt(
+                input,
+                err,
+                "Was the state restored from an older copy? (no/yes)",
+            )?,
+            other => other.unwrap_or_default().to_owned(),
+        };
+        let restored_state = match answer.as_str() {
+            "no" => pb::RestoredStateAnswer::NotRestored,
+            "yes" => pb::RestoredStateAnswer::Restored,
+            _ => return Err("supply --restored-state no or yes".into()),
+        };
+        if phrase != expected {
+            return Err(format!(
+                "--confirm-supersede must match {expected:?} exactly"
+            ));
+        }
+        let mut originals_held = originals.to_vec();
+        let mut missing = Vec::new();
+        for file in inspection.stretch.iter().flat_map(|s| &s.files) {
+            if file.condition() != pb::TornTailCondition::StatementNeeded {
+                continue;
+            }
+            let Some(id) = file.name.strip_prefix("object ").filter(|id| {
+                !id.is_empty()
+                    && id
+                        .strip_prefix("file ")
+                        .is_none_or(|n| n.parse::<u64>().is_err())
+            }) else {
+                return Err(
+                    "no object id is available for a required --original-held statement".into(),
+                );
+            };
+            if originals_held.iter().any(|held| held == id) {
+                continue;
+            }
+            let shown = display_field(&json!(id));
+            if interactive
+                && prompt(
+                    input,
+                    err,
+                    &format!("Do you hold the original of object {shown}? (yes/no)"),
+                )? == "yes"
+            {
+                originals_held.push(id.to_owned());
+            } else {
+                missing.push(format!("--original-held {shown}"));
+            }
+        }
+        if !missing.is_empty() {
+            return Err(format!("supply {}", missing.join(" ")));
+        }
+        let reference = inspection
+            .native_reference
+            .as_ref()
+            .filter(|r| {
+                r.sequence.is_some()
+                    && r.record_digest.as_ref().is_some_and(|d| d.len() == 32)
+                    && r.binding.as_ref().is_some_and(|b| {
+                        b.session_id.as_ref().is_some_and(|id| id.len() == 16)
+                            && b.cursor_partition.is_some()
+                            && b.cursor_lba.is_some()
+                    })
+            })
+            .ok_or("preview is missing a complete native reference")?;
+        Ok(pb::SupersedeRepairConfirmation {
+            preview_reference: Some(reference.clone()),
+            restored_state: restored_state as i32,
+            originals_held,
+            path: inspection.path,
+            shape: inspection.shape,
+        })
+    };
+    collect().map_err(|why| format!("inspection only: nothing was written; {why}"))
+}
+
 /// Keep every wire field, including absent byte measurements as JSON null.
 pub(crate) fn inspection_json(inspection: &pb::TornTailInspection) -> Value {
     json!({
+        "native_reference": inspection.native_reference.as_ref().map(|reference| json!({
+            "sequence": reference.sequence,
+            "record_digest": reference.record_digest.as_deref().map(crate::bytes_to_hex),
+            "binding": reference.binding.as_ref().map(|binding| json!({
+                "session_id": binding.session_id.as_deref().map(crate::bytes_to_hex),
+                "cursor_partition": binding.cursor_partition,
+                "cursor_lba": binding.cursor_lba,
+            })),
+        })),
         "site": inspection.site,
         "cursor_partition": inspection.cursor_partition,
         "cursor_lba": inspection.cursor_lba,
@@ -117,11 +248,11 @@ pub(crate) fn render(tape: &str, inspection: &Value) -> String {
     let bounded = site == "inspection";
     let read = if bounded {
         let result = if inspection["blocks_read"] == 1 {
-            "read a whole block"
-        } else if accounted.as_u64().is_some_and(|n| n > 0) {
-            "moved part of a block"
+            "read a whole block".to_owned()
+        } else if let Some(n) = accounted.as_u64().filter(|n| *n > 0) {
+            format!("failed after accounting for {n} bytes")
         } else {
-            "read nothing"
+            "read nothing".to_owned()
         };
         writeln!(
             out,
@@ -192,10 +323,19 @@ pub(crate) fn render(tape: &str, inspection: &Value) -> String {
         false
     };
     out.push_str(if measured {
-        "After that block, one SPACE over one filemark crossed none: the file at the boundary has no closing filemark.\n"
+        "One SPACE probed for the closing filemark and crossed none.\n"
     } else {
         "Whether a filemark or end-of-data mark follows the boundary was not measured.\n"
     });
+    if text("path") == "repair" {
+        writeln!(out, "C is the committed boundary at block {}. The repair will record the end of data again after the filemark at C−1, discarding everything after C.",inspection["cursor_lba"]).unwrap();
+        writeln!(
+            out,
+            "If an orchestrator wrote this tape, the repair runs on your statement only."
+        )
+        .unwrap();
+        writeln!(out, "{REPAIR_ESTIMATE}").unwrap();
+    }
     out
 }
 

@@ -8929,6 +8929,7 @@ async fn x22_supersede_load_harvest_calibrates_before_refusal() {
     drive_tx
         .send(DriveCommand::SupersedeTail {
             request: pb::SupersedeTailRequest {
+                repair: None,
                 tape_uuid: tape_uuid.to_vec(),
                 ack_tape_uuid: tape_uuid.to_vec(),
                 confirm_supersede: None,
@@ -12090,6 +12091,7 @@ pub(crate) async fn daemon_append_recovery_roundtrip(
     );
     crate::startup_guard::reject_active_tape_io_fences_on_startup(&index).unwrap();
     let mut request = pb::SupersedeTailRequest {
+        repair: None,
         observed_tape_log_sequence: None,
         tape_uuid: selected.tape_uuid.to_vec(),
         ack_tape_uuid: selected.tape_uuid.to_vec(),
@@ -20973,6 +20975,7 @@ pub(crate) fn plr2a2a_service(
         &Uuid::from_bytes(tape_uuid).to_string(),
         AuditActor::System,
         confirmation_supplied,
+        None,
         |_, _, _| panic!("inspection must return before confirmation"),
     )? {
         super::tail_recovery::SupersedeResult::Superseded(found) => Ok(pb::SupersedeTailResponse {
@@ -20983,7 +20986,9 @@ pub(crate) fn plr2a2a_service(
         super::tail_recovery::SupersedeResult::InspectionOnly {
             inspection,
             sequence,
+            required_confirmation,
         } => Ok(pb::SupersedeTailResponse {
+            required_confirmation,
             inspection: Some(inspection),
             tape_log_sequence: sequence,
             ..Default::default()
@@ -21034,187 +21039,41 @@ async fn plr2a2a_daemon_request(
     ordinary: bool,
     confirm: bool,
 ) -> Result<pb::SupersedeTailResponse, Status> {
-    const BLOCK: u32 = 262144;
     const TAPE: [u8; 16] = [0xd2; 16];
-    const BARCODE: &str = "PLR002L9";
-    const SERIAL: &str = "PLR2A2A-DRIVE";
-    let pool = TapePoolConfig {
-        id: "plr2a2a".into(),
-        scheme: None,
-        display_name: None,
-        copy_class: None,
-        content_class: None,
-        selection_policy: PoolSelectionPolicyName::CompleteOrFill,
-        watermark_low: 0.9,
-        watermark_high: 0.95,
-        capacity_cap_bytes: None,
-        block_size_bytes: u64::from(BLOCK),
-        min_object_size_bytes: 0,
-    };
-    let (_typed, state) = typed_pooled_actor_fixture(&[(TAPE, BARCODE, pool.clone())]);
-    let bootstrap = BootstrapPayload {
-        scheme: None,
-        no_parity_flag: true,
-        filemark_map_digest: None,
-        tape_uuid: TAPE,
-        written_by_version: "test".into(),
-        written_at: "2026-11-23T00:00:00Z".into(),
-        sequence: 0,
-        block_size_bytes: BLOCK,
-        drive_compression: false,
-    };
-    let mut block = vec![0; BLOCK as usize];
-    write_bootstrap_block(&bootstrap, &mut block).unwrap();
-    let mut tape = VirtualTape::empty(64 * 1024 * 1024, BLOCK);
-    tape.records = vec![Record::Block(block)];
-    if !ordinary {
-        tape.records.push(Record::Filemark);
-    }
-    tape.written_bytes = u64::from(BLOCK);
-    let mut world = VirtualWorld::single_drive("PLR2A2A-LIB", 0x100, SERIAL, 0x400, 1);
-    world.put_tape_in_drive(0x100, BARCODE, Some(0x400), tape);
-    let world = Arc::new(Mutex::new(world));
-    let mut library = open_model_library(world.clone());
-    let serial = library.library().serial.clone();
-    let drive_uuid = state
-        .write_handle()
-        .observe_drive(DriveObservationInput {
-            serial: SERIAL.into(),
-            identity_source: "DvcidAndInquiry".into(),
-            vendor: None,
-            product: None,
-            firmware_rev: None,
-            managed: "rem".into(),
-            library_serial: Some(serial.clone()),
-            element_address: Some(0x100),
-            observed_at_utc: None,
-        })
-        .unwrap()
-        .drive_uuid;
-    let mut cfg = test_state_write_owner_config(
-        &state,
-        &library,
-        library_snapshot_cell(library.library().clone()),
-    );
-    cfg.tape_pools = vec![pool.clone()];
-    cfg.checkpoint_max_objects = 1;
-    let drive = library.open_drive(0x100, &cfg.policy).unwrap();
-    let tx = spawn_drive_actor(0x100, drive, cfg);
-    let mut sequence = 0;
-    let mut cursor = 0;
-    if !ordinary {
-        let session =
-            open_actor_test_write_session(&tx, &pool, TAPE, &serial, BARCODE, &drive_uuid, SERIAL)
-                .await;
-        append_actor_test_file(
-            &tx,
-            session,
-            state.paths().state_dir.join("prime"),
-            "prime",
-            "prime",
-            b"committed prefix",
-        )
-        .await;
-        let (reply, response) = oneshot::channel();
-        tx.send(DriveCommand::Close {
-            session_id: session,
-            reply,
-        })
-        .await
-        .unwrap();
-        response.await.unwrap().unwrap();
-        settle_write_actor(&tx, session).await;
-        let authority = TapeAuthority::open(
-            state.paths().journal_dir.join("tapes"),
-            TAPE,
-            &state.paths().sqlite_path,
-        )
-        .unwrap();
-        let mut lease = authority.acquire_exclusive().unwrap();
-        let snapshot = lease.freeze().unwrap();
-        cursor = snapshot.tape_summary().cursor.lba;
-        assert!(snapshot.tape_summary().object_count > 0);
-        lease
-            .open_session(
-                [0xc7; 16],
-                "2026-11-23T00:00:00Z".into(),
-                remanence_state::tape_log::SessionDrive {
-                    serial: SERIAL.into(),
-                    vendor: None,
-                    product: None,
-                    endpoint: remanence_state::library_log::DriveKey::Standalone(
-                        remanence_state::library_log::Standalone {
-                            drive_serial: SERIAL.into(),
-                        },
-                    ),
-                    drive_uuid: None,
-                },
-            )
-            .unwrap();
-        let snapshot = lease.freeze().unwrap();
-        sequence = snapshot.log_reference().0;
-        state.library_runtime().refresh_native(&snapshot).unwrap();
-        state.library_runtime().catch_up().unwrap();
-        drop(lease);
-        drop(authority);
-        let header = remanence_aead::RemObjectHeader::new_envelope(
-            BLOCK,
-            [1; 16],
-            32,
-            "00000000-0000-4000-8000-000000000001",
-            2048,
-        )
-        .unwrap()
-        .serialize()
-        .unwrap();
-        let mut first = vec![0; BLOCK as usize];
-        first[..128].copy_from_slice(&header);
-        let mut w = world.lock().unwrap();
-        let tape = w.tapes.get_mut(BARCODE).unwrap();
-        assert_eq!(tape.records.len() as u64, cursor);
-        tape.records.extend([
-            Record::Block(first),
-            Record::Block(vec![0x42; BLOCK as usize]),
-        ]);
-        let keep = tape.records.len();
-        w.drive_states.get_mut(&0x100).unwrap().profile =
-            remanence_chaos::model::DriveProfile::MeasuredHpLto6;
-        w.power_cut_during_write(0x100, keep).unwrap();
-    }
+    let f = Plr2bwDaemon::new(ordinary, false).await;
+    let state = &f.state;
+    let world = &f.world;
+    let (sequence, cursor) = (f.sequence, f.cursor);
     let before = if ordinary {
         vec![]
     } else {
-        plr2a2a_daemon_recovery_tags(&state)
+        plr2a2a_daemon_recovery_tags(state)
     };
     let commands = world.lock().unwrap().command_log.len();
-    let (reply, response) = oneshot::channel();
-    tx.send(DriveCommand::SupersedeTail {
-        request: pb::SupersedeTailRequest {
+    let result = f
+        .call(pb::SupersedeTailRequest {
+            repair: None,
             tape_uuid: TAPE.to_vec(),
             ack_tape_uuid: TAPE.to_vec(),
             confirm_supersede: confirm.then(String::new),
             expected_found: vec![],
             observed_tape_log_sequence: None,
-        },
-        actor: AuditActor::System,
-        needs_drive_load: false,
-        library_serial: serial,
-        barcode: Some(BARCODE.into()),
-        source_slot: None,
-        drive_serial: Some(SERIAL.into()),
-        reply,
-    })
-    .await
-    .unwrap();
-    let result = response.await.unwrap();
-    settle_write_actor(&tx, Uuid::nil()).await;
+        })
+        .await;
     if !ordinary {
         assert!(world.lock().unwrap().command_log[commands..]
             .iter()
             .all(|c| !matches!(c.opcode, 0x0a | 0x10 | 0x19)));
-        assert_eq!(plr2a2a_daemon_recovery_tags(&state), before);
+        assert_eq!(plr2a2a_daemon_recovery_tags(state), before);
         if let Ok(response) = &result {
             assert_eq!(response.tape_log_sequence, sequence);
+            plr2bw_assert_reference(
+                state.paths(),
+                &state.library_runtime(),
+                TAPE,
+                response,
+                cursor,
+            );
             let inspection = response.inspection.as_ref().unwrap();
             assert_eq!(inspection.cursor_lba, cursor);
             let files = state.catalog().list_tape_files(&TAPE).unwrap();
@@ -21235,6 +21094,382 @@ async fn plr2a2a_daemon_request(
     }
     result
 }
+
+/// Retain the seated drive and its authority across both recovery requests.
+struct Plr2bwDaemon {
+    tx: mpsc::Sender<DriveCommand>,
+    serial: String,
+    world: Arc<Mutex<VirtualWorld>>,
+    state: StateHandle,
+    _typed: crate::tests::TypedRoot,
+    _calibration_store: CalibrationControlStore,
+    sequence: u64,
+    cursor: u64,
+}
+
+impl Plr2bwDaemon {
+    async fn new(ordinary: bool, ended: bool) -> Self {
+        const BLOCK: u32 = 262144;
+        const TAPE: [u8; 16] = [0xd2; 16];
+        const BARCODE: &str = "PLR002L9";
+        const SERIAL: &str = "PLR2A2A-DRIVE";
+        let pool = TapePoolConfig {
+            id: "plr2a2a".into(),
+            scheme: None,
+            display_name: None,
+            copy_class: None,
+            content_class: None,
+            selection_policy: PoolSelectionPolicyName::CompleteOrFill,
+            watermark_low: 0.9,
+            watermark_high: 0.95,
+            capacity_cap_bytes: None,
+            block_size_bytes: u64::from(BLOCK),
+            min_object_size_bytes: 0,
+        };
+        let (_typed, state) = typed_pooled_actor_fixture(&[(TAPE, BARCODE, pool.clone())]);
+        let bootstrap = BootstrapPayload {
+            scheme: None,
+            no_parity_flag: true,
+            filemark_map_digest: None,
+            tape_uuid: TAPE,
+            written_by_version: "test".into(),
+            written_at: "2026-11-23T00:00:00Z".into(),
+            sequence: 0,
+            block_size_bytes: BLOCK,
+            drive_compression: false,
+        };
+        let mut block = vec![0; BLOCK as usize];
+        write_bootstrap_block(&bootstrap, &mut block).unwrap();
+        let mut tape = VirtualTape::empty(64 * 1024 * 1024, BLOCK);
+        tape.records = vec![Record::Block(block)];
+        if !ordinary {
+            tape.records.push(Record::Filemark);
+        }
+        tape.written_bytes = u64::from(BLOCK);
+        let mut world = VirtualWorld::single_drive("PLR2A2A-LIB", 0x100, SERIAL, 0x400, 1);
+        world.put_tape_in_drive(0x100, BARCODE, Some(0x400), tape);
+        let world = Arc::new(Mutex::new(world));
+        let mut library = open_model_library(world.clone());
+        let serial = library.library().serial.clone();
+        let drive_uuid = state
+            .write_handle()
+            .observe_drive(DriveObservationInput {
+                serial: SERIAL.into(),
+                identity_source: "DvcidAndInquiry".into(),
+                vendor: None,
+                product: None,
+                firmware_rev: None,
+                managed: "rem".into(),
+                library_serial: Some(serial.clone()),
+                element_address: Some(0x100),
+                observed_at_utc: None,
+            })
+            .unwrap()
+            .drive_uuid;
+        let mut cfg = test_state_write_owner_config(
+            &state,
+            &library,
+            library_snapshot_cell(library.library().clone()),
+        );
+        cfg.tape_pools = vec![pool.clone()];
+        cfg.checkpoint_max_objects = 1;
+        let drive = library.open_drive(0x100, &cfg.policy).unwrap();
+        let calibration_store = cfg.calibration_store.clone();
+        let tx = spawn_drive_actor(0x100, drive, cfg);
+        let mut sequence = 0;
+        let mut cursor = 0;
+        if !ordinary {
+            let session = open_actor_test_write_session(
+                &tx,
+                &pool,
+                TAPE,
+                &serial,
+                BARCODE,
+                &drive_uuid,
+                SERIAL,
+            )
+            .await;
+            append_actor_test_file(
+                &tx,
+                session,
+                state.paths().state_dir.join("prime"),
+                "prime",
+                "prime",
+                b"committed prefix",
+            )
+            .await;
+            let (reply, response) = oneshot::channel();
+            tx.send(DriveCommand::Close {
+                session_id: session,
+                reply,
+            })
+            .await
+            .unwrap();
+            response.await.unwrap().unwrap();
+            settle_write_actor(&tx, session).await;
+            let authority = TapeAuthority::open(
+                state.paths().journal_dir.join("tapes"),
+                TAPE,
+                &state.paths().sqlite_path,
+            )
+            .unwrap();
+            let mut lease = authority.acquire_exclusive().unwrap();
+            let snapshot = lease.freeze().unwrap();
+            cursor = snapshot.tape_summary().cursor.lba;
+            assert!(snapshot.tape_summary().object_count > 0);
+            lease
+                .open_session(
+                    [0xc7; 16],
+                    "2026-11-23T00:00:00Z".into(),
+                    remanence_state::tape_log::SessionDrive {
+                        serial: SERIAL.into(),
+                        vendor: None,
+                        product: None,
+                        endpoint: remanence_state::library_log::DriveKey::Standalone(
+                            remanence_state::library_log::Standalone {
+                                drive_serial: SERIAL.into(),
+                            },
+                        ),
+                        drive_uuid: None,
+                    },
+                )
+                .unwrap();
+            if ended {
+                use remanence_state::tape_log::{
+                    SessionEndReason, TailFile, TailFilemark, TailIdentity,
+                };
+                lease
+                    .end_session(
+                        [0xc7; 16],
+                        "2026-11-23T00:00:01Z".into(),
+                        SessionEndReason::DriveError,
+                        None,
+                        std::iter::once(Ok(TailFile {
+                            tape_file_number: snapshot.tape_summary().next_file,
+                            identity: TailIdentity::Object(
+                                "00000000-0000-4000-8000-000000000001".into(),
+                            ),
+                            known_blocks: 2,
+                            unknown_blocks: 1,
+                            filemark: TailFilemark::Absent,
+                            synchronized_blocks: 0,
+                            synchronized_filemark: false,
+                        })),
+                    )
+                    .unwrap();
+            }
+            let snapshot = lease.freeze().unwrap();
+            sequence = snapshot.log_reference().0;
+            state.library_runtime().refresh_native(&snapshot).unwrap();
+            state.library_runtime().catch_up().unwrap();
+            drop(lease);
+            drop(authority);
+            let header = remanence_aead::RemObjectHeader::new_envelope(
+                BLOCK,
+                [1; 16],
+                32,
+                "00000000-0000-4000-8000-000000000001",
+                2048,
+            )
+            .unwrap()
+            .serialize()
+            .unwrap();
+            let mut first = vec![0; BLOCK as usize];
+            first[..128].copy_from_slice(&header);
+            let mut w = world.lock().unwrap();
+            let tape = w.tapes.get_mut(BARCODE).unwrap();
+            assert_eq!(tape.records.len() as u64, cursor);
+            tape.records.extend([
+                Record::Block(first),
+                Record::Block(vec![0x42; BLOCK as usize]),
+            ]);
+            let keep = tape.records.len();
+            w.drive_states.get_mut(&0x100).unwrap().profile =
+                remanence_chaos::model::DriveProfile::MeasuredHpLto6;
+            w.power_cut_during_write(0x100, keep).unwrap();
+        }
+
+        Self {
+            tx,
+            serial,
+            world,
+            state,
+            _typed,
+            _calibration_store: calibration_store,
+            sequence,
+            cursor,
+        }
+    }
+
+    async fn call(
+        &self,
+        request: pb::SupersedeTailRequest,
+    ) -> Result<pb::SupersedeTailResponse, Status> {
+        plr2bw_send(&self.tx, &self.serial, "PLR002L9", "PLR2A2A-DRIVE", request).await
+    }
+}
+
+async fn plr2bw_send(
+    tx: &mpsc::Sender<DriveCommand>,
+    serial: &str,
+    barcode: &str,
+    drive_serial: &str,
+    request: pb::SupersedeTailRequest,
+) -> Result<pb::SupersedeTailResponse, Status> {
+    let (reply, response) = oneshot::channel();
+    tx.send(DriveCommand::SupersedeTail {
+        request,
+        actor: AuditActor::System,
+        needs_drive_load: false,
+        library_serial: serial.into(),
+        barcode: Some(barcode.into()),
+        source_slot: None,
+        drive_serial: Some(drive_serial.into()),
+        reply,
+    })
+    .await
+    .unwrap();
+    let result = response.await.unwrap();
+    settle_write_actor(tx, Uuid::nil()).await;
+    result
+}
+
+/// Drive the very same structural heads through the library actor, including an open parity epoch.
+pub(crate) async fn plr2bw_library_head(
+    state: &StateHandle,
+    world: Arc<Mutex<VirtualWorld>>,
+    barcode: &str,
+    drive_serial: &str,
+    request: pb::SupersedeTailRequest,
+) -> Result<pb::SupersedeTailResponse, Status> {
+    let mut library = open_model_library(world);
+    let serial = library.library().serial.clone();
+    let cfg = test_state_write_owner_config(
+        state,
+        &library,
+        library_snapshot_cell(library.library().clone()),
+    );
+    let drive = library.open_drive(0x100, &cfg.policy).unwrap();
+    let tx = spawn_drive_actor(0x100, drive, cfg);
+    plr2bw_send(&tx, &serial, barcode, drive_serial, request).await
+}
+
+/// Raise a typed write fence after mounting, so the log starts exactly at command entry.
+pub(crate) fn plr2bw_raise(
+    runtime: &remanence_state::library_runtime::LibraryRuntime,
+    tape: TapeUuid,
+    c: u64,
+    kind: Option<&str>,
+    suffix: bool,
+) -> u64 {
+    use remanence_state::library_log as lib;
+    let scope = lib::FenceScope::Tape(runtime.tape_state(tape).unwrap().tape);
+    let mut detail = vec![];
+    if let Some(kind) = kind {
+        detail.push(lib::DiagnosticEntry(
+            "boundary_lba".into(),
+            lib::DiagnosticValue::Unsigned(c),
+        ));
+        detail.push(lib::DiagnosticEntry(
+            "kind".into(),
+            lib::DiagnosticValue::Text(kind.into()),
+        ));
+    }
+    runtime
+        .append(|a, v| {
+            a.fence_raised(
+                lib::FenceRaised {
+                    kind: lib::FenceKind::Write,
+                    scope,
+                    cause: if suffix {
+                        lib::FenceCause::SessionSuffixContradiction
+                    } else {
+                        lib::FenceCause::AppendAdmissionRefused
+                    },
+                    at: None,
+                    evidence: None,
+                    operation: None,
+                    detail: lib::Bounded(detail),
+                },
+                AuditActor::System,
+                SourceLayer::Layer4,
+                v,
+            )
+        })
+        .unwrap()
+        .sequence
+}
+
+pub(crate) fn plr2bw_request(
+    tape: TapeUuid,
+    sequence: u64,
+    label: &str,
+    confirm: bool,
+) -> pb::SupersedeTailRequest {
+    pb::SupersedeTailRequest {
+        repair: None,
+        tape_uuid: tape.to_vec(),
+        ack_tape_uuid: tape.to_vec(),
+        confirm_supersede: confirm.then(|| format!("SUPERSEDE {label}")),
+        observed_tape_log_sequence: confirm.then_some(sequence),
+        expected_found: vec![],
+    }
+}
+
+pub(crate) fn plr2bw_assert_guard(
+    result: Result<pb::SupersedeTailResponse, Status>,
+    kind: &str,
+    c: u64,
+    n: u64,
+    ops: &[u8],
+) {
+    let status = result.expect_err("entry fence must refuse");
+    let expected = if kind == "damaged-filemark" {
+        format!("TornTailDamagedFilemark: the filemark at LBA {} did not read when the tape was fenced (fence {n}); supersede-tail cannot repair it. Copy the tape's files elsewhere, then retire it with rem tape retire.",c-1)
+    } else {
+        format!("TornTailRepairIncomplete: a repair of this tape was started (fence {n}) and did not complete; this build cannot resume it. The tape stays closed for writing and readable.")
+    };
+    assert_eq!(status.message(), expected);
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert!(ops.is_empty(), "{ops:?}");
+}
+
+async fn plr2bw_daemon_guard(kind: &str) {
+    let f = Plr2bwDaemon::new(false, false).await;
+    let tape = [0xd2; 16];
+    let n = plr2bw_raise(
+        &f.state.library_runtime(),
+        tape,
+        f.cursor,
+        Some(kind),
+        false,
+    );
+    let before = plr2a2a_daemon_recovery_tags(&f.state);
+    for confirm in [false, true] {
+        let start = f.world.lock().unwrap().command_log.len();
+        let reply = f
+            .call(plr2bw_request(tape, f.sequence, "PLR002L9", confirm))
+            .await;
+        let ops = f.world.lock().unwrap().command_log[start..]
+            .iter()
+            .map(|c| c.opcode)
+            .collect::<Vec<_>>();
+        plr2bw_assert_guard(reply, kind, f.cursor, n, &ops);
+        assert_eq!(plr2a2a_daemon_recovery_tags(&f.state), before);
+    }
+}
+
+#[tokio::test]
+async fn plr2bw_a1_daemon_incomplete() {
+    for kind in ["repair", "repair-failure"] {
+        plr2bw_daemon_guard(kind).await;
+    }
+}
+#[tokio::test]
+async fn plr2bw_a2_daemon_damaged() {
+    plr2bw_daemon_guard("damaged-filemark").await;
+}
+
 #[tokio::test]
 async fn plr2a2a_t7_daemon_inspection() {
     let response = plr2a2a_daemon_request(false, false).await.unwrap();
@@ -21251,7 +21486,7 @@ async fn plr2a2a_t7_daemon_inspection() {
     assert!(inspection.read_sense.is_empty());
     assert_eq!(inspection.blocks_read, 1);
     assert!(response.found.is_empty());
-    assert!(response.required_confirmation.is_empty());
+    assert_eq!(response.required_confirmation, "SUPERSEDE PLR002L9");
     assert!(!response.completed);
 }
 #[tokio::test]
@@ -21271,4 +21506,265 @@ async fn plr2a2a_t8_daemon_ordinary_preview() {
     assert_eq!(response.required_confirmation, "SUPERSEDE PLR002L9");
     assert!(!response.completed);
     assert_eq!(response.tape_log_sequence, 0);
+}
+
+/// A zero value is evidence. Omitted coordinates must not decode as present zeros.
+#[test]
+fn plr2bw_a6_presence() {
+    let request = pb::SupersedeTailRequest {
+        repair: Some(pb::SupersedeRepairConfirmation {
+            preview_reference: Some(pb::SupersedeNativeReference {
+                sequence: Some(0),
+                record_digest: Some(vec![0; 32]),
+                binding: Some(pb::supersede_native_reference::SupersedePreviewBinding {
+                    session_id: Some(vec![0; 16]),
+                    cursor_partition: Some(0),
+                    cursor_lba: Some(0),
+                }),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let decoded = pb::SupersedeTailRequest::decode(request.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded, request);
+    let binding = decoded
+        .repair
+        .unwrap()
+        .preview_reference
+        .unwrap()
+        .binding
+        .unwrap();
+    assert_eq!(
+        (binding.cursor_partition, binding.cursor_lba),
+        (Some(0), Some(0))
+    );
+}
+
+/// Independently freeze the actual native log rather than trusting a response field.
+pub(crate) fn plr2bw_assert_reference(
+    paths: &StatePaths,
+    library: &remanence_state::library_runtime::LibraryRuntime,
+    tape: TapeUuid,
+    preview: &pb::SupersedeTailResponse,
+    c: u64,
+) {
+    let snapshot = TapeAuthority::open(paths.journal_dir.join("tapes"), tape, &paths.sqlite_path)
+        .unwrap()
+        .freeze()
+        .unwrap();
+    let at = library.native_reference(&snapshot).unwrap();
+    let summary = snapshot.tape_summary();
+    let session = summary
+        .open_session
+        .as_ref()
+        .map(|s| s.session_id)
+        .unwrap_or_else(|| summary.last_session_end.as_ref().unwrap().session_id);
+    assert_eq!(session, [0xc7; 16]);
+    assert_eq!(summary.cursor.lba, c);
+    let i = preview.inspection.as_ref().unwrap();
+    assert_eq!(
+        (i.cursor_partition, i.cursor_lba),
+        (summary.cursor.partition, c)
+    );
+    assert_eq!(i.path, pb::SupersedePath::Repair as i32);
+    assert_eq!(preview.tape_log_sequence, at.sequence);
+    assert_eq!(
+        i.native_reference,
+        Some(pb::SupersedeNativeReference {
+            sequence: Some(at.sequence),
+            record_digest: Some(at.record_digest.to_vec()),
+            binding: Some(pb::supersede_native_reference::SupersedePreviewBinding {
+                session_id: Some(session.to_vec()),
+                cursor_partition: Some(summary.cursor.partition),
+                cursor_lba: Some(c),
+            }),
+        })
+    );
+    assert!(!preview.completed && preview.found.is_empty());
+}
+
+pub(crate) fn plr2bw_echo(
+    tape: TapeUuid,
+    preview: &pb::SupersedeTailResponse,
+    ids: Vec<String>,
+) -> pb::SupersedeTailRequest {
+    let i = preview.inspection.as_ref().unwrap();
+    let mut request = plr2bw_request(tape, preview.tape_log_sequence, "", true);
+    request.confirm_supersede = Some(preview.required_confirmation.clone());
+    request.expected_found = preview.found.clone();
+    request.repair = Some(pb::SupersedeRepairConfirmation {
+        preview_reference: i.native_reference.clone(),
+        restored_state: pb::RestoredStateAnswer::NotRestored as i32,
+        originals_held: ids,
+        path: i.path,
+        shape: i.shape,
+    });
+    request
+}
+
+/// Change just one fact in a complete second request. Keep the current sequence
+/// and the preview digest intact for every independent session and cursor case.
+pub(crate) fn plr2bw_invalid_echoes(
+    valid: &pb::SupersedeTailRequest,
+) -> Vec<(&'static str, &'static str, pb::SupersedeTailRequest)> {
+    let mut cases = Vec::new();
+    let mut alter = |name, reason, change: fn(&mut pb::SupersedeTailRequest)| {
+        let mut r = valid.clone();
+        change(&mut r);
+        cases.push((name, reason, r));
+    };
+    let stale = "TailPreviewStale:";
+    let phrase = "confirmation or physical tail differs from the preview";
+    let path = "TailPreviewPathChanged:";
+    let answer = "SupersedeRestoredStateRequired:";
+    let shape = "TailPreviewStale: invalid repair shape";
+    fn repair(r: &mut pb::SupersedeTailRequest) -> &mut pb::SupersedeRepairConfirmation {
+        r.repair.as_mut().unwrap()
+    }
+    fn reference(r: &mut pb::SupersedeTailRequest) -> &mut pb::SupersedeNativeReference {
+        repair(r).preview_reference.as_mut().unwrap()
+    }
+    fn binding(
+        r: &mut pb::SupersedeTailRequest,
+    ) -> &mut pb::supersede_native_reference::SupersedePreviewBinding {
+        reference(r).binding.as_mut().unwrap()
+    }
+    alter("wrong phrase", phrase, |r| {
+        r.confirm_supersede = Some("SUPERSEDE OTHER".into())
+    });
+    alter("found", phrase, |r| r.expected_found.push("other".into()));
+    alter("observed", stale, |r| {
+        r.observed_tape_log_sequence = Some(0)
+    });
+    alter(
+        "no observed",
+        "observed_tape_log_sequence is required",
+        |r| r.observed_tape_log_sequence = None,
+    );
+    alter("sequence", stale, |r| reference(r).sequence = Some(0));
+    alter("digest", stale, |r| {
+        reference(r).record_digest.as_mut().unwrap()[0] ^= 1
+    });
+    alter("session", stale, |r| {
+        binding(r).session_id.as_mut().unwrap()[0] ^= 1
+    });
+    alter("partition", stale, |r| {
+        binding(r).cursor_partition = Some(1)
+    });
+    alter("LBA", stale, |r| binding(r).cursor_lba = Some(0));
+    alter("no reference", stale, |r| {
+        repair(r).preview_reference = None
+    });
+    alter("no binding", stale, |r| reference(r).binding = None);
+    alter("no sequence", stale, |r| reference(r).sequence = None);
+    alter("no digest", stale, |r| reference(r).record_digest = None);
+    alter("no session", stale, |r| binding(r).session_id = None);
+    alter("no partition", stale, |r| {
+        binding(r).cursor_partition = None
+    });
+    alter("no LBA", stale, |r| binding(r).cursor_lba = None);
+    alter("short digest", stale, |r| {
+        reference(r).record_digest.as_mut().unwrap().truncate(31)
+    });
+    alter("long digest", stale, |r| {
+        reference(r).record_digest.as_mut().unwrap().push(0)
+    });
+    alter("short session", stale, |r| {
+        binding(r).session_id.as_mut().unwrap().truncate(15)
+    });
+    alter("long session", stale, |r| {
+        binding(r).session_id.as_mut().unwrap().push(0)
+    });
+    alter("wrong path", path, |r| {
+        repair(r).path = pb::SupersedePath::Completion as i32
+    });
+    alter("unspecified path", path, |r| repair(r).path = 0);
+    alter("unknown path", path, |r| repair(r).path = 99);
+    alter("unspecified shape", shape, |r| repair(r).shape = 0);
+    alter("unknown shape", shape, |r| repair(r).shape = 99);
+    alter("unspecified answer", answer, |r| {
+        repair(r).restored_state = 0
+    });
+    alter("unknown answer", answer, |r| repair(r).restored_state = 99);
+    cases
+}
+
+pub(crate) const PLR2BW_INTERIM: &str =
+    "SupersedeRepairInterim: this development build stops the repair after step 1.";
+
+#[tokio::test]
+async fn plr2bw_a6_daemon_binding_and_a8_interim() {
+    let tape = [0xd2; 16];
+    for ended in [false, true] {
+        let f = Plr2bwDaemon::new(false, ended).await;
+        let id = f
+            .state
+            .catalog()
+            .list_tape_files(&tape)
+            .unwrap()
+            .into_iter()
+            .find_map(|file| file.object_id)
+            .unwrap();
+        let before = plr2a2a_daemon_recovery_tags(&f.state);
+        let start = f.world.lock().unwrap().command_log.len();
+        let preview = f
+            .call(plr2bw_request(tape, f.sequence, "PLR002L9", false))
+            .await
+            .unwrap();
+        assert_eq!(preview.required_confirmation, "SUPERSEDE PLR002L9");
+        plr2bw_assert_reference(
+            f.state.paths(),
+            &f.state.library_runtime(),
+            tape,
+            &preview,
+            f.cursor,
+        );
+        let valid = plr2bw_echo(tape, &preview, vec![id]);
+        for (case, expected, request) in plr2bw_invalid_echoes(&valid) {
+            let error = f.call(request).await.unwrap_err();
+            assert!(
+                error.message().starts_with(expected),
+                "{case} expected {expected}, got {error}"
+            );
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        }
+        let status = f.call(valid.clone()).await.unwrap_err();
+        assert_eq!(status.message(), PLR2BW_INTERIM);
+        if !ended {
+            // Keep the entire echo fixed, changing only the physical suffix.
+            for missing_mark in [true, false] {
+                {
+                    let mut world = f.world.lock().unwrap();
+                    let media = world.tapes.get_mut("PLR002L9").unwrap();
+                    media.records.truncate(f.cursor as usize);
+                    media.torn_read_bytes = None;
+                    if missing_mark {
+                        assert!(media.missing_eod_sense.is_some());
+                    } else {
+                        media.missing_eod_sense = None;
+                    }
+                }
+                let status = f.call(valid.clone()).await.unwrap_err();
+                if missing_mark {
+                    assert!(status.message().starts_with(PLR2BW_INTERIM), "{status}");
+                    assert!(
+                        status.message().contains("TORN_FILE")
+                            && status.message().contains("NOTHING_READABLE"),
+                        "{status}"
+                    );
+                } else {
+                    assert!(status.message().starts_with("TailPreviewPathChanged: the preview's path was REPAIR, this call's is WHOLE_END."), "{status}");
+                }
+            }
+        }
+        assert_eq!(plr2a2a_daemon_recovery_tags(&f.state), before);
+        assert_eq!(
+            f.world.lock().unwrap().command_log[start..]
+                .iter()
+                .filter(|c| matches!(c.opcode, 0x0a | 0x10 | 0x19))
+                .count(),
+            0
+        );
+    }
 }

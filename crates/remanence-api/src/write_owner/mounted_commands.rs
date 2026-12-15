@@ -274,9 +274,10 @@ pub(super) fn finalize(
 
 pub(super) fn supersede(
     index: &mut CatalogIndex,
-    cfg: &WriteOwnerConfig,
+    cfg: &mut WriteOwnerConfig,
     drive: &mut DriveHandle,
     request: crate::pb::SupersedeTailRequest,
+    phases: Option<crate::standalone_write::SupersedePhase>,
 ) -> Result<crate::pb::SupersedeTailResponse, Status> {
     let mounted = cfg
         .mounted()
@@ -296,7 +297,16 @@ pub(super) fn supersede(
             "tape generation is required before superseding a tail",
         ));
     }
+    if let Some(library) = cfg.authority.runtime() {
+        super::tail_recovery::refuse_incomplete(library, mounted.tape_uuid)?;
+        super::tail_recovery::refuse_damaged_filemark(library, mounted.tape_uuid)?;
+    }
     cfg.mounted_recovery_ready(index, drive)?;
+    let super::ActorPlacement::Mounted(mounted) = &mut cfg.placement else {
+        unreachable!("checked mounted ownership")
+    };
+    mounted.identity_generation = drive.identity_generation();
+    let mounted = cfg.mounted().expect("checked mounted ownership");
     with_evidence(index, cfg, drive, |index, drive| {
         let tape = index
             .get_tape(&mounted.tape_uuid)
@@ -325,6 +335,11 @@ pub(super) fn supersede(
             &Uuid::from_bytes(mounted.tape_uuid).to_string(),
             mounted.actor.clone(),
             request.confirm_supersede.is_some(),
+            Some(super::tail_recovery::RepairInput {
+                confirmation: request.repair.as_ref(),
+                _calibration_store: &cfg.calibration_store,
+                phases,
+            }),
             |required, found, sequence| {
                 preview = Some(crate::pb::SupersedeTailResponse {
                     found: found.to_vec(),
@@ -349,13 +364,14 @@ pub(super) fn supersede(
             (
                 Ok(super::tail_recovery::SupersedeResult::InspectionOnly {
                     inspection,
+                    required_confirmation,
                     sequence,
                 }),
                 _,
             ) => Ok(crate::pb::SupersedeTailResponse {
                 inspection: Some(inspection),
                 found: Vec::new(),
-                required_confirmation: String::new(),
+                required_confirmation,
                 completed: false,
                 tape_log_sequence: sequence,
             }),

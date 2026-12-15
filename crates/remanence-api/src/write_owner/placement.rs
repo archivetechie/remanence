@@ -135,7 +135,7 @@ impl super::WriteOwnerConfig {
         self.mounted_audit_ready()?;
         let mounted = self.mounted().expect("mounted readiness capability");
         if drive.endpoint().durable_key() != Some(&mounted.endpoint)
-            || drive.identity_generation() != mounted.identity_generation
+            || (!recovering_tail && drive.identity_generation() != mounted.identity_generation)
         {
             return Err(Status::failed_precondition(
                 "mounted media identity invalidated",
@@ -238,9 +238,25 @@ impl super::WriteOwnerConfig {
     ) -> Result<(), Status> {
         self.mounted_admission_inner(index, drive, recovering_tail)?;
         let mounted = self.mounted().expect("mounted readiness capability");
+        // A failed READ may have invalidated this mount. Only tail recovery can
+        // establish a fresh generation, after the ordinary endpoint and motion gates.
+        let generation = if recovering_tail {
+            drive.rewind().map_err(|error| {
+                Status::failed_precondition(format!("rewind before tail recovery: {error}"))
+            })?;
+            let generation = drive.identity_generation();
+            crate::verify_tape_identity(
+                &mut remanence_library::DriveHandleSource(drive),
+                &mounted.tape_uuid,
+            )
+            .map_err(|error| Status::failed_precondition(format!("tape identity: {error}")))?;
+            generation
+        } else {
+            mounted.identity_generation
+        };
         // An operator placement cannot authorize LOAD or a library readiness projection.
         let first = drive.probe_media_readiness(MediaFamily::Unknown);
-        if first.is_ready() && drive.identity_generation() == mounted.identity_generation {
+        if first.is_ready() && drive.identity_generation() == generation {
             return Ok(());
         }
         Err(Status::unavailable(format!(

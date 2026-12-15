@@ -577,6 +577,7 @@ async fn finish(endpoint: &str, channel: Channel, args: &Args) -> AppResult<()> 
     let mut catalog = pb::catalog_client::CatalogClient::new(channel.clone());
     if args.mode == "kill-mid-write" {
         let preview_request = pb::SupersedeTailRequest {
+            repair: None,
             tape_uuid: args.tape.as_bytes().to_vec(),
             // The daemon requires the acknowledging tape on every call,
             // including this read-only preview (the CLI always sends it).
@@ -612,6 +613,7 @@ async fn finish(endpoint: &str, channel: Channel, args: &Args) -> AppResult<()> 
                 let before = read_json(&args.evidence.join("before.json"))?;
                 validate_preview(args.tape, &before, &proof, &preview)?;
                 let confirm_request = pb::SupersedeTailRequest {
+                    repair: None,
                     tape_uuid: args.tape.as_bytes().to_vec(),
                     ack_tape_uuid: args.tape.as_bytes().to_vec(),
                     confirm_supersede: Some(preview.required_confirmation),
@@ -1105,6 +1107,7 @@ mod tests {
         let preview = pb::SupersedeTailResponse {
             tape_log_sequence: 42,
             inspection: Some(pb::TornTailInspection {
+                native_reference: None,
                 shape: pb::TornTailShape::TornFile as i32,
                 stretch: Some(pb::TornTailStretch {
                     first_position: Some(98),
