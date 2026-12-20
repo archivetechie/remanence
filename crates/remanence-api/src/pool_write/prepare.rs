@@ -1,6 +1,7 @@
 //! Canonical input validation, hashing, encryption preparation, and fixed-block emission.
 
 use remanence_parity::authority::{FilePublication, FilePurpose};
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -9,10 +10,10 @@ use std::time::Duration;
 
 use remanence_aead::{RecipientPublicKey, SealReport};
 use remanence_format::{
-    stream_rem_tar_object, write_encrypted_rem_object_from_readers,
+    rem_tar_object_framing, stream_rem_tar_object, write_encrypted_rem_object_from_readers,
     write_rem_tar_object_from_readers, FormatError, MetadataPreservation, RemTarEntrySink,
-    RemTarEntryType, RemTarFileSpec, RemTarFileStream, RemTarObjectOptions, RemTarStreamEntry,
-    FORMAT_ID, MANIFEST_PATH,
+    RemTarEntryType, RemTarFileSpec, RemTarFileStream, RemTarFraming, RemTarObjectOptions,
+    RemTarStreamEntry, FORMAT_ID, MANIFEST_PATH,
 };
 use remanence_library::{
     BlockSink, FileBlockSource, TapeIoError, TapePosition, VecBlockSink, WriteFilemarksOutcome,
@@ -525,6 +526,8 @@ pub(crate) fn regenerate_canonical_plaintext_digest(
     files: &[PreparedFile],
     entries: &[RemTarStreamEntry],
 ) -> Result<(remanence_format::RemTarObjectLayout, [u8; 32]), PoolWriteError> {
+    #[cfg(test)]
+    ADMISSION_SECOND_READS.set(ADMISSION_SECOND_READS.get() + 1);
     let payload_entries = entries
         .iter()
         .filter(|entry| entry.path != MANIFEST_PATH)
@@ -610,18 +613,69 @@ impl Read for SharedFileRangeReader {
     }
 }
 
-/// Hash the parser's original full blocks, including the padding it discards.
-/// Successful admission consumes exactly the writer's N full B-byte buffers;
-/// parser short-block and EOF-fill checks retain their existing precedence.
-struct AdmissionDigestSource {
-    source: FileBlockSource,
-    hasher: Sha256,
+#[cfg(test)]
+thread_local! {
+    pub(super) static ADMISSION_SECOND_READS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static FORCE_SECOND_READ: Cell<bool> = const { Cell::new(false) };
+    pub(super) static AFTER_ADMISSION_READ: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
 }
 
-impl remanence_library::BlockRead for AdmissionDigestSource {
+fn admission_source_stamp(path: &Path) -> Option<impl Eq> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((
+        metadata.dev(),
+        metadata.ino(),
+        metadata.size(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    ))
+}
+
+struct AdmissionEntries<'a> {
+    payload_remaining: &'a Cell<u64>,
+    payloads: Vec<(u64, u64)>,
+}
+
+impl RemTarEntrySink for AdmissionEntries<'_> {
+    fn begin_file(&mut self, entry: &RemTarStreamEntry) -> Result<(), FormatError> {
+        // The writer generates the manifest itself, so all of its bytes are framing.
+        if entry.size_bytes != 0 && entry.path != MANIFEST_PATH {
+            self.payloads.push((entry.data_offset, entry.size_bytes));
+            self.payload_remaining.set(entry.size_bytes);
+        }
+        Ok(())
+    }
+
+    fn write_file_data(&mut self, _bytes: &[u8]) -> Result<(), FormatError> {
+        Ok(())
+    }
+
+    fn end_file(&mut self, _entry: &RemTarStreamEntry) -> Result<(), FormatError> {
+        Ok(())
+    }
+}
+
+/// Hash the parser's original full blocks, including the padding it discards.
+struct AdmissionDigestSource<'a> {
+    source: FileBlockSource,
+    hasher: Sha256,
+    framing: Sha256,
+    payload_remaining: &'a Cell<u64>,
+}
+
+impl remanence_library::BlockRead for AdmissionDigestSource<'_> {
     fn read_block(&mut self, buf: &mut [u8]) -> Result<usize, TapeIoError> {
         let read = remanence_library::BlockRead::read_block(&mut self.source, buf)?;
         self.hasher.update(&buf[..read]);
+        // The parser calls begin_file before fetching the first aligned payload
+        // block. Only a prefix can be payload, even when padding shares the block.
+        let remaining = self.payload_remaining.get();
+        let payload = remaining.min(read as u64);
+        self.payload_remaining.set(remaining - payload);
+        self.framing.update(&buf[payload as usize..read]);
         Ok(read)
     }
 }
@@ -650,11 +704,18 @@ pub(crate) fn prepare_canonical_plaintext_pool_object(
         )));
     }
     let block_count = source_size / u64::from(block_size);
+    let payload_remaining = Cell::new(0);
+    let before = admission_source_stamp(source_path);
     let mut source = AdmissionDigestSource {
         source: FileBlockSource::open(source_path, block_size as usize)?,
         hasher: Sha256::new(),
+        framing: Sha256::new(),
+        payload_remaining: &payload_remaining,
     };
-    let mut entry_sink = ValidateCanonicalEntrySink;
+    let mut entry_sink = AdmissionEntries {
+        payload_remaining: &payload_remaining,
+        payloads: Vec::new(),
+    };
     let report = stream_rem_tar_object(
         &mut source,
         block_size as usize,
@@ -662,7 +723,19 @@ pub(crate) fn prepare_canonical_plaintext_pool_object(
         &mut entry_sink,
     )
     .map_err(canonical_admission_format_error)?;
+    #[cfg(test)]
+    if let Some(hook) = AFTER_ADMISSION_READ.take() {
+        hook();
+    }
+    let after = admission_source_stamp(source_path);
+    let source_touched = before.is_none() || before != after;
+    #[cfg(test)]
+    let source_touched = source_touched || FORCE_SECOND_READ.get();
     let raw_sha256: [u8; 32] = source.hasher.finalize().into();
+    let framing = RemTarFraming {
+        sha256: source.framing.finalize().into(),
+        payloads: entry_sink.payloads,
+    };
     if !report.warnings.is_empty()
         || !report.digest_mismatches.is_empty()
         || report.manifest_cbor.is_none()
@@ -811,18 +884,36 @@ pub(crate) fn prepare_canonical_plaintext_pool_object(
         ));
     }
     let content_sha256 = request.source.content_sha256()?;
-    let (_regenerated_layout, regenerated_sha256) =
-        regenerate_canonical_plaintext_digest(source_path, &options, &files, &report.entries)?;
-    if regenerated_sha256 != content_sha256 {
-        return Err(PoolWriteError::InvalidInput(
-            "canonical plaintext REM bytes differ from the deterministic writer output".to_string(),
-        ));
-    }
-    if raw_sha256 != content_sha256 {
-        return Err(PoolWriteError::AdmissionContentMismatch {
-            expected: bytes_to_hex(&content_sha256),
-            actual: bytes_to_hex(&raw_sha256),
-        });
+    // Regeneration copies the same payload ranges from this file. Matching
+    // ranges and framing therefore make its digest equal to the raw digest.
+    let reason = if raw_sha256 != content_sha256 {
+        Some("raw_digest")
+    } else if !rem_tar_object_framing(&options, &plan.file_specs)
+        .is_ok_and(|expected| expected == framing)
+    {
+        Some("framing")
+    } else if source_touched {
+        Some("source_touched")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        tracing::info!(target: "remanence_write_diag", phase = "admission_second_read",
+            object_id = %object_uuid, reason, "remanence_write_diag");
+        let (_regenerated_layout, regenerated_sha256) =
+            regenerate_canonical_plaintext_digest(source_path, &options, &files, &report.entries)?;
+        if regenerated_sha256 != content_sha256 {
+            return Err(PoolWriteError::InvalidInput(
+                "canonical plaintext REM bytes differ from the deterministic writer output"
+                    .to_string(),
+            ));
+        }
+        if raw_sha256 != content_sha256 {
+            return Err(PoolWriteError::AdmissionContentMismatch {
+                expected: bytes_to_hex(&content_sha256),
+                actual: bytes_to_hex(&raw_sha256),
+            });
+        }
     }
     Ok(PreparedPoolObject {
         content_sha256,

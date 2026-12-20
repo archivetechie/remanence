@@ -1833,6 +1833,77 @@ fn pw1_canonical_failures_keep_fence_and_recovery_outcomes() {
     }
 }
 
+#[test]
+fn a_late_change_leaves_the_tape_appendable() {
+    for (parity, blocks, changed) in [(crate::ParityConfig::None, 200, 100), (scheme(2), 34, 20)] {
+        let (f, state) = Fixture::with_parity(parity);
+        let a = pw1_canonical_object(&f, 0x91, 6);
+        let b = pw1_canonical_object(&f, 0x94, 6);
+        let c = pw1_canonical_object(&f, 0x97, blocks);
+        let mut owner = f.owner(state);
+        owner.open_session("default").unwrap();
+        let first = pw1_append_canonical(&owner, &a.0, a.1, &a.2).unwrap();
+        owner.checkpoint().unwrap();
+        let receipt_a = first.durable_receipt.lock().unwrap().clone().unwrap();
+        // Include A's delimiter and any parity records in the committed position.
+        let committed_end = f.world.lock().unwrap().tapes["HAND"].records.len();
+        let pending = pw1_append_canonical(&owner, &b.0, b.1, &b.2).unwrap();
+        let before_c = f.world.lock().unwrap().tapes["HAND"].records.len();
+        assert!(before_c > committed_end);
+        set_canonical_block_fault(c.1, changed, true);
+        let error = pw1_append_canonical(&owner, &c.0, c.1, &c.2).unwrap_err();
+        assert!(
+            matches!(
+                error.pool_write_error.as_deref(),
+                Some(PoolWriteError::ContentHashMismatch { .. })
+            ),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .status
+                .message()
+                .contains("re-send all 1 prior WRITTEN objects"),
+            "{error:?}"
+        );
+        assert!(f.world.lock().unwrap().tapes["HAND"].records.len() > before_c);
+        let _ = owner.finish();
+        assert!(pending.durable_receipt.lock().unwrap().is_none());
+        let index = f.index();
+        assert!(index.get_native_object(&a.1.to_string()).unwrap().is_some());
+        for uuid in [b.1, c.1] {
+            assert!(index
+                .get_native_object(&uuid.to_string())
+                .unwrap()
+                .is_none());
+            assert!(index
+                .find_native_object_instances(&uuid.to_string())
+                .unwrap()
+                .is_empty());
+        }
+        assert!(index
+            .tape_io_admission_conflicts(&UUID, Some("HAND"))
+            .unwrap()
+            .is_empty());
+
+        let mut retry = f.owner(f.reopen().unwrap());
+        retry.open_session("default").unwrap();
+        let second = pw1_append_canonical(&retry, &b.0, b.1, &b.2).unwrap();
+        let third = pw1_append_canonical(&retry, &c.0, c.1, &c.2).unwrap();
+        retry.checkpoint().unwrap();
+        let receipt_b = second.durable_receipt.lock().unwrap().clone().unwrap();
+        let receipt_c = third.durable_receipt.lock().unwrap().clone().unwrap();
+        retry.finish().unwrap();
+        assert_eq!(
+            receipt_b.copies[0].global_start_block,
+            Some(committed_end as u64)
+        );
+        pw1_assert_receipt(&f, &receipt_a, &a.3);
+        pw1_assert_receipt(&f, &receipt_b, &b.3);
+        pw1_assert_receipt(&f, &receipt_c, &c.3);
+    }
+}
+
 /// Keep T5's UUID-scoped read fault registered only for the guarded append.
 struct Fr1CanonicalReadFault(Uuid);
 impl Fr1CanonicalReadFault {

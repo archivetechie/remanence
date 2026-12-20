@@ -223,6 +223,231 @@ fn canonical_plaintext_object_is_validated_and_written_verbatim() {
     assert!(error.to_string().contains("requires expected_object_id"));
 }
 
+mod canonical_admission {
+    use super::*;
+    use remanence_format::{FormatError, RemTarFile, RemTarObjectLayout};
+    use remanence_stream::StreamingError;
+    use std::os::unix::fs::FileExt;
+    use std::path::Path;
+
+    const BLOCK: usize = 4096;
+    const OBJECT: [u8; 16] = [0x61; 16];
+    const CALLER: &str = "admission";
+
+    fn object() -> (Vec<u8>, RemTarObjectLayout) {
+        let mut options = RemTarObjectOptions::new(
+            Uuid::from_bytes(OBJECT).to_string(),
+            CALLER,
+            "2026-12-01T10:00:00Z",
+            Uuid::from_bytes([0x62; 16]).to_string(),
+        );
+        options.chunk_size = BLOCK;
+        let files = [
+            ("empty", &[][..]),
+            ("partial", &[0x35; 513]),
+            ("full", &[0x36; 2 * BLOCK]),
+            ("single", &[0x37]),
+        ]
+        .map(|(path, data)| RemTarFile {
+            path,
+            data,
+            file_id: path,
+            mtime: None,
+            executable: Some(false),
+        });
+        let mut sink = VecBlockSink::new();
+        let layout = remanence_format::write_rem_tar_object(&mut sink, &options, &files).unwrap();
+        (sink.blocks.concat(), layout)
+    }
+
+    fn request(path: &Path, declared: &[u8]) -> WriteObjectToPoolRequest {
+        let digest = Sha256::digest(declared).into();
+        WriteObjectToPoolRequest {
+            pool_id: "default".into(),
+            source: WriteObjectSource::Spool {
+                path: path.into(),
+                mtime: None,
+                content_sha256: digest,
+                received_bytes: declared.len() as u64,
+                staging_reason: "test",
+            },
+            archive_path: PathBuf::new(),
+            caller_object_id: CALLER.into(),
+            expected_content_sha256: Some(digest),
+            expected_object_id: Some(OBJECT),
+            input_kind: WriteObjectInputKind::CanonicalPlaintextRemObject,
+            representation: PoolWriteRepresentation::Plaintext,
+        }
+    }
+
+    fn admit(
+        request: &WriteObjectToPoolRequest,
+        force: bool,
+    ) -> (Result<PreparedPoolObject, PoolWriteError>, usize) {
+        ADMISSION_SECOND_READS.set(0);
+        FORCE_SECOND_READ.set(force);
+        let result = prepare_pool_object(request, BLOCK as u32);
+        FORCE_SECOND_READ.set(false);
+        (result, ADMISSION_SECOND_READS.get())
+    }
+
+    fn assert_same_object(a: PreparedPoolObject, b: PreparedPoolObject) {
+        assert_eq!(a.content_sha256, b.content_sha256);
+        let (x, y) = (a.options, b.options);
+        assert_eq!(x.object_id, y.object_id);
+        assert_eq!(x.caller_object_id, y.caller_object_id);
+        assert_eq!(x.chunk_size, y.chunk_size);
+        assert_eq!(x.metadata_preservation, y.metadata_preservation);
+        assert_eq!(x.encryption, y.encryption);
+        assert_eq!(x.write_timestamp, y.write_timestamp);
+        assert_eq!(x.manifest_file_id, y.manifest_file_id);
+        assert_eq!(x.extensions, y.extensions);
+        assert_eq!(a.plan.file_specs, b.plan.file_specs);
+        let (x, y) = (a.plan.layout, b.plan.layout);
+        assert_eq!(x.object_id, y.object_id);
+        assert_eq!(x.caller_object_id, y.caller_object_id);
+        assert_eq!(x.chunk_size, y.chunk_size);
+        assert_eq!(x.schema_version, y.schema_version);
+        assert_eq!(x.total_size_bytes, y.total_size_bytes);
+        assert_eq!(x.projected_size_blocks, y.projected_size_blocks);
+        assert_eq!(x.files, y.files);
+        assert_eq!(x.manifest, y.manifest);
+        assert_eq!(x.manifest_sha256, y.manifest_sha256);
+        assert_eq!(x.manifest_cbor, y.manifest_cbor);
+        assert_eq!(x.global_pax_body_len, y.global_pax_body_len);
+    }
+
+    #[test]
+    fn one_read_admits_what_two_reads_admit() {
+        let (bytes, _) = object();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("batch");
+        fs::write(&path, &bytes).unwrap();
+        let request = request(&path, &bytes);
+        let (normal, reads) = admit(&request, false);
+        assert_eq!(reads, 0, "unexpected second read");
+        let (forced, reads) = admit(&request, true);
+        assert_eq!(reads, 1);
+        assert_same_object(normal.unwrap(), forced.unwrap());
+    }
+
+    #[test]
+    fn framing_changes_give_the_same_answer_on_both_routes() {
+        let (mut bytes, layout) = object();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        fs::write(temp.path(), &bytes).unwrap();
+        let (mut admitted, mut refused) = (0, 0);
+        for i in 0..bytes.len() {
+            if layout.files.iter().any(|file| {
+                (file.data_offset..file.data_offset + file.size_bytes).contains(&(i as u64))
+            }) {
+                continue;
+            }
+            bytes[i] ^= 1;
+            temp.as_file()
+                .write_all_at(&bytes[i..=i], i as u64)
+                .unwrap();
+            let request = request(temp.path(), &bytes);
+            let (normal, _) = admit(&request, false);
+            let (forced, _) = admit(&request, true);
+            match (normal, forced) {
+                (Ok(a), Ok(b)) => {
+                    assert_same_object(a, b);
+                    admitted += 1;
+                }
+                (Err(a), Err(b)) => {
+                    assert_eq!(format!("{a:?}"), format!("{b:?}"), "byte {i}");
+                    refused += 1;
+                }
+                (Ok(_), Err(e)) => panic!("only forced read refused byte {i}: {e:?}"),
+                (Err(e), Ok(_)) => panic!("only normal route refused byte {i}: {e:?}"),
+            }
+            bytes[i] ^= 1;
+            temp.as_file()
+                .write_all_at(&bytes[i..=i], i as u64)
+                .unwrap();
+        }
+        println!(
+            "T2 object_bytes={} admitted={admitted} refused={refused}",
+            bytes.len()
+        );
+        assert!(admitted > 0 && refused > 0);
+    }
+
+    #[test]
+    fn a_wrong_declaration_still_takes_the_second_read() {
+        let (mut bytes, layout) = object();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        fs::write(temp.path(), &bytes).unwrap();
+        let original = request(temp.path(), &bytes);
+        let partial = &layout.files[1];
+        bytes[(partial.data_offset + partial.size_bytes) as usize] ^= 1;
+        let wrong = request(temp.path(), &bytes);
+        let (result, reads) = admit(&wrong, false);
+        assert_eq!(reads, 1, "wrong declaration");
+        assert!(matches!(result, Err(PoolWriteError::InvalidInput(message))
+            if message == "canonical plaintext REM bytes differ from the deterministic writer output"));
+
+        fs::write(temp.path(), bytes).unwrap();
+        let (result, reads) = admit(&original, false);
+        assert_eq!(reads, 1, "changed padding");
+        assert!(matches!(
+            result,
+            Err(PoolWriteError::AdmissionContentMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn a_change_during_the_read_is_refused_at_admission() {
+        let (bytes, layout) = object();
+        let offset = layout.files[1].data_offset;
+        let mut failures = Vec::new();
+        for change in ["payload", "rename", "append", "link", "header"] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("batch");
+            let other = temp.path().join("other");
+            fs::write(&path, &bytes).unwrap();
+            let request = request(&path, &bytes);
+            // Put the change in a later filesystem clock tick, including ctime for link().
+            std::thread::sleep(Duration::from_millis(20));
+            AFTER_ADMISSION_READ.set(Some(Box::new(move || {
+                let write = |path: &Path, offset, data: &[u8]| {
+                    File::options()
+                        .write(true)
+                        .open(path)
+                        .unwrap()
+                        .write_all_at(data, offset)
+                        .unwrap();
+                };
+                match change {
+                    "payload" => write(&path, offset, &[0]),
+                    "rename" => {
+                        fs::copy(&path, &other).unwrap();
+                        write(&other, offset, &[0]);
+                        fs::rename(other, path).unwrap();
+                    }
+                    "append" => write(&path, layout.total_size_bytes, &[0; BLOCK]),
+                    "link" => fs::hard_link(path, other).unwrap(),
+                    "header" => write(&path, 0, &[0]),
+                    _ => unreachable!(),
+                }
+            })));
+            let (result, reads) = admit(&request, false);
+            let error = result.err();
+            let expected = match change {
+                "payload" | "rename" => matches!(&error, Some(PoolWriteError::Streaming(
+                    StreamingError::Format(FormatError::InvalidInput(message))))
+                    if message == "streamed data hash for partial does not match spec"),
+                _ => error.is_none(),
+            };
+            if !expected || reads != 1 {
+                failures.push(format!("{change}: second reads={reads}, error={error:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+}
+
 fn probe_status_kb(field: &str) -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
     status

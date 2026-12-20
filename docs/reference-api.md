@@ -129,15 +129,22 @@ reply. It keeps its name until a checkpoint or close confirms the object
 `CHECKPOINTED`. A `WRITTEN` reply is provisional and a failed checkpoint may
 require the source again.
 
-For a fresh append, canonical admission reads the file and checks fixed-block
+For a fresh append, canonical admission reads the file once and checks fixed-block
 alignment, layout, regular payload members, member digests, the final manifest,
-canonical zero fill, and the embedded object and caller identities. The object
-regenerated from those members must hash to the declared digest. After that
-comparison passes, the raw bytes read during admission, including all padding,
-must also hash to the declaration before the object's first WRITE. Opening the
-session may already have loaded and positioned the tape. While writing, the daemon hashes the bytes it hands to the drive's
-staging and checks the file's end before committing. These digest checks do
-not read back from tape.
+canonical zero fill, and the embedded object and caller identities. It compares
+the digest of all bytes, including padding, with the declaration. It also checks
+that the member payload offsets and sizes and the framing bytes around them
+match the deterministic writer's output. The entire manifest counts as framing.
+
+Admission rereads the member payloads only if the digest or framing differs,
+the file's identity, size, modification time or change time differs across the
+read, or the daemon cannot verify the framing or file metadata. On that path
+it checks the regenerated digest first, then the raw digest from the first
+read. Both must match the declaration before the object's first WRITE.
+
+Opening the session may already have loaded and positioned the tape. While
+writing, the daemon hashes the bytes it hands to the drive's staging and checks
+the file's end before committing. These digest checks do not read back from tape.
 
 After admission, growth is `INVALID_ARGUMENT`, a digest mismatch is
 `FAILED_PRECONDITION`, and a read error, such as a shortened file, is `INTERNAL`.

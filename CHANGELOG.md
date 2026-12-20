@@ -6,6 +6,11 @@ per-release summaries.
 
 ## Unreleased
 
+- Before a fresh append, the daemon now checks a finished plaintext REM-OBJECT
+  in one read by comparing its framing with the deterministic writer's output.
+  It rereads member payloads if the digest or framing differs, the source
+  changes during the read, or it cannot verify the framing or file metadata.
+
 - `rem archive build --map` accepts `--source-wait-secs N` to resume payload reads
   after a temporary share outage. All members share the allowance. Waiting is off
   by default. Successful builds that resumed report each outage in `source_waits`.
