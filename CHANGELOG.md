@@ -6,6 +6,10 @@ per-release summaries.
 
 ## Unreleased
 
+- `rem archive build --map` accepts `--source-wait-secs N` to resume payload reads
+  after a temporary share outage. All members share the allowance. Waiting is off
+  by default. Successful builds that resumed report each outage in `source_waits`.
+
 - `rem session list` shows which read and write sessions hold drives and
   whether they answer within `--busy-after` (default 5 seconds). After checking
   that the job has stopped, use `rem session close <SESSION_ID>` to release a

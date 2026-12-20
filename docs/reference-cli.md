@@ -2467,6 +2467,21 @@ rem archive build [OPTIONS]
   contents are stored relative to it.
 - `--map <PATH>`, `--source-root <DIR>` and `--map-sha256 <HEX>` take a source map written
   by a trusted planner instead of `--inputs`.
+- `--source-wait-secs <N>` requires `--map`. Give a nonnegative decimal number of
+  seconds shared across all members in this build. The default of 0 disables waiting.
+  For transient errors opening, checking or reading a payload, the build waits
+  1, 2, 4 and then 5 seconds between attempts, up to the remaining allowance.
+  A retry must start before time runs out, so 1 second permits no retry.
+  Time spent recovering counts until the next positive read. A blocking system call
+  can run past the allowance. Planning, extended attributes and output are excluded.
+  The build reopens the source and checks size, inode and modification time against
+  the first successful descriptor check before continuing from the bytes already
+  queued or delivered. The writer verifies the delivered bytes against the map's
+  SHA-256. A new invocation starts from the beginning.
+  After recovery, the success report includes a `source_waits` array with one entry
+  per outage. Each gives the zero-based `member_index`, byte `offset`, last eligible
+  `errno`, elapsed `seconds` including fractions and `outcome` of `"resumed"`.
+  The report omits this array when the build never waited.
 - `--out <PATH>` is the output object file.
 - `--recipient <REMR>`, repeated 2 to 8 times with distinct, nonzero epochs in ascending
   slot order, writes the encrypted envelope. Without it the output is the plaintext
