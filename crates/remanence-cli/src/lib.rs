@@ -3078,6 +3078,13 @@ enum RemArchiveCommand {
     List(RemArchiveListArgs),
 }
 
+fn parse_source_wait_secs(value: &str) -> Result<u64, String> {
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("expected decimal seconds".into());
+    }
+    value.parse::<u64>().map_err(|error| error.to_string())
+}
+
 /// Arguments for `rem archive build`.
 #[derive(Args, Debug)]
 struct RemArchiveBuildArgs {
@@ -3102,6 +3109,16 @@ struct RemArchiveBuildArgs {
     /// Canonical source-root anchor for --map source paths.
     #[arg(long = "source-root", value_name = "DIR")]
     source_root: Option<PathBuf>,
+
+    /// Wait up to N seconds in total for mapped payload I/O to recover (requires --map).
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "map",
+        default_value_t = 0,
+        value_parser = parse_source_wait_secs
+    )]
+    source_wait_secs: u64,
 
     /// Expected SHA-256 of the source-map TSV.
     #[arg(long = "map-sha256", value_name = "HEX", requires = "map")]
@@ -3510,6 +3527,7 @@ impl From<RemArchiveBuildArgs> for ArchiveBuildArgs {
             map: value.map,
             source_root: value.source_root,
             map_sha256: value.map_sha256,
+            source_wait_secs: value.source_wait_secs,
             out: value.out,
             rules: value.rules,
 
@@ -3824,6 +3842,16 @@ struct ArchiveBuildArgs {
     /// Canonical source-root anchor for --map source paths.
     #[arg(long = "source-root", value_name = "DIR")]
     source_root: Option<PathBuf>,
+
+    /// Wait up to N seconds in total for mapped payload I/O to recover (requires --map).
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "map",
+        default_value_t = 0,
+        value_parser = parse_source_wait_secs
+    )]
+    source_wait_secs: u64,
 
     /// Expected SHA-256 of the source-map TSV.
     #[arg(long = "map-sha256", value_name = "HEX", requires = "map")]
@@ -14314,6 +14342,8 @@ fn build_archive_object_file(args: &ArchiveBuildArgs) -> Result<Value, String> {
         }
     } else if args.map_sha256.is_some() {
         return Err("--map-sha256 requires --map".to_string());
+    } else if args.source_wait_secs != 0 {
+        return Err("--source-wait-secs requires --map".to_string());
     }
 
     let tuning = if args.map.is_some() {
@@ -14445,56 +14475,72 @@ fn build_archive_object_file(args: &ArchiveBuildArgs) -> Result<Value, String> {
             .map_err(|error| format!("create {}: {error}", temp_path.display()))?;
         if !args.recipients.is_empty() {
             let recipients = read_recipient_public_key_files(&args.recipients)?;
-            let report = archive_build_readers(&inputs, "write encrypted REM-OBJECT", |readers| {
-                let mut streams = archive_build_streams(&inputs, readers);
-                remanence_format::write_encrypted_rem_object_from_readers(
-                    &mut sink,
-                    &options,
-                    &mut streams,
-                    &recipients,
-                )
-            })?;
+            let (report, waits) = archive_build_readers(
+                &inputs,
+                args.source_wait_secs,
+                "write encrypted REM-OBJECT",
+                |readers| {
+                    let mut streams = archive_build_streams(&inputs, readers);
+                    remanence_format::write_encrypted_rem_object_from_readers(
+                        &mut sink,
+                        &options,
+                        &mut streams,
+                        &recipients,
+                    )
+                },
+            )?;
             sink.sync_all()
                 .map_err(|error| format!("sync {}: {error}", temp_path.display()))?;
-            Ok(ArchiveBuildResult {
-                layout: report.plaintext_layout,
-                representation: "encrypted",
-                encryption: "REMO",
-                format_version: Some(2),
-                recipient_epochs: Some(recipient_epochs_json(&report.envelope.key_frame)),
-                stored_digest: report.envelope.stored_digest,
-                plaintext_digest: report.envelope.plaintext.digest,
-                stored_size_bytes: report.envelope.stored_size_bytes,
-                stored_size_blocks: report.envelope.stored_size_blocks,
-            })
+            Ok((
+                ArchiveBuildResult {
+                    layout: report.plaintext_layout,
+                    representation: "encrypted",
+                    encryption: "REMO",
+                    format_version: Some(2),
+                    recipient_epochs: Some(recipient_epochs_json(&report.envelope.key_frame)),
+                    stored_digest: report.envelope.stored_digest,
+                    plaintext_digest: report.envelope.plaintext.digest,
+                    stored_size_bytes: report.envelope.stored_size_bytes,
+                    stored_size_blocks: report.envelope.stored_size_blocks,
+                },
+                waits,
+            ))
         } else {
             let mut sink = ArchiveBuildHashingSink::new(sink);
-            let layout = archive_build_readers(&inputs, "write plaintext REM-OBJECT", |readers| {
-                let mut streams = archive_build_streams(&inputs, readers);
-                #[cfg(test)]
-                let mut sink = archive_prefetch::test_support::Sink::new(&mut sink);
-                write_rem_tar_object_from_readers(&mut sink, &options, &mut streams)
-            })?;
+            let (layout, waits) = archive_build_readers(
+                &inputs,
+                args.source_wait_secs,
+                "write plaintext REM-OBJECT",
+                |readers| {
+                    let mut streams = archive_build_streams(&inputs, readers);
+                    #[cfg(test)]
+                    let mut sink = archive_prefetch::test_support::Sink::new(&mut sink);
+                    write_rem_tar_object_from_readers(&mut sink, &options, &mut streams)
+                },
+            )?;
             sink.sync_all()
                 .map_err(|error| format!("sync {}: {error}", temp_path.display()))?;
             #[cfg(test)]
             archive_prefetch::test_support::after_sync(&temp_path);
             let stored_digest = sink.checked_digest(&temp_path)?;
-            Ok(ArchiveBuildResult {
-                stored_size_bytes: layout.total_size_bytes,
-                stored_size_blocks: layout.projected_size_blocks,
-                layout,
-                representation: "plaintext",
-                encryption: "none",
-                format_version: None,
-                recipient_epochs: None,
-                stored_digest,
-                plaintext_digest: stored_digest,
-            })
+            Ok((
+                ArchiveBuildResult {
+                    stored_size_bytes: layout.total_size_bytes,
+                    stored_size_blocks: layout.projected_size_blocks,
+                    layout,
+                    representation: "plaintext",
+                    encryption: "none",
+                    format_version: None,
+                    recipient_epochs: None,
+                    stored_digest,
+                    plaintext_digest: stored_digest,
+                },
+                waits,
+            ))
         }
     })();
 
-    let build = match build_result {
+    let (build, waits) = match build_result {
         Ok(build) => build,
         Err(error) => {
             let _ = std::fs::remove_file(&temp_path);
@@ -14524,6 +14570,9 @@ fn build_archive_object_file(args: &ArchiveBuildArgs) -> Result<Value, String> {
         materialized.as_ref(),
         map_plan.as_ref().map(|plan| plan.map_sha256),
     );
+    if !waits.is_empty() {
+        report["source_waits"] = serde_json::json!(waits);
+    }
     if let Some(ingest) = mapped_ingest {
         report["ingest"] = serde_json::to_value(ingest).map_err(|error| error.to_string())?;
     }
@@ -16270,10 +16319,11 @@ fn archive_build_streams<'a>(
 /// Keep the producer lifetime around the format writer in both build branches.
 fn archive_build_readers<T>(
     inputs: &[ArchiveBuildInputFile],
+    source_wait_secs: u64,
     context: &str,
     write: impl FnOnce(&mut [ArchiveBuildReader]) -> Result<T, FormatError>,
-) -> Result<T, String> {
-    archive_prefetch::run(inputs, context, write)
+) -> Result<(T, Vec<archive_prefetch::SourceWait>), String> {
+    archive_prefetch::run(inputs, source_wait_secs, context, write)
 }
 
 fn hash_archive_build_file(path: &Path) -> Result<(u64, [u8; 32]), String> {
@@ -26031,6 +26081,7 @@ tape_catalog_dir = "{0}/cache/tapes"
             map: Some(map),
             source_root,
             map_sha256: None,
+            source_wait_secs: 0,
             out: Some(out),
             rules: None,
 
@@ -27350,7 +27401,7 @@ tape_catalog_dir = "{0}/cache/tapes"
             path.display()
         );
         let result = with_hooks(&hooks, || {
-            archive_build_readers(&[input], "test writer", |readers| {
+            archive_build_readers(&[input], 0, "test writer", |readers| {
                 let reader = &mut readers[0];
                 let error = reader.read(&mut [0u8; 8]).unwrap_err();
                 assert_eq!(error.to_string(), expected);
@@ -28121,6 +28172,621 @@ tape_catalog_dir = "{0}/cache/tapes"
         let extract: serde_json::Value = serde_json::from_str(&stdout).expect("extract json");
         assert_eq!(extract["representation"], "encrypted");
         assert_eq!(fs::read(restore_dir.join("secret.txt")).unwrap(), payload);
+    }
+
+    mod share_wait {
+        use super::*;
+        use archive_prefetch::test_support::{
+            with_hooks,
+            Effect::*,
+            Gate, Hooks,
+            Op::{self, Open, Read, Stat},
+        };
+        use std::io::{Seek, SeekFrom};
+        use std::sync::Arc;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        type Fixture = ArchiveBuildPinnedFixture;
+        const MIB: u64 = 1024 * 1024;
+        fn small() -> Fixture {
+            Fixture::with_sizes(65536, &[64])
+        }
+        fn path(f: &Fixture, index: usize) -> PathBuf {
+            f.args
+                .source_root
+                .as_ref()
+                .unwrap()
+                .join(format!("m{index:03}.bin"))
+        }
+        fn argv(f: &Fixture, debug: bool, wait: Option<u64>) -> Vec<String> {
+            let a = &f.args;
+            let mut args = vec![
+                if debug { "rem-debug" } else { "rem" },
+                "archive",
+                "build",
+                "--map",
+                a.map.as_ref().unwrap().to_str().unwrap(),
+                "--source-root",
+                a.source_root.as_ref().unwrap().to_str().unwrap(),
+                "--out",
+                a.out.as_ref().unwrap().to_str().unwrap(),
+                "--manifest-out",
+                a.manifest_out.as_ref().unwrap().to_str().unwrap(),
+                "--object-id",
+                a.object_id.as_deref().unwrap(),
+                "--caller-object-id",
+                a.caller_object_id.as_deref().unwrap(),
+                "--manifest-file-id",
+                a.manifest_file_id.as_deref().unwrap(),
+                "--timestamp",
+                a.timestamp.as_deref().unwrap(),
+                "--chunk-size",
+                if a.chunk_size == 65536 {
+                    "64KiB"
+                } else {
+                    "256KiB"
+                },
+            ];
+            for recipient in &a.recipients {
+                args.extend(["--recipient", recipient.to_str().unwrap()]);
+            }
+            let mut args: Vec<_> = args.into_iter().map(str::to_owned).collect();
+            if let Some(wait) = wait {
+                args.extend(["--source-wait-secs".into(), wait.to_string()]);
+            }
+            args
+        }
+
+        fn invoke(
+            f: &Fixture,
+            h: &Arc<Hooks>,
+            debug: bool,
+            wait: Option<u64>,
+        ) -> Result<Value, String> {
+            let args = argv(f, debug, wait);
+            let (code, out, err) = with_hooks(h, || {
+                if debug {
+                    let mut out = Vec::new();
+                    let mut err = Vec::new();
+                    let code = run_debug(
+                        DebugCli::try_parse_from(args).unwrap(),
+                        || panic!("discovery"),
+                        &mut out,
+                        &mut err,
+                    );
+                    (
+                        code,
+                        String::from_utf8(out).unwrap(),
+                        String::from_utf8(err).unwrap(),
+                    )
+                } else {
+                    invoke_without_discovery(&args.iter().map(String::as_str).collect::<Vec<_>>())
+                }
+            });
+            h.assert_finished();
+            if code == ExitCode::SUCCESS {
+                assert!(err.is_empty(), "{err}");
+                Ok(serde_json::from_str(&out).unwrap())
+            } else {
+                assert_eq!(code, ExitCode::from(1));
+                assert!(out.is_empty());
+                assert_archive_build_unpublished(f);
+                assert_eq!(err.lines().count(), 1);
+                Err(err.strip_prefix("error: ").unwrap().trim_end().to_string())
+            }
+        }
+
+        fn record(member: usize, offset: u64, errno: i32, seconds: f64) -> Value {
+            serde_json::json!({"member_index":member,"offset":offset,"errno":errno,"seconds":seconds,"outcome":"resumed"})
+        }
+        fn verify(
+            f: &Fixture,
+            h: &Hooks,
+            report: &Value,
+            expected: &[Value],
+            key: Option<&remanence_aead::RecipientPrivateKey>,
+        ) {
+            if expected.is_empty() {
+                assert!(report.get("source_waits").is_none());
+            } else {
+                assert_eq!(
+                    report["source_waits"].as_array().unwrap().as_slice(),
+                    expected,
+                    "{report}"
+                );
+            }
+            let chunk = f.args.chunk_size;
+            let mut source = FileBlockSource::open(f.args.out.as_ref().unwrap(), chunk).unwrap();
+            let blocks = source.block_count();
+            let object = if let Some(key) = key {
+                remanence_format::read_encrypted_rem_object(&mut source, chunk, blocks, key)
+                    .unwrap()
+                    .object
+            } else {
+                read_rem_tar_object(&mut source, chunk, blocks).unwrap()
+            };
+            let s = h.state.lock().unwrap();
+            let mut ranges = s.ranges.iter();
+            for (i, payload) in f.payloads.iter().enumerate() {
+                assert_eq!(
+                    &object.entry(&format!("m{i:03}.bin")).unwrap().data,
+                    payload
+                );
+                assert_eq!(
+                    report["files"][i]["file_sha256"],
+                    bytes_to_hex(&sha256_bytes(payload))
+                );
+                let mut sent = 0;
+                while sent < payload.len() as u64 {
+                    let &(member, offset, count) = ranges.next().unwrap();
+                    assert_eq!((member, offset), (i, sent));
+                    sent += count;
+                }
+                assert_eq!(sent, payload.len() as u64);
+            }
+            assert!(ranges.next().is_none());
+            assert!(s.script.is_empty(), "{s:?}");
+        }
+        fn success(f: &Fixture, h: &Arc<Hooks>, n: u64, expected: &[Value]) {
+            let report = invoke(f, h, false, Some(n)).unwrap();
+            verify(f, h, &report, expected, None);
+        }
+        fn refuse(f: &Fixture, h: &Arc<Hooks>, n: u64, expected: &str) {
+            let err = invoke(f, h, false, Some(n)).unwrap_err();
+            assert_eq!(err, expected);
+            let s = h.state.lock().unwrap();
+            assert!(s.script.is_empty(), "{s:?}");
+        }
+        fn io_error(index: usize, error: io::Error) -> String {
+            format!(
+                "write plaintext REM-OBJECT: {}",
+                FormatError::source_io(format!("reading m{index:03}.bin"), error)
+            )
+        }
+        fn invalid(text: &str) -> String {
+            format!("write plaintext REM-OBJECT: {}", FormatError::invalid(text))
+        }
+        fn raw(errno: i32) -> io::Error {
+            io::Error::from_raw_os_error(errno)
+        }
+        fn calls(h: &Hooks, op: Op) -> Vec<(usize, u64, u64)> {
+            h.state
+                .lock()
+                .unwrap()
+                .trace
+                .iter()
+                .filter(|t| t.0 == op)
+                .map(|t| (t.1, t.2, t.3))
+                .collect()
+        }
+        fn parse(debug: bool, args: &[String]) -> Result<(), clap::Error> {
+            if debug {
+                DebugCli::try_parse_from(args).map(drop)
+            } else {
+                Cli::try_parse_from(args).map(drop)
+            }
+        }
+
+        #[test]
+        fn u8_27_r_t1_parsers() {
+            let mut direct = small();
+            direct.args.map = None;
+            direct.args.source_wait_secs = 1;
+            assert_eq!(
+                build_archive_object_file(&direct.args).unwrap_err(),
+                "--source-wait-secs requires --map"
+            );
+            assert_archive_build_unpublished(&direct);
+
+            let f = small();
+            let public = parse(false, &argv(&f, false, Some(12)));
+            let debug = parse(true, &argv(&f, true, Some(12)));
+            assert!(
+                public.is_ok() && debug.is_ok(),
+                "public {public:?}, debug {debug:?}"
+            );
+            for debug in [false, true] {
+                let base = argv(&f, debug, None);
+                let mut help = base[..3].to_vec();
+                help.push("--help".into());
+                let text = parse(debug, &help).unwrap_err().to_string();
+                assert!(
+                    text.contains("--source-wait-secs <N>")
+                        && text.contains("Wait up to N seconds"),
+                    "{text}"
+                );
+                for n in [None, Some(0), Some(12), Some(u64::MAX)] {
+                    let f = small();
+                    let h = Hooks::script([]);
+                    let report = invoke(&f, &h, debug, n).unwrap();
+                    assert_eq!(h.state.lock().unwrap().allowance, n.unwrap_or(0));
+                    verify(&f, &h, &report, &[], None);
+                }
+                for bad in ["", "-1", "+1", "1.5", "x", "18446744073709551616", "0x1"] {
+                    let mut args = base.clone();
+                    args.extend(["--source-wait-secs".into(), bad.into()]);
+                    assert!(parse(debug, &args).is_err(), "{args:?}");
+                }
+                let mut args = argv(&f, debug, Some(1));
+                args.extend(["--source-wait-secs".into(), "1".into()]);
+                assert!(parse(debug, &args).is_err());
+                for n in ["0", "1"] {
+                    let mut args = base[..3].to_vec();
+                    args.extend(
+                        [
+                            "--inputs",
+                            "missing",
+                            "--out",
+                            "missing.rem",
+                            "--source-wait-secs",
+                            n,
+                        ]
+                        .map(str::to_owned),
+                    );
+                    assert!(parse(debug, &args).is_err());
+                }
+            }
+        }
+
+        #[test]
+        fn u8_27_r_t2_errnos() {
+            for code in [4, 5, 11, 100, 101, 103, 104, 107, 110, 112, 113, 116] {
+                let h = Hooks::script([(Read, 0, 0, Fail(code))]);
+                success(&small(), &h, 2, &[record(0, 0, code, 1.)]);
+            }
+            for (fault, error, n) in [
+                (Fail(13), raw(13), 9),
+                (Other("no code"), io::Error::other("no code"), 9),
+                (
+                    Other("Host is down (os error 112)"),
+                    io::Error::other("Host is down (os error 112)"),
+                    9,
+                ),
+                (Fail(112), raw(112), 0),
+            ] {
+                let h = Hooks::script([(Read, 0, 0, fault)]);
+                refuse(&small(), &h, n, &io_error(0, error));
+                assert!(h.state.lock().unwrap().sleeps.is_empty());
+            }
+        }
+
+        #[test]
+        fn u8_27_r_t4_offsets() {
+            for offset in [20 * MIB, 0, 17, 4 * MIB] {
+                for chunk in [65536, 262144] {
+                    for encrypted in [false, true] {
+                        let mut f = Fixture::new(chunk);
+                        let key = encrypted.then(|| {
+                            let (key, a, b, _) =
+                                write_test_recipient_files(f.temp.path(), "offset", 0x41);
+                            f.args.recipients = vec![a, b];
+                            key
+                        });
+                        let mut steps = vec![];
+                        if offset == 17 {
+                            steps.push((Read, 7, 0, Short(17)));
+                        }
+                        steps.push((Read, 7, offset, Fail(112)));
+                        let h = Hooks::script(steps);
+                        if offset == 20 * MIB {
+                            h.state.lock().unwrap().gate = Gate::Queue;
+                        }
+                        let report = invoke(&f, &h, false, Some(10)).unwrap();
+                        assert_eq!(calls(&h, Op::Seek), [(7, offset, 1000)]);
+                        verify(&f, &h, &report, &[record(7, offset, 112, 1.)], key.as_ref());
+                        if !encrypted {
+                            f.assert_pins(&report);
+                        }
+                        if offset == 20 * MIB {
+                            let s = h.state.lock().unwrap();
+                            assert_eq!(s.snapshot, Some((5, 0, 5, 0)));
+                            assert_eq!((s.max_buffers, s.max_open), (6, 1));
+                        }
+                    }
+                }
+            }
+        }
+
+        fn set_time(path: &Path, nanos: u64) {
+            fs::File::open(path)
+                .unwrap()
+                .set_modified(
+                    UNIX_EPOCH + Duration::new(1_700_000_000, 123) + Duration::from_nanos(nanos),
+                )
+                .unwrap();
+        }
+        #[test]
+        fn u8_27_r_t5_reopen() {
+            for op in [Open, Stat] {
+                let h = Hooks::script([(op, 0, 0, Fail(112))]);
+                success(&small(), &h, 3, &[record(0, 0, 112, 1.)]);
+                assert!(calls(&h, Op::Seek).is_empty());
+                let f = small();
+                let p = path(&f, 0);
+                let h = Hooks::script([(op, 0, 0, Fail(112)), (Open, 0, 0, Edit)]);
+                let changed = p.clone();
+                h.on_edit(move || fs::write(changed, b"x").unwrap());
+                refuse(
+                    &f,
+                    &h,
+                    5,
+                    &format!(
+                        "input {} changed size while building: expected 64, got 1",
+                        p.display()
+                    ),
+                );
+                assert!(calls(&h, Read).is_empty());
+            }
+            for change in [true, false] {
+                let f = small();
+                let p = path(&f, 0);
+                set_time(&p, 0);
+                let mut script = vec![
+                    (Read, 0, 0, Short(17)),
+                    (Read, 0, 17, Fail(112)),
+                    (Open, 0, 17, Fail(100)),
+                    (Stat, 0, 17, Fail(11)),
+                    (Read, 0, 17, Fail(5)),
+                ];
+                if change {
+                    script.push((Open, 0, 17, Edit));
+                }
+                let h = Hooks::script(script);
+                if change {
+                    h.on_edit(move || set_time(&p, 1_000_000_000));
+                    refuse(
+                        &f,
+                        &h,
+                        20,
+                        "source map line 2 changed during the share wait: mtime",
+                    );
+                    assert_eq!(calls(&h, Read), [(0, 0, 0), (0, 17, 0), (0, 17, 7000)]);
+                } else {
+                    success(&f, &h, 20, &[record(0, 17, 5, 12.)]);
+                    assert_eq!(calls(&h, Op::Seek), [(0, 17, 7000), (0, 17, 12000)]);
+                }
+                assert_eq!(
+                    calls(&h, Open),
+                    [
+                        (0, 0, 0),
+                        (0, 17, 1000),
+                        (0, 17, 3000),
+                        (0, 17, 7000),
+                        (0, 17, 12000)
+                    ]
+                );
+            }
+            for (op, effect) in [
+                (Open, Fail(13)),
+                (Stat, Fail(13)),
+                (Read, Fail(13)),
+                (Op::Seek, Fail(13)),
+                (Op::Seek, Fail(112)),
+                (Op::Seek, WrongSeek),
+            ] {
+                let f = small();
+                let p = path(&f, 0);
+                let error = match (&op, &effect) {
+                    (Open, _) => format!("open input {}: {}", p.display(), raw(13)),
+                    (Stat, _) => format!("stat input {}: {}", p.display(), raw(13)),
+                    (Read, _) => io_error(0, raw(13)),
+                    (Op::Seek, Fail(code)) => format!("seek input {}: {}", p.display(), raw(*code)),
+                    _ => format!("seek input {}: expected 17, got 18", p.display()),
+                };
+                let h = Hooks::script([
+                    (Read, 0, 0, Short(17)),
+                    (Read, 0, 17, Fail(112)),
+                    (op, 0, 17, effect),
+                ]);
+                refuse(&f, &h, 10, &error);
+                assert_eq!(calls(&h, Open).len(), 2);
+            }
+        }
+
+        #[test]
+        fn u8_27_r_t6_identity() {
+            for encrypted in [false, true] {
+                for field in ["size", "inode", "seconds", "nanos"] {
+                    let mut f = Fixture::with_sizes(65536, &[0, 64]);
+                    if encrypted {
+                        let (_, a, b, _) =
+                            write_test_recipient_files(f.temp.path(), "identity", 0x41);
+                        f.args.recipients = vec![a, b];
+                    }
+                    let p = path(&f, 1);
+                    set_time(&p, 0);
+                    let h = Hooks::script([(Read, 1, 0, Fail(112)), (Open, 1, 0, Edit)]);
+                    h.on_edit(move || {
+                        match field {
+                            "size" => fs::write(&p, b"x").unwrap(),
+                            "inode" => {
+                                let other = p.with_extension("other");
+                                fs::copy(&p, &other).unwrap();
+                                fs::rename(other, &p).unwrap();
+                            }
+                            _ => {}
+                        }
+                        set_time(
+                            &p,
+                            match field {
+                                "seconds" => 1_000_000_000,
+                                "nanos" => 1,
+                                _ => 0,
+                            },
+                        );
+                    });
+                    let name = match field {
+                        "seconds" | "nanos" => "mtime",
+                        _ => field,
+                    };
+                    refuse(
+                        &f,
+                        &h,
+                        3,
+                        &format!("source map line 3 changed during the share wait: {name}"),
+                    );
+                    assert_eq!(calls(&h, Read), [(1, 0, 0)]);
+                    assert!(calls(&h, Op::Seek).is_empty());
+                }
+            }
+        }
+
+        #[test]
+        fn u8_27_r_t7_budget() {
+            for exhaust in [true, false] {
+                let f = Fixture::with_sizes(65536, &[16, 32]);
+                let mut steps = vec![(Read, 0, 0, Fail(112)), (Read, 1, 0, Fail(112))];
+                if exhaust {
+                    steps.push((Read, 1, 0, Fail(5)));
+                }
+                let h = Hooks::script(steps);
+                if exhaust {
+                    refuse(&f, &h, 4, &io_error(1, raw(5)));
+                    assert_eq!(h.state.lock().unwrap().elapsed, Duration::from_secs(4));
+                } else {
+                    success(&f, &h, 4, &[record(0, 0, 112, 1.), record(1, 0, 112, 1.)]);
+                }
+                assert_eq!(
+                    calls(&h, Open),
+                    [(0, 0, 0), (0, 0, 1000), (1, 0, 1000), (1, 0, 2000)]
+                );
+            }
+            let h = Hooks::script((0..5).map(|_| (Read, 0, 0, Fail(112))));
+            success(&small(), &h, 25, &[record(0, 0, 112, 17.)]);
+            assert_eq!(
+                calls(&h, Open).iter().map(|t| t.2).collect::<Vec<_>>(),
+                [0, 1000, 3000, 7000, 12000, 17000]
+            );
+            assert!(h
+                .state
+                .lock()
+                .unwrap()
+                .sleeps
+                .iter()
+                .all(|d| *d <= Duration::from_secs(1)));
+            for (n, extra) in [(1, 0), (2, 1500)] {
+                let h = Hooks::script([(Read, 0, 0, Fail(112))]);
+                h.state.lock().unwrap().oversleep = Duration::from_millis(extra);
+                refuse(&small(), &h, n, &io_error(0, raw(112)));
+                assert_eq!(calls(&h, Open).len(), 1);
+                assert_eq!(h.state.lock().unwrap().sleeps, [Duration::from_secs(1)]);
+            }
+            let h = Hooks::script([
+                (Read, 0, 0, Fail(112)),
+                (Open, 0, 0, Delay(250, Some(5))),
+                (Read, 0, 0, Delay(125, None)),
+            ]);
+            success(&small(), &h, 4, &[record(0, 0, 5, 3.375)]);
+            let h = Hooks::script([(Read, 0, 0, Fail(112)), (Read, 0, 0, Delay(250, Some(5)))]);
+            refuse(&small(), &h, 2, &io_error(0, raw(5)));
+            assert_eq!(
+                h.state.lock().unwrap().sleeps,
+                [Duration::from_secs(1), Duration::from_millis(750)]
+            );
+            assert_eq!(calls(&h, Open).len(), 2);
+            let h = Hooks::script([(Read, 0, 0, Fail(112)), (Open, 0, 0, Delay(2250, Some(5)))]);
+            let f = small();
+            refuse(
+                &f,
+                &h,
+                3,
+                &format!("open input {}: {}", path(&f, 0).display(), raw(5)),
+            );
+            assert_eq!(h.state.lock().unwrap().sleeps.len(), 1);
+            let h = Hooks::script([
+                (Read, 0, 0, Fail(112)),
+                (Read, 0, 0, Short(17)),
+                (Read, 0, 17, Fail(4)),
+            ]);
+            success(
+                &small(),
+                &h,
+                3,
+                &[record(0, 0, 112, 1.), record(0, 17, 4, 1.)],
+            );
+        }
+
+        #[test]
+        fn u8_27_r_t9_digest() {
+            for change in ["suffix", "prefix", "sent", "append", "eof"] {
+                let f = small();
+                let p = path(&f, 0);
+                set_time(&p, 0);
+                let mut steps = vec![(Read, 0, 0, Short(17)), (Read, 0, 17, Fail(112))];
+                if change == "eof" {
+                    steps.push((Read, 0, 17, Eof));
+                } else {
+                    steps.push((Open, 0, 17, Edit));
+                }
+                let h = Hooks::script(steps);
+                h.on_edit(move || {
+                    let mut file = fs::OpenOptions::new().write(true).open(&p).unwrap();
+                    file.seek(SeekFrom::Start(match change {
+                        "suffix" => 31,
+                        "append" => 64,
+                        _ => 0,
+                    }))
+                    .unwrap();
+                    file.write_all(&[255]).unwrap();
+                    set_time(&p, if change == "prefix" { 1_000_000_000 } else { 0 });
+                });
+                match change {
+                    "suffix" => refuse(
+                        &f,
+                        &h,
+                        4,
+                        &invalid("streamed data hash for m000.bin does not match spec"),
+                    ),
+                    "sent" => success(&f, &h, 4, &[record(0, 17, 112, 1.)]),
+                    "eof" => refuse(
+                        &f,
+                        &h,
+                        4,
+                        &invalid("stream for m000.bin ended before 64 bytes were read"),
+                    ),
+                    _ => {
+                        let field = if change == "append" { "size" } else { "mtime" };
+                        refuse(
+                            &f,
+                            &h,
+                            4,
+                            &format!("source map line 2 changed during the share wait: {field}"),
+                        );
+                        assert_eq!(calls(&h, Read).len(), 2);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn u8_27_r_t11_cancel() {
+            let f = Fixture::with_sizes(65536, &[64, 64]);
+            let map = f.args.map.as_ref().unwrap();
+            let text = fs::read_to_string(map).unwrap();
+            fs::write(
+                map,
+                text.replace(
+                    &bytes_to_hex(&sha256_bytes(&f.payloads[0])),
+                    &"0".repeat(64),
+                ),
+            )
+            .unwrap();
+            let h = Hooks::script([(Read, 1, 0, Fail(112))]);
+            h.state.lock().unwrap().gate = Gate::Cancel;
+            refuse(
+                &f,
+                &h,
+                30,
+                &invalid("streamed data hash for m000.bin does not match spec"),
+            );
+            assert_eq!(calls(&h, Open), [(0, 0, 0), (1, 0, 0)]);
+            let s = h.state.lock().unwrap();
+            assert!(
+                s.sleeping && s.parked,
+                "writer did not cancel a sleeping producer: {s:?}"
+            );
+            assert_eq!(s.sleeps, [Duration::from_secs(1)]);
+        }
     }
 
     /// The mixed map fixture pins both framing boundaries and the whole read-ahead window.
