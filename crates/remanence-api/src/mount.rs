@@ -5922,6 +5922,188 @@ mod tests {
         harness
     }
 
+    fn record_live_readiness(
+        state: &ApiState,
+    ) -> (Uuid, remanence_state::MediaReadinessOperationRecord) {
+        observe_readiness_drive(state, 0x0101);
+        let operation_id = start_readiness_owner(state);
+        let mut index = state.catalog.write_handle();
+        let row = index
+            .record_media_readiness_operation(remanence_state::MediaReadinessOperationInput {
+                operation_id,
+                run_id: None,
+                endpoint: remanence_state::DriveKey::new("LIB001", 0x0101),
+                changer_sg: None,
+                drive_sg: None,
+                drive_serial: Some("DRV0101".into()),
+                barcode: Some("FTA001L9".into()),
+                source_slot: Some(0x0401),
+                media_generation: Some(9),
+                media_family: Some(remanence_state::LtoGen::Lto9),
+                phase: "session_open_short_probe".into(),
+                state: "becoming_ready".into(),
+                dirty_scope: Some("drive+tape".into()),
+                deadline_at_utc: None,
+                evidence_path: None,
+            })
+            .unwrap();
+        (operation_id, row)
+    }
+
+    #[test]
+    fn live_status_readiness_rows() {
+        use crate::api_state::readiness_holds;
+        use remanence_state::DriveKey;
+
+        let harness = live_status_harness("0ms");
+        let (_, template) = record_live_readiness(&harness.state);
+        let expected = [
+            "aborted_unknown",
+            "timeout_unknown",
+            "transport_unknown",
+            "terminal_error",
+            "reservation_conflict",
+            "terminal_error",
+            "timeout_unknown",
+        ];
+        let waiting = [
+            "planned",
+            "pre_ready_loading",
+            "media_initializing",
+            "becoming_ready",
+            "target_busy",
+            "unit_attention",
+        ];
+        let mut rows = Vec::new();
+        for (i, state) in expected.into_iter().chain(waiting).enumerate() {
+            let mut row = template.clone();
+            row.state = state.into();
+            row.operation_id = Uuid::from_u128(100 - i as u128).to_string();
+            row.endpoint = DriveKey::new(format!("LIB{i}"), i as u16);
+            row.drive_serial = Some(format!("DRV{i}"));
+            row.barcode = Some(format!("TAPE{i}"));
+            rows.push(row);
+        }
+        rows[1].state = " timeout_unknown ".into();
+        rows[1].endpoint = DriveKey::Standalone {
+            drive_serial: "DRV1".into(),
+        };
+        rows[2].drive_serial = None;
+        rows[5].barcode = None;
+        rows[6].operation_id = "invalid".into();
+
+        let holds = readiness_holds(Ok(rows)).unwrap().holds;
+        assert_eq!(holds.len(), 7);
+        for (i, state) in expected.into_iter().enumerate() {
+            assert_eq!(
+                holds[i],
+                pb::ReadinessHold {
+                    operation_id: (i != 6).then(|| (100 - i as u128).to_be_bytes().to_vec()),
+                    state: Some(state.into()),
+                    library_serial: (i != 1).then(|| format!("LIB{i}")),
+                    bay: (i != 1).then_some(i as u32),
+                    drive_serial: (i != 2).then(|| format!("DRV{i}")),
+                    barcode: (i != 5).then(|| format!("TAPE{i}")),
+                }
+            );
+        }
+        assert_eq!(
+            readiness_holds(Err(StateError::IndexCorrupt("test".into()))),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn live_status_readiness_transitions() {
+        async fn status(state: &ApiState, cached_at: Option<&str>) -> pb::GetLiveStatusResponse {
+            use pb::library_service_server::LibraryService;
+            let response = state
+                .library_service()
+                .get_live_status(tonic::Request::new(pb::GetLiveStatusRequest {}))
+                .await
+                .unwrap()
+                .into_inner();
+            if let Some(timestamp) = cached_at {
+                assert_eq!(response.snapshot_at_utc, timestamp);
+            }
+            response
+        }
+
+        for interval in ["0ms", "1h"] {
+            let harness = live_status_harness(interval);
+            let state = &harness.state;
+            let warm = status(state, None).await;
+            let cached_at = (interval == "1h").then_some(warm.snapshot_at_utc.as_str());
+            let empty = Some(pb::ReadinessHolds::default());
+            assert_eq!(warm.readiness_holds, empty);
+            let (operation_id, row) = record_live_readiness(state);
+            assert_eq!(status(state, cached_at).await.readiness_holds, empty);
+
+            let mut index = state.catalog.write_handle();
+            let quarantine_id = Some(format!("mrq-{operation_id}"));
+            let mut timeout =
+                crate::startup_media_readiness::startup_media_readiness_probe_transition(
+                    operation_id,
+                    &initializing_model_probe(),
+                );
+            timeout.phase = Some("wait_ready_tur".into());
+            timeout.state = "timeout_unknown".into();
+            timeout.quarantine_id = quarantine_id.clone();
+            index.record_media_readiness_transition(timeout).unwrap();
+            let response = status(state, cached_at).await;
+            let holds = response.readiness_holds.unwrap().holds;
+            assert_eq!(holds.len(), 1, "{interval}: timeout_unknown");
+            assert_eq!(
+                holds[0],
+                pb::ReadinessHold {
+                    operation_id: Some(operation_id.as_bytes().to_vec()),
+                    state: Some("timeout_unknown".into()),
+                    library_serial: Some("LIB001".into()),
+                    bay: Some(0x0101),
+                    drive_serial: Some("DRV0101".into()),
+                    barcode: Some("FTA001L9".into()),
+                }
+            );
+
+            if interval == "1h" {
+                // Break only the scratch projection's endpoint decoding, then restore it.
+                let db = rusqlite::Connection::open(state.index_path()).unwrap();
+                let update =
+                    "update media_readiness_ops set endpoint_key = ?1 where operation_id = ?2";
+                db.execute(update, ["invalid", &row.operation_id]).unwrap();
+                assert!(index.list_active_media_readiness_operations(None).is_err());
+                assert_eq!(status(state, cached_at).await.readiness_holds, None);
+                db.execute(update, [row.endpoint.encode(), row.operation_id])
+                    .unwrap();
+            }
+
+            index
+                .record_media_readiness_transition(remanence_state::MediaReadinessTransitionInput {
+                    completion_evidence: None,
+                    operation_id,
+                    phase: Some("quarantine_release".into()),
+                    state: "released".into(),
+                    dirty_scope: Some("none".into()),
+                    last_cdb_opcode: None,
+                    last_sense_raw: None,
+                    last_sense_key: None,
+                    last_asc: None,
+                    last_ascq: None,
+                    last_host_status: None,
+                    last_driver_status: None,
+                    target_status: None,
+                    transport_class: None,
+                    cancel_source: Some("operator".into()),
+                    signal: None,
+                    evidence_path: None,
+                    last_error_json: Some(r#"{"ack":"checked"}"#.into()),
+                    quarantine_id,
+                })
+                .unwrap();
+            assert_eq!(status(state, cached_at).await.readiness_holds, empty);
+        }
+    }
+
     /// A busy drive's live `session_id` is the open session's id, whether the
     /// session is a write or a read. The drive's id and its assignment's id come
     /// from one pool map and must agree, and the drive reads busy while it holds

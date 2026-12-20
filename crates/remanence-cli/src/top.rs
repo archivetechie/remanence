@@ -613,6 +613,7 @@ mod tests {
 
     fn sample_response() -> pb::GetLiveStatusResponse {
         pb::GetLiveStatusResponse {
+            readiness_holds: None,
             library_authority_health: None,
             closeout_debt: Vec::new(),
             active_tape_io_fence_count: 0,
