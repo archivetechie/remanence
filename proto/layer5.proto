@@ -629,6 +629,21 @@ message GetLiveStatusResponse {
   // Process-local authority, projection or evidence failure disables motion.
   // This reports the sticky runtime latch; it is not a durable alarm.
   ComponentHealth library_authority_health = 10;
+  // Release-required readiness operations. Absent: not known (older daemon or failed read). Present and empty: none.
+  ReadinessHolds readiness_holds = 11;
+}
+
+message ReadinessHolds {
+  repeated ReadinessHold holds = 1;
+}
+
+message ReadinessHold {
+  optional bytes operation_id = 1;
+  optional string state = 2;
+  optional string library_serial = 3;
+  optional uint32 bay = 4;
+  optional string drive_serial = 5;
+  optional string barcode = 6;
 }
 
 message Slot {
