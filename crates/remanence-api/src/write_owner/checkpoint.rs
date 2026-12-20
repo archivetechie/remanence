@@ -1700,6 +1700,10 @@ pub(super) fn write_closeout(
         let label = || {
             index
                 .get_tape(&selected.tape_uuid)
+                .inspect_err(|error| {
+                    tracing::error!(%error, tape_uuid = %Uuid::from_bytes(selected.tape_uuid),
+                        "closeout barcode lookup failed, using tape UUID");
+                })
                 .ok()
                 .flatten()
                 .and_then(|t| t.voltag)

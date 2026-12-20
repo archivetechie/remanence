@@ -121,6 +121,12 @@ impl SessionTail {
         Ok(())
     }
 
+    // A spurious correction consumes the pending command even when its byte count is rejected.
+    #[cfg(test)]
+    pub(super) fn pending_dispatch(&self) -> Option<u64> {
+        self.0.lock().unwrap().pending.map(|(id, _, _)| id)
+    }
+
     pub(super) fn write_warning(&self) -> bool {
         self.0.lock().expect("session tail lock").write_warning
     }

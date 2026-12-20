@@ -4,12 +4,14 @@ use remanence_library::{transport::TransferOutcome, LibraryHandle, ScsiError};
 use remanence_state::tape_log::{Record as Native, SessionEndReason, TailIdentity};
 use std::io::Write as _;
 
+const OVERREPORTED: u8 = 0xfc;
+const IMMEDIATE_HARD: u8 = 0xfd;
 const SHORT: u8 = 0xfe;
 const RESIDUAL: u8 = 0xff;
 const OTHER: TapeUuid = [0x12; 16];
 const FULL: &str = "Tape DUR001L9 is full. Parity closeout failed. Keep this tape for recovery. Make another writable tape available in pool durability.";
 
-// Script the next WRITE and synchronous WFM only. Lowercase commands are clean.
+// Script the next WRITE or selected WFM. Lowercase commands are clean.
 #[derive(Default, Debug)]
 struct Script {
     write: Option<u8>,
@@ -20,9 +22,12 @@ type Shared = Arc<Mutex<Script>>;
 struct Probe(ModelTransport, Shared);
 
 fn warning(key: u8, bytes_transferred: u32) -> ScsiError {
-    let mut sense = readiness_fixed_sense(if key == RESIDUAL { 0 } else { key }, 0, 0);
+    let soft = matches!(key, RESIDUAL | OVERREPORTED);
+    let mut sense = readiness_fixed_sense(if soft { 0 } else { key }, 0, 0);
     sense[6] = u8::from(key == RESIDUAL);
-    sense[0] |= 0x80;
+    if key != OVERREPORTED {
+        sense[0] |= 0x80;
+    }
     sense[2] |= 0x40;
     ScsiError::CheckCondition {
         sense,
@@ -41,7 +46,7 @@ impl SgTransport for Probe {
                 result = if k == SHORT {
                     Ok(TransferOutcome::clean(1))
                 } else {
-                    Err(warning(k, b.len() as u32))
+                    Err(warning(k, b.len() as u32 + u32::from(k == OVERREPORTED)))
                 };
             }
             let cmd = if c[1] & 1 == 1 { 'f' } else { 'w' };
@@ -58,6 +63,11 @@ impl SgTransport for Probe {
         if c[0] == 16 {
             let mut s = self.1.lock().unwrap();
             if c[1] & 1 == 1 {
+                if s.mark == Some(IMMEDIATE_HARD) {
+                    s.mark = None;
+                    s.trace.push('D');
+                    return Err(warning(13, 0));
+                }
                 s.trace.push('d');
             } else if let Some(k) = s.mark.take() {
                 s.trace.push('B');
@@ -212,13 +222,16 @@ async fn closeout(write: Option<u8>, mark: Option<u8>) -> (DurabilityRoot, Strin
         .record;
     let info = receipt.append_commit_info.unwrap();
     assert_eq!(info.durability, pb::AppendDurability::Checkpointed as i32);
-    if write == Some(SHORT) {
+    if write == Some(SHORT) || mark == Some(IMMEDIATE_HARD) {
+        // A malformed barcode fails lookup. A NULL barcode is simply absent.
+        let sql = if mark == Some(IMMEDIATE_HARD) {
+            "update tapes set voltag = X'FF' where tape_uuid = ?1"
+        } else {
+            "update tapes set voltag = null, voltag_source = null where tape_uuid = ?1"
+        };
         rusqlite::Connection::open(&root.state.paths().sqlite_path)
             .unwrap()
-            .execute(
-                "update tapes set voltag = null, voltag_source = null where tape_uuid = ?1",
-                [TAPE.as_slice()],
-            )
+            .execute(sql, [TAPE.as_slice()])
             .unwrap();
     }
     *script.lock().unwrap() = Script {
@@ -262,9 +275,20 @@ async fn a3_warn_closeout() {
 #[tokio::test]
 async fn a5_closeout_failure() {
     let mut messages = vec![];
-    for (write, mark) in [(Some(13), None), (None, Some(13)), (Some(SHORT), None)] {
+    let uuid = Uuid::from_bytes(TAPE).to_string();
+    for (write, mark) in [
+        (Some(13), None),
+        (None, Some(13)),
+        (Some(SHORT), None),
+        (None, Some(IMMEDIATE_HARD)),
+    ] {
         let (root, trace) = closeout(write, mark).await;
-        assert!(trace.ends_with(if mark.is_some() { 'B' } else { 'W' }));
+        let expected = match mark {
+            Some(IMMEDIATE_HARD) => 'D',
+            Some(_) => 'B',
+            None => 'W',
+        };
+        assert!(trace.ends_with(expected), "{trace}");
         let a =
             TapeAuthority::open(root.tape_dir(), TAPE, &root.state.paths().sqlite_path).unwrap();
         let snap = a.freeze().unwrap();
@@ -283,7 +307,19 @@ async fn a5_closeout_failure() {
             .into_iter()
             .find(|op| op.state == "failed" && op.operation_kind == "tape_closeout")
             .unwrap();
-        messages.push(failed.error_summary.unwrap());
+        let message = failed.error_summary.unwrap();
+        if mark == Some(IMMEDIATE_HARD) {
+            assert_eq!(message, FULL.replace(BARCODE, &uuid));
+            let log = std::fs::read_to_string(root.path().join("log")).unwrap();
+            assert!(
+                log.lines().any(|l| l.contains("ERROR")
+                    && l.contains("closeout barcode lookup failed")
+                    && l.contains(&uuid)),
+                "missing barcode lookup diagnostic for {uuid}"
+            );
+        } else {
+            messages.push(message);
+        }
     }
     let short = format!("Tape {} could not finish parity closeout. The drive reported a short write. Keep this tape for recovery.", Uuid::from_bytes(TAPE));
     assert_eq!(messages, [FULL, FULL, &short]);
@@ -381,7 +417,18 @@ fn a4_arbitration() {
         assert_eq!(f.filemark, if count == 1 { Present } else { Absent });
         d.write_filemarks(0).unwrap();
     }
-    for fault in ["hard", "short", "residual", "mark", "barrier"] {
+    for fault in [
+        "hard",
+        "short",
+        "short warning",
+        "residual",
+        "wrong bytes",
+        "wrong cdb",
+        "overreported",
+        "pipelined overreport",
+        "mark",
+        "barrier",
+    ] {
         let (_lib, mut d, mut tail, s) = drive();
         let mark = matches!(fault, "mark" | "barrier");
         if mark {
@@ -396,15 +443,38 @@ fn a4_arbitration() {
             s.lock().unwrap().write = Some(match fault {
                 "hard" => 13,
                 "short" => SHORT,
+                "overreported" | "pipelined overreport" => OVERREPORTED,
                 _ => RESIDUAL,
             });
-            if fault == "short" {
-                d.write_block(&block).unwrap();
+            if matches!(fault, "short" | "short warning") {
+                let out = d.write_block(&block).unwrap();
+                assert_eq!(out.early_warning, fault == "short warning");
+                assert!(!out.end_of_medium);
+                assert_eq!(
+                    out.bytes_written,
+                    if out.early_warning { BLOCK - 1 } else { 1 }
+                );
+            } else if fault == "pipelined overreport" {
+                d.write_block_batch_pipelined(&block, BLOCK, &cdb).unwrap();
             } else {
                 d.write_block_batch(&block, BLOCK).unwrap();
             }
         }
-        tail.soft_warning_completed(99, &cdb, BLOCK);
+        if matches!(fault, "short warning" | "wrong cdb" | "wrong bytes") {
+            assert_eq!(tail.pending_dispatch(), Some(1), "{fault}");
+        }
+        // Each unmatched correction must face fresh evidence because it consumes the slot.
+        match fault {
+            "hard" => tail.soft_warning_completed(0, &cdb, BLOCK),
+            "wrong bytes" => tail.soft_warning_completed(1, &cdb, BLOCK - 1),
+            "wrong cdb" => tail.soft_warning_completed(
+                1,
+                &remanence_scsi::read_write::build_write_fixed_cdb(2),
+                BLOCK,
+            ),
+            _ => tail.soft_warning_completed(99, &cdb, BLOCK),
+        }
+        assert!(!tail.write_warning(), "{fault}");
         assert!(tail.drive_failed(), "{fault}");
         assert!(d.write_filemarks(0).is_err());
         let f = tail.files().unwrap().next().unwrap().unwrap();
