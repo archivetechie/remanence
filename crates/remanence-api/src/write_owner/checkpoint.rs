@@ -603,6 +603,7 @@ impl PendingCheckpointBatch {
     pub(super) fn should_checkpoint(&self, cfg: &WriteOwnerConfig) -> bool {
         self.logical_bytes >= cfg.checkpoint_max_bytes
             || self.objects.len() as u64 >= cfg.checkpoint_max_objects
+            || self.early_warning
     }
 
     pub(super) fn quarantine_write_admissions_until_restart(&mut self) {
@@ -1694,17 +1695,47 @@ pub(super) fn write_closeout(
             .checked_add(encoded.blocks.len() as u64)
             .and_then(|lba| lba.checked_add(1))
             .ok_or_else(|| Status::internal("closeout cursor overflow"))?;
+        use crate::closeout_obligation::RetryCause;
+        use remanence_library::TapeIoErrorKind::HardEndOfMedium;
+        let label = || {
+            index
+                .get_tape(&selected.tape_uuid)
+                .ok()
+                .flatten()
+                .and_then(|t| t.voltag)
+                .unwrap_or_else(|| Uuid::from_bytes(selected.tape_uuid).to_string())
+        };
+        let full = || {
+            let pool = match selected.pool_id.as_str() {
+                "(unpooled)" => String::new(),
+                id => format!(" in pool {id}"),
+            };
+            RetryCause::Operator.attach(Status::unavailable(format!("Tape {} is full. Parity closeout failed. Keep this tape for recovery. Make another writable tape available{pool}.", label())))
+        };
+        let failure = |step: &str, e: TapeIoError| {
+            let sense = e.completion_evidence().current_sense();
+            if matches!(e.kind, HardEndOfMedium { .. }) || sense.is_some_and(|s| s.key == 0x0d) {
+                full()
+            } else {
+                RetryCause::tape_io(&e).attach(Status::unavailable(format!("closeout {step}: {e}")))
+            }
+        };
+        let mut warned = false;
         progress.phase("writing_sidecar");
         for block in &encoded.blocks {
             drive.check_append_admission().map_err(|e| {
                 crate::closeout_obligation::RetryCause::tape_io(&e)
                     .attach(Status::failed_precondition(e.to_string()))
             })?;
-            let result = drive.write_block(block).map_err(|e| {
-                crate::closeout_obligation::RetryCause::tape_io(&e)
-                    .attach(Status::unavailable(format!("closeout write: {e}")))
-            })?;
-            if result.bytes_written as usize != block.len() || result.end_of_medium {
+            let result = drive.write_block(block).map_err(|e| failure("write", e))?;
+            if result.end_of_medium {
+                return Err(full());
+            }
+            if (result.bytes_written as usize) < block.len() {
+                return Err(Status::unavailable(format!("Tape {} could not finish parity closeout. The drive reported a short write. Keep this tape for recovery.", label())));
+            }
+            warned |= result.early_warning;
+            if result.bytes_written as usize != block.len() {
                 return Err(Status::unavailable(
                     "closeout write did not complete a whole block",
                 ));
@@ -1714,27 +1745,26 @@ pub(super) fn write_closeout(
             crate::closeout_obligation::RetryCause::tape_io(&e)
                 .attach(Status::failed_precondition(e.to_string()))
         })?;
-        drive.write_filemarks_immediate(1).map_err(|e| {
-            crate::closeout_obligation::RetryCause::tape_io(&e)
-                .attach(Status::unavailable(format!("closeout filemark: {e}")))
-        })?;
+        drive
+            .write_filemarks_immediate(1)
+            .map_err(|e| failure("filemark", e))?;
         progress.phase("barrier");
         drive.check_append_admission().map_err(|e| {
             crate::closeout_obligation::RetryCause::tape_io(&e)
                 .attach(Status::failed_precondition(e.to_string()))
         })?;
-        let barrier = drive.write_filemarks(0).map_err(|e| {
-            crate::closeout_obligation::RetryCause::tape_io(&e)
-                .attach(Status::unavailable(format!("closeout barrier: {e}")))
-        })?;
+        let barrier = drive
+            .write_filemarks(0)
+            .map_err(|e| failure("barrier", e))?;
+        if barrier.end_of_medium {
+            return Err(full());
+        }
+        warned |= barrier.early_warning;
         let position = drive.position().map_err(|e| {
             crate::closeout_obligation::RetryCause::tape_io(&e)
                 .attach(Status::unavailable(format!("closeout position: {e}")))
         })?;
-        if barrier.end_of_medium
-            || position.partition != previous.cursor.partition
-            || position.lba != expected_lba
-        {
+        if position.partition != previous.cursor.partition || position.lba != expected_lba {
             return Err(Status::failed_precondition(
                 "closeout barrier cursor mismatch",
             ));
@@ -1819,11 +1849,15 @@ pub(super) fn write_closeout(
                 crate::closeout_obligation::RetryCause::tape_io(&e)
                     .attach(Status::unavailable(e.to_string()))
             })?;
+        let warning_tape = warned.then(label);
         progress.phase("projecting");
         lease
             .freeze()
             .and_then(|snapshot| index.project_tape_log(&snapshot))
             .map_err(crate::status_from_state_error)?;
+        if let Some(tape) = warning_tape {
+            tracing::warn!(%tape, "parity closeout completed with early warning");
+        }
         Ok(permit)
     })();
     if let Err(error) = &result {

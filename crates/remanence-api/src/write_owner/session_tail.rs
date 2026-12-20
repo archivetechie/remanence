@@ -27,6 +27,9 @@ struct Evidence {
     block_size: u32,
     tape_uuid: [u8; 16],
     stopped: bool,
+    // Dispatch zero awaits raw settlement. Only a tagged warning can be corrected.
+    pending: Option<(u64, [u8; 6], u32)>,
+    write_warning: bool,
     spool_failed: bool,
     source_control: Option<std::sync::Weak<crate::append_ring::AppendRingControl>>,
     #[cfg(feature = "field-kit")]
@@ -58,6 +61,8 @@ impl SessionTail {
             block_size,
             tape_uuid,
             stopped: false,
+            pending: None,
+            write_warning: false,
             spool_failed: false,
             source_control: None,
             #[cfg(feature = "field-kit")]
@@ -116,6 +121,10 @@ impl SessionTail {
         Ok(())
     }
 
+    pub(super) fn write_warning(&self) -> bool {
+        self.0.lock().expect("session tail lock").write_warning
+    }
+
     pub(crate) fn drive_failed(&self) -> bool {
         self.0.lock().expect("session tail lock").stopped
     }
@@ -154,6 +163,12 @@ impl SessionTail {
         e.next_object = None;
         e.source_control = None;
         e.stopped = false;
+        e.pending = None;
+        e.write_warning = false;
+        #[cfg(feature = "field-kit")]
+        {
+            e.field_gate = None;
+        }
         e.spool_failed = false;
         Ok(())
     }
@@ -245,11 +260,17 @@ impl MediaDispatchObserver for SessionTail {
             .ok_or_else(invalid)?
             .iter()
             .fold(0u64, |n, b| n * 256 + u64::from(*b));
-        if e.stopped || e.spool_failed {
+        if e.stopped || e.spool_failed || e.pending.is_some() {
             return Err(invalid());
         }
+        let command = (
+            0,
+            cdb.try_into().map_err(|_| invalid())?,
+            data.map_or(0, |b| b.len() as u32),
+        );
         // WFM(0) settles buffered work but does not introduce a tail file.
         if cdb[0] == 0x10 && count == 0 {
+            e.pending = Some(command);
             return Ok(());
         }
         // The encoder can already hold another block when ingress fails. Check
@@ -320,6 +341,7 @@ impl MediaDispatchObserver for SessionTail {
                 gate.dispatch(data.unwrap_or_default());
             }
         }
+        e.pending = Some(command);
         Ok(())
     }
 
@@ -328,10 +350,46 @@ impl MediaDispatchObserver for SessionTail {
             return;
         }
         let mut e = self.0.lock().expect("session tail lock");
+        if e.stopped || e.pending.is_none_or(|(_, cmd, _)| cmd != cdb) {
+            e.pending = None;
+            e.stopped = true;
+            return;
+        }
+        let Ok(outcome) = result else {
+            e.stopped = true;
+            return;
+        };
+        e.pending = None;
+        e.complete(cdb, outcome.as_ref().map_or(0, |o| o.bytes_transferred));
+    }
+
+    fn soft_warning_pending(&mut self, dispatch: u64, cdb: &[u8], bytes: u32) {
+        let mut e = self.0.lock().expect("session tail lock");
+        if let Some((0, cmd, n)) = e.pending.take() {
+            if e.stopped && cmd == cdb && n == bytes {
+                e.pending = Some((dispatch, cmd, n));
+            }
+        }
+    }
+
+    fn soft_warning_completed(&mut self, dispatch: u64, cdb: &[u8], bytes: u32) {
+        let mut e = self.0.lock().expect("session tail lock");
+        let Some((id, cmd, n)) = e.pending.take() else {
+            return;
+        };
+        if id != 0 && id == dispatch && cmd == cdb && n == bytes && e.stopped && !e.spool_failed {
+            e.write_warning |= cmd[0] == 0x0a;
+            e.stopped = false;
+            e.complete(cdb, bytes);
+        }
+    }
+}
+
+impl Evidence {
+    fn complete(&mut self, cdb: &[u8], bytes: u32) {
+        let e = self;
         if cdb[0] == 0x10 && cdb[2..5] == [0, 0, 0] {
-            if result.is_err() {
-                e.stopped = true;
-            } else if cdb[1] & 1 == 0 {
+            if cdb[1] & 1 == 0 {
                 e.synchronize();
             }
             return;
@@ -342,19 +400,17 @@ impl MediaDispatchObserver for SessionTail {
             return;
         };
         if cdb[0] == 0x0a {
-            if let Ok(Some(outcome)) = result {
-                let known = (u64::from(outcome.bytes_transferred) / size).min(file.unknown_blocks);
-                file.known_blocks += known;
-                file.unknown_blocks -= known;
-            }
-            e.stopped = file.unknown_blocks != 0 || result.is_err();
+            let known = (u64::from(bytes) / size).min(file.unknown_blocks);
+            file.known_blocks += known;
+            file.unknown_blocks -= known;
+            e.stopped = file.unknown_blocks != 0;
             #[cfg(feature = "field-kit")]
-            if let Some(mut gate) = e.field_gate.take() {
-                if let Ok(Some(outcome)) = result {
-                    e.stopped |= !gate.settled(outcome.bytes_transferred);
+            if !e.stopped {
+                if let Some(mut gate) = e.field_gate.take() {
+                    e.stopped |= !gate.settled(bytes);
                 }
             }
-        } else if result.is_ok() {
+        } else {
             file.filemark = TailFilemark::Present;
             match e.next_file.checked_add(1) {
                 Some(next) => e.next_file = next,
@@ -363,8 +419,6 @@ impl MediaDispatchObserver for SessionTail {
             if cdb[1] & 1 == 0 {
                 e.synchronize();
             }
-        } else {
-            e.stopped = true;
         }
     }
 }

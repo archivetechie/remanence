@@ -812,6 +812,14 @@ fn media_dispatch_gate_is_the_sole_write_direction_dispatcher() {
             },
         ),
         (
+            "remanence-api/src/write_owner/u8_13_tests.rs",
+            DispatchPolicy::Exact {
+                execute_out: 1,
+                execute_none: 1,
+                why: "Early-warning test forwarder uses only in-memory ModelTransport",
+            },
+        ),
+        (
             "remanence-api/src/write_owner/durability_tests.rs",
             DispatchPolicy::Exact {
                 execute_out: 1,
