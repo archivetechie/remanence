@@ -348,10 +348,11 @@ mod canonical_admission {
                 .write_all_at(&bytes[i..=i], i as u64)
                 .unwrap();
             let request = request(temp.path(), &bytes);
-            let (normal, _) = admit(&request, false);
-            let (forced, _) = admit(&request, true);
+            let (normal, normal_reads) = admit(&request, false);
+            let (forced, forced_reads) = admit(&request, true);
             match (normal, forced) {
                 (Ok(a), Ok(b)) => {
+                    assert_eq!((normal_reads, forced_reads), (0, 1), "byte {i}");
                     assert_same_object(a, b);
                     admitted += 1;
                 }
