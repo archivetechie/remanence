@@ -1115,6 +1115,7 @@ impl WriteSessionState<'_> {
                             .take()
                             .expect("new tape write retains its admission through checkpoint"),
                     );
+                    batch.early_warning |= self.tail.write_warning();
                     let timer_arm_failed = if new_batch {
                         match arm_checkpoint_timer(
                             &mut self.timers,

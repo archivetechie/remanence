@@ -322,6 +322,10 @@ pub(in crate::handle) enum MediaDispatchError {
 pub trait MediaDispatchObserver: Send {
     /// Record the requested operation immediately before transport dispatch.
     fn dispatching(&mut self, cdb: &[u8], data: Option<&[u8]>) -> Result<(), TapeIoError>;
+    /// Bind a raw warning to this dispatch while the drive arbitrates completion.
+    fn soft_warning_pending(&mut self, _dispatch: u64, _cdb: &[u8], _bytes: u32) {}
+    /// The drive proved full completion of this warning, including any required position.
+    fn soft_warning_completed(&mut self, _dispatch: u64, _cdb: &[u8], _bytes: u32) {}
     /// Record the settled response, preserving requested-but-unconfirmed work.
     fn settled(&mut self, cdb: &[u8], result: &Result<Option<TransferOutcome>, ScsiError>);
 }
@@ -445,6 +449,12 @@ impl MediaFencedTransport {
         observer: Option<Box<dyn MediaDispatchObserver>>,
     ) {
         self.observer = observer;
+    }
+
+    pub(super) fn soft_warning_completed(&mut self, cdb: &[u8], bytes: u32) {
+        if let Some(observer) = self.observer.as_mut() {
+            observer.soft_warning_completed(self.media_write_dispatch_count, cdb, bytes);
+        }
     }
 
     /// Attach the session's shared shutdown deadline; never cancels an issued call.
@@ -767,6 +777,18 @@ impl MediaFencedTransport {
         };
         if let Some(observer) = self.observer.as_mut() {
             observer.settled(cdb, &result);
+            #[cfg(target_os = "linux")]
+            if let Err(ScsiError::CheckCondition { sense, .. }) = &result {
+                if (cdb[0] == 0x0a || (cdb[0] == 0x10 && cdb[1] & 1 == 0))
+                    && super::write_eom_signal(sense).is_some_and(|s| !s.end_of_medium)
+                {
+                    observer.soft_warning_pending(
+                        next_dispatch_count,
+                        cdb,
+                        data_out.map_or(0, |b| b.len() as u32),
+                    );
+                }
+            }
         }
         if let Some(evidence) = gate_error {
             self.note_error(&evidence, false);
