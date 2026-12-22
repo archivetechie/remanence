@@ -6697,8 +6697,11 @@ fn plr2bw_a6_mounted_binding_and_a8_interim() {
         for (field, expected, request) in plr2bw_invalid_echoes(&valid) {
             f.refusal(request, field, expected);
         }
-        assert_eq!(f.refusal(valid, case, PLR2BW_INTERIM), PLR2BW_INTERIM);
         assert_eq!(f.tags(), before);
+        let status = f.call(valid).0.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(status.message(), PLR2BW_INTERIM);
+        assert_eq!(f.tags(), plr2bw_repair_tags(before));
         f.actor.finish().unwrap();
     }
 }
@@ -6737,7 +6740,12 @@ fn plr2bw_a6_changed_shape() {
         tape.torn_read_bytes = None;
         assert!(tape.missing_eod_sense.is_some());
     }
-    let status = f.refusal(valid, "shape change", PLR2BW_INTERIM);
+    let before = f.tags();
+    let error = f.call(valid).0.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    let status = error.message();
+    assert!(status.starts_with(PLR2BW_INTERIM), "{status}");
+    assert_eq!(f.tags(), plr2bw_repair_tags(before));
     assert!(
         status.contains("TORN_FILE") && status.contains("NOTHING_READABLE"),
         "{status}"
@@ -6797,7 +6805,11 @@ fn plr2bw_a7_standalone_callback_and_phases() {
             .collect::<Vec<_>>();
         assert_eq!(ops.iter().filter(|&&op| op == 0x11).count(), count);
         assert!(!ops.iter().any(|&op| matches!(op, 0x0a | 0x10 | 0x19)));
-        assert_eq!(f.tags(), before);
+        if proceed {
+            assert_eq!(f.tags(), plr2bw_repair_tags(before));
+        } else {
+            assert_eq!(f.tags(), before);
+        }
         f.actor.finish().unwrap();
     }
 }
@@ -6875,7 +6887,7 @@ fn plr2bw_fr1_second_request_echoes_binding() {
     );
     assert_eq!(request.expected_found, preview.found);
     assert!(result.unwrap_err().to_string().contains(PLR2BW_INTERIM));
-    assert_eq!(f.tags(), before);
+    assert_eq!(f.tags(), plr2bw_repair_tags(before));
     f.actor.finish().unwrap();
 }
 
@@ -7061,4 +7073,138 @@ fn plr2bw_fr1_open_contradicted() {
 #[test]
 fn plr2bw_fr1_open_acknowledged() {
     plr2bw_fr1_open_guard(false);
+}
+
+/// Compute P-5 from the two model records before the actor can move the drive.
+#[test]
+fn plr2bw_b1_saved_digests() {
+    use remanence_state::library_log::DiagnosticValue;
+    use sha2::{Digest, Sha256};
+    let mut f = Plr2bwMount::new(plr2a2a_fixture("open"));
+    let expected = {
+        let w = f.world.lock().unwrap();
+        let c = f.cursor as usize;
+        let [Record::Block(block), Record::Filemark] = &w.tapes["HAND"].records[c - 2..c] else {
+            panic!("saved model positions")
+        };
+        let data = Sha256::new()
+            .chain_update([0])
+            .chain_update(block)
+            .finalize();
+        let mark = Sha256::digest([1]);
+        Sha256::new()
+            .chain_update(data)
+            .chain_update(mark)
+            .finalize()
+    };
+    let (result, _) = f.call(f.valid());
+    let fences = f.library.active_tape_fences(UUID);
+    let digest = fences
+        .iter()
+        .flat_map(|(_, r)| &r.detail.0)
+        .find_map(|e| match &e.1 {
+            DiagnosticValue::Bytes(bytes) if e.0.as_str() == "stretch_digest" => {
+                Some(bytes.0.as_slice())
+            }
+            _ => None,
+        });
+    assert_eq!(
+        digest,
+        Some(expected.as_slice()),
+        "P-5 model stretch digest"
+    );
+    assert_eq!(result.unwrap_err().message(), PLR2BW_INTERIM);
+    f.actor.finish().unwrap();
+}
+
+/// Recovery adds exactly these two durable records before any repair media write.
+fn plr2bw_repair_tags(
+    mut before: Vec<remanence_state::library_log::Tag>,
+) -> Vec<remanence_state::library_log::Tag> {
+    use remanence_state::library_log::Tag;
+    before.extend([Tag::FenceRaised, Tag::SupersedeTail]);
+    before
+}
+
+#[test]
+fn plr2bw_b2_tape_fence_only() {
+    use remanence_state::library_log::{
+        self as lib, DiagnosticEntry as Entry, DiagnosticValue as Value,
+    };
+    let mut f = Plr2bwMount::new(plr2a2a_fixture("open"));
+    let before = f.tags();
+    let request = f.valid();
+    let at = f.library.current_native_reference(UUID).unwrap().unwrap();
+    let holds = f.library.standalone_drive_holds().unwrap().len();
+    let (result, _) = f.call(request);
+    assert_eq!(
+        f.library.standalone_drive_holds().unwrap().len(),
+        holds,
+        "repair added a drive hold"
+    );
+    let fences = f.library.active_tape_fences(UUID);
+    assert_eq!(fences.len(), 1, "one active repair fence");
+    let (n, raised) = &fences[0];
+    assert_eq!(raised.kind, lib::FenceKind::Write);
+    assert_eq!(raised.scope, lib::FenceScope::Tape(at.tape));
+    assert_eq!(raised.cause, lib::FenceCause::AppendAdmissionRefused);
+    assert_eq!(raised.evidence, None);
+    assert_eq!(raised.operation, None);
+    assert_eq!(raised.at.as_ref(), Some(&at));
+    let Value::Bytes(digest) = &raised.detail.0[5].1 else {
+        panic!("missing digest")
+    };
+    assert_eq!(digest.0.len(), 32);
+    assert_eq!(
+        raised.detail.0,
+        vec![
+            Entry("barcode".into(), Value::Text("HAND".into())),
+            Entry("boundary_lba".into(), Value::Unsigned(f.cursor)),
+            Entry("boundary_partition".into(), Value::Unsigned(0)),
+            Entry("kind".into(), Value::Text("repair".into())),
+            Entry("session_id".into(), Value::Bytes(lib::Blob(vec![0xc7; 16]))),
+            Entry("stretch_digest".into(), Value::Bytes(digest.clone())),
+            Entry(
+                "stretch_first_position".into(),
+                Value::Unsigned(f.cursor - 2)
+            ),
+            Entry("stretch_position_count".into(), Value::Unsigned(2)),
+        ]
+    );
+    assert_eq!(
+        f.library
+            .fence_for_quarantine_id(&format!("library:{n}"))
+            .as_ref(),
+        Some(raised)
+    );
+    assert_eq!(f.tags(), plr2bw_repair_tags(before));
+    assert_eq!(result.unwrap_err().message(), PLR2BW_INTERIM);
+    f.actor.finish().unwrap();
+}
+
+#[test]
+fn plr2bw_b4_acknowledge_real_session() {
+    use sha2::{Digest, Sha256};
+    for case in ["open", "named"] {
+        let mut f = Plr2bwMount::new(plr2a2a_fixture(case));
+        let before = f.tags();
+        let request = f.valid();
+        let at = f.library.current_native_reference(UUID).unwrap().unwrap();
+        let (result, _) = f.call(request);
+        // Look up by reference so an omitted session is observable as such.
+        let attempted = f.library.supersede_at(at.clone()).unwrap();
+        assert_eq!(
+            attempted.as_ref().map(|ack| ack.session_id),
+            Some(Some([0xc7; 16])),
+            "{case} acknowledgement session"
+        );
+        let ack = attempted.unwrap();
+        assert_eq!(ack.at, at);
+        assert_eq!(ack.tail_file_count, 0);
+        assert_eq!(ack.preview_digest, Some(Sha256::digest([]).into()));
+        assert_eq!(ack.operation, None);
+        assert_eq!(f.tags(), plr2bw_repair_tags(before));
+        assert_eq!(result.unwrap_err().message(), PLR2BW_INTERIM);
+        f.actor.finish().unwrap();
+    }
 }

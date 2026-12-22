@@ -5,6 +5,7 @@ use remanence_state::authority::TapeAuthorityView;
 use remanence_state::{
     library_log as lib, library_runtime::LibraryRuntime, AuditActor, SourceLayer,
 };
+use sha2::{Digest, Sha256};
 
 /// Subtypes of an append refusal. Only the live typed cause can give detail this meaning.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -415,28 +416,50 @@ fn inspection_locate(
     }
 }
 
-/// Rule 0 reads each saved physical position once; future repair adds digests here.
+/// Domain separation keeps a filemark distinct even from a zero-length block.
+fn position_digest(block: Option<&[u8]>) -> [u8; 32] {
+    match block {
+        Some(bytes) => Sha256::new()
+            .chain_update([0])
+            .chain_update(bytes)
+            .finalize()
+            .into(),
+        None => Sha256::digest([1]).into(),
+    }
+}
+
+struct SavedStretch {
+    positions: Vec<[u8; 32]>,
+    digest: [u8; 32],
+}
+
+/// Rule 0 reads each saved physical position once. The fence binds their
+/// ordered digests, while a later proof needs the individual values too.
 fn inspect_saved_stretch(
     drive: &mut DriveHandle,
     partition: u32,
     c: u64,
     size: u32,
     stretch: &InspectionStretch,
-) -> Result<(), tonic::Status> {
+) -> Result<SavedStretch, tonic::Status> {
     use remanence_library::TapeIoErrorKind;
     let Some(first) = stretch.first else {
-        return Ok(());
+        return Ok(SavedStretch {
+            positions: vec![],
+            digest: Sha256::digest([]).into(),
+        });
     };
     inspection_locate(drive, partition, first)?;
     let mut buffer = vec![0; size as usize];
+    let mut positions = Vec::new();
     for lba in first..c {
         match drive.read_block(&mut buffer) {
-            Ok(n) if n == size as usize && lba != c - 1 => {}
+            Ok(n) if n == size as usize && lba != c - 1 => positions.push(position_digest(Some(&buffer[..n]))),
             Ok(n) => return Err(tonic::Status::failed_precondition(format!(
                 "TornTailIneligible: saved position at LBA {lba} answered a block of {n} bytes; expected {}",
                 if lba == c - 1 { "the committed filemark" } else { "a whole block or filemark" }
             ))),
-            Err(e) if matches!(e.kind, TapeIoErrorKind::FilemarkEncountered) => {}
+            Err(e) if matches!(e.kind, TapeIoErrorKind::FilemarkEncountered) => positions.push(position_digest(None)),
             Err(e) if matches!(e.kind, TapeIoErrorKind::ReadBufferTooSmall { .. }) => {
                 return Err(tonic::Status::failed_precondition(format!("TornTailIneligible: saved block at LBA {lba} has another length: {e}")));
             }
@@ -456,7 +479,8 @@ fn inspect_saved_stretch(
             }
         }
     }
-    Ok(())
+    let digest = Sha256::digest(positions.as_flattened()).into();
+    Ok(SavedStretch { positions, digest })
 }
 
 /// Only a physical end of data requires checking consumption of a crash acknowledgement.
@@ -466,6 +490,7 @@ enum BoundaryRead {
     Inspected(
         Box<crate::append_admission::TornTailEvidence>,
         crate::pb::TornTailShape,
+        SavedStretch,
     ),
 }
 
@@ -483,7 +508,7 @@ fn inspect_torn_end(
     use remanence_library::{SpaceKind, TapeIoErrorKind};
     use remanence_parity::TapeFileKind;
     let c = cursor.lba;
-    inspect_saved_stretch(drive, cursor.partition, c, size, stretch)?;
+    let saved = inspect_saved_stretch(drive, cursor.partition, c, size, stretch)?;
     if stretch.first.is_none() {
         inspection_locate(drive, cursor.partition, c)?;
     }
@@ -556,6 +581,7 @@ fn inspect_torn_end(
         return Ok(BoundaryRead::Inspected(
             Box::new(record),
             TornTailShape::NothingReadable,
+            saved,
         ));
     }
     record.head.observe_open(uuid, size);
@@ -609,10 +635,10 @@ fn inspect_torn_end(
                             .is_some_and(|s| (s.key, s.asc, s.ascq) == (8, 0, 5))
                 }) =>
         {
-            Ok(BoundaryRead::Inspected(Box::new(record), shape))
+            Ok(BoundaryRead::Inspected(Box::new(record), shape, saved))
         }
         Err(e) if e.is_end_of_data_not_found(0x11) => {
-            Ok(BoundaryRead::Inspected(Box::new(record), shape))
+            Ok(BoundaryRead::Inspected(Box::new(record), shape, saved))
         }
         Ok(s) => {
             let answer = drive
@@ -956,7 +982,7 @@ pub(crate) fn supersede_mounted_tail(
             &snapshot,
             stretch,
         )? {
-            BoundaryRead::Inspected(record, shape) => Some((*record, shape)),
+            BoundaryRead::Inspected(record, shape, saved) => Some((*record, shape, saved)),
             BoundaryRead::CrossedFilemark => None,
             BoundaryRead::EndOfData => {
                 // Replay validates a citation against the unique acknowledgement for this key.
@@ -999,7 +1025,7 @@ pub(crate) fn supersede_mounted_tail(
     } else {
         None
     };
-    let record = inspected.as_ref().map(|(record, _)| record).or_else(|| {
+    let record = inspected.as_ref().map(|(record, _, _)| record).or_else(|| {
         admission
             .as_ref()
             .and_then(|result| result.as_ref().err())
@@ -1193,7 +1219,7 @@ pub(crate) fn supersede_mounted_tail(
         }
         let mut required_confirmation = String::new();
         let mut native_reference = None;
-        if let Some((_, shape)) = &inspected {
+        if let Some((_, shape, saved)) = &inspected {
             required_confirmation = format!("SUPERSEDE {label}");
             let at = library
                 .native_reference(&snapshot)
@@ -1234,6 +1260,114 @@ pub(crate) fn supersede_mounted_tail(
                     inspection_stretch.as_ref().expect("rule 1 files"),
                 )?;
                 check_repair_fences(library, tape_uuid)?;
+
+                // Step 2. Freeze under the exclusive lease before reading the
+                // runtime's cached reference for the immutable repair fence.
+                let durable = lease.freeze().map_err(crate::status_from_state_error)?;
+                library
+                    .refresh_native(&durable)
+                    .map_err(|e| failure(e.to_string()))?;
+                let fence_at = library.current_native_reference(tape_uuid).unwrap_or_else(|error|{
+                    tracing::warn!(?tape_uuid, %error, "cannot read native reference for admission fence");
+                    None
+                });
+                let mut detail =
+                    crate::append_admission::tape_fence_detail(tape.voltag.as_deref(), None);
+                use lib::{DiagnosticEntry as Entry, DiagnosticValue as Value};
+                detail.0.extend([
+                    Entry("boundary_lba".into(), Value::Unsigned(cursor.lba)),
+                    Entry(
+                        "boundary_partition".into(),
+                        Value::Unsigned(cursor.partition.into()),
+                    ),
+                    Entry("kind".into(), Value::Text("repair".into())),
+                    Entry(
+                        "session_id".into(),
+                        Value::Bytes(lib::Blob(session_id.to_vec())),
+                    ),
+                    Entry(
+                        "stretch_digest".into(),
+                        Value::Bytes(lib::Blob(saved.digest.to_vec())),
+                    ),
+                    Entry(
+                        "stretch_first_position".into(),
+                        Value::Unsigned(
+                            stretch
+                                .as_ref()
+                                .and_then(|s| s.first)
+                                .expect("checked stretch start"),
+                        ),
+                    ),
+                    Entry(
+                        "stretch_position_count".into(),
+                        Value::Unsigned(saved.positions.len() as u64),
+                    ),
+                ]);
+                crate::append_admission::raise_append_fence(
+                    library,
+                    at.tape,
+                    actor.clone(),
+                    None,
+                    fence_at,
+                    detail,
+                )
+                .map_err(|e| failure(format!("durable repair fence failed: {e}")))?;
+
+                // Step 3. Check only the publication this repair would need.
+                let crash_time = summary
+                    .open_session
+                    .as_ref()
+                    .map(|_| super::restore::now_rfc3339())
+                    .transpose()
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                let empty_tail = (0, Sha256::digest([]).into());
+                let structural = match &parity {
+                    remanence_parity::ParityConfig::None => None,
+                    remanence_parity::ParityConfig::Scheme(scheme) => Some((
+                        size,
+                        scheme,
+                        last.as_ref().expect("committed file").next_file,
+                    )),
+                };
+                lease
+                    .preflight_repair(
+                        session_id, crash_time, cursor.lba, &at, empty_tail, structural,
+                    )
+                    .map_err(|e| failure(format!("repair publication preflight: {e}")))?;
+
+                // Step 4. The tape lease excludes other producers for this
+                // session. The lookup takes dispatch, so do it just outside append.
+                let at = library
+                    .native_reference(&durable)
+                    .map_err(|e| failure(e.to_string()))?;
+                if let Some(ack) = library
+                    .supersede_for_session(at.tape, session_id)
+                    .map_err(|e| failure(e.to_string()))?
+                {
+                    return Err(failure(format!(
+                        "TornTailAcknowledged: session acknowledged at tape-log sequence {}",
+                        ack.at.sequence
+                    )));
+                }
+                let receipt = library
+                    .append(|authority, view| {
+                        authority.supersede_tail(
+                            lib::SupersedeTail {
+                                at,
+                                operation: None,
+                                session_id: Some(session_id),
+                                preview_digest: Some(empty_tail.1),
+                                tail_file_count: empty_tail.0,
+                            },
+                            actor.clone(),
+                            SourceLayer::Layer5,
+                            view,
+                        )
+                    })
+                    .map_err(|e| failure(e.to_string()))?;
+                if receipt.sequence == 0 {
+                    return Err(failure("invalid repair acknowledgement receipt".into()));
+                }
                 let change = if repair.shape != *shape as i32 {
                     format!(
                         " The shape changed from {} to {}.",
@@ -1243,7 +1377,7 @@ pub(crate) fn supersede_mounted_tail(
                 } else {
                     String::new()
                 };
-                return Err(failure(format!("SupersedeRepairInterim: this development build stops the repair after step 1.{change}")));
+                return Err(failure(format!("SupersedeRepairInterim: this development build stops the repair after step 4.{change}")));
             }
             native_reference = Some(current);
         } else if confirmation_supplied {
@@ -1301,7 +1435,7 @@ pub(crate) fn supersede_mounted_tail(
                 host_bytes: record.read.host_transferred_bytes,
                 head: inspection_line(&head),
                 named_files,
-                shape: inspected.as_ref().map_or(0, |(_, shape)| *shape as i32),
+                shape: inspected.as_ref().map_or(0, |(_, shape, _)| *shape as i32),
                 stretch: inspection_stretch,
                 path: if inspected.is_some() {
                     crate::pb::SupersedePath::Repair as i32

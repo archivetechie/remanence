@@ -781,7 +781,15 @@ impl Lease {
             self.store.header = header;
             self.fold = Fold::from_validated(summary);
             Ok(())
-        } else if self.store.header == header {
+        } else {
+            self.check_bound_header(&header)
+        }
+    }
+
+    /// A repair always operates on an initialized, already bound log.
+    pub(super) fn check_bound_header(&self, header: &Header) -> Result<(), StoreError> {
+        self.check()?;
+        if &self.store.header == header {
             Ok(())
         } else {
             Err(StoreError::Header)
@@ -833,12 +841,7 @@ impl Lease {
     }
     /// Create a bounded disk spool at this lease's next sequence and offset.
     pub fn prepare(&self) -> Result<GroupWriter, StoreError> {
-        self.check()?;
-        if self.repair_pending {
-            return Err(StoreError::Refused(
-                "physical-tail reconciliation is required before publication",
-            ));
-        }
+        self.check_preparation()?;
         GroupWriter::new(
             &self.store,
             self.summary().last_closed_sequence + 1,
@@ -852,34 +855,59 @@ impl Lease {
             Ok(())
         }
     }
-    /// Validate provisional frames without poisoning the owner, then write each
-    /// frame separately and fdatasync it before the media barrier. The retained
-    /// trial has no closer. A failed data sync rolls back the provisional prefix
-    /// under this lease before returning a known pre-media I/O failure.
-    pub fn stage(&mut self, group: GroupWriter) -> Result<Staged<'_>, StoreError> {
-        self.stage_inner(group, true)
-    }
-    fn stage_inner(
-        &mut self,
-        mut group: GroupWriter,
-        before_media: bool,
-    ) -> Result<Staged<'_>, StoreError> {
+    fn check_preparation(&self) -> Result<(), StoreError> {
         self.check()?;
         if self.repair_pending {
             return Err(StoreError::Refused(
                 "physical-tail reconciliation is required before publication",
             ));
         }
+        Ok(())
+    }
+
+    /// The reference of a metadata-only group, without creating a spool.
+    pub(super) fn prepare_metadata(&self) -> Result<GroupRef, StoreError> {
+        self.check_preparation()?;
+        let s = self.summary();
+        Ok(GroupDigest::new(s.last_closed_sequence + 1, s.closed_end).reference(0))
+    }
+
+    /// As in append, validate the entire group before checking the provisional
+    /// prefix. Session metadata has only a closer, so that prefix is empty.
+    pub(super) fn preflight_metadata(
+        &self,
+        group: &GroupRef,
+        closer: &Record,
+    ) -> Result<(), StoreError> {
+        let mut bytes = Vec::new();
+        codec::encode_frame(&mut bytes, group.first_sequence, closer, &[])?;
+        self.fold.preflight(bytes.as_slice())?;
+        self.check_stage(
+            group.first_sequence,
+            group.start_offset,
+            &mut io::Cursor::new(&[][..]),
+        )?;
+        Ok(())
+    }
+
+    /// Stop at the last read-only check, before any torn suffix replacement.
+    fn check_stage(
+        &self,
+        sequence: u64,
+        offset: u64,
+        prefix: &mut (impl Read + Seek),
+    ) -> Result<Fold, StoreError> {
+        self.check_preparation()?;
         self.check_projection_floor()?;
-        if group.offset != self.summary().closed_end
-            || group.sequence != self.summary().last_closed_sequence + 1
+        if offset != self.summary().closed_end
+            || sequence != self.summary().last_closed_sequence + 1
         {
             return Err(StoreError::Refused("stale prepared group"));
         }
-        group.temp.file.seek(SeekFrom::Start(0))?;
-        let trial = self.fold.preflight_prefix(&mut group.temp.file, false)?;
-        group.temp.file.seek(SeekFrom::Start(0))?;
-        let mut decoder = Decoder::at(&mut group.temp.file, group.sequence, group.offset);
+        prefix.seek(SeekFrom::Start(0))?;
+        let trial = self.fold.preflight_prefix(&mut *prefix, false)?;
+        prefix.seek(SeekFrom::Start(0))?;
+        let mut decoder = Decoder::at(&mut *prefix, sequence, offset);
         if let Some(frame) = decoder.next_frame()? {
             if let Record::Initialized(init) = frame.record {
                 if init.tape_uuid != self.store.header.tape_uuid
@@ -897,6 +925,23 @@ impl Lease {
                 "active log disappeared under exclusive lease",
             ));
         }
+        Ok(trial)
+    }
+
+    /// Validate provisional frames without poisoning the owner, then write each
+    /// frame separately and fdatasync it before the media barrier. The retained
+    /// trial has no closer. A failed data sync rolls back the provisional prefix
+    /// under this lease before returning a known pre-media I/O failure.
+    pub fn stage(&mut self, group: GroupWriter) -> Result<Staged<'_>, StoreError> {
+        self.stage_inner(group, true)
+    }
+    fn stage_inner(
+        &mut self,
+        mut group: GroupWriter,
+        before_media: bool,
+    ) -> Result<Staged<'_>, StoreError> {
+        let trial = self.check_stage(group.sequence, group.offset, &mut group.temp.file)?;
+        let fresh = self.summary().is_fresh();
         if self.tail != Tail::Complete {
             self.fenced = true;
             replace_prefix(&self.store, self.summary().closed_end)?;
@@ -1426,5 +1471,41 @@ impl Drop for ObservationPanicGuard {
             *self.0.write().unwrap_or_else(|p| p.into_inner()) =
                 Err("authority owner panicked".into());
         }
+    }
+}
+
+/// Exercise impossible-to-submit staging states independently of the public
+/// floor setter, which checks its argument immediately.
+#[cfg(test)]
+impl Lease {
+    pub(super) fn plr2bw_fault(&mut self, case: &str) {
+        match case {
+            "pending" | "ended-noop-pending" => self.repair_pending = true,
+            "fenced" => self.fenced = true,
+            "floor" | "ended-noop-floor" => {
+                self.projected_through_sequence = self.summary().last_closed_sequence + 1
+            }
+            _ => panic!("unknown test fault"),
+        }
+    }
+
+    pub(super) fn plr2bw_stage_trial(
+        &mut self,
+        case: &str,
+        publish: bool,
+    ) -> Result<(), StoreError> {
+        let mut group = self.prepare()?;
+        match case {
+            "offset" => group.offset += 1,
+            "sequence" => group.sequence += 1,
+            "prefix" => group.temp.file.write_all(&[1, 2, 3])?,
+            _ => panic!(),
+        }
+        if publish {
+            self.stage(group)?;
+        } else {
+            self.check_stage(group.sequence, group.offset, &mut group.temp.file)?;
+        }
+        Ok(())
     }
 }

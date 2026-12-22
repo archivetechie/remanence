@@ -21693,12 +21693,20 @@ pub(crate) fn plr2bw_invalid_echoes(
 }
 
 pub(crate) const PLR2BW_INTERIM: &str =
-    "SupersedeRepairInterim: this development build stops the repair after step 1.";
+    "SupersedeRepairInterim: this development build stops the repair after step 4.";
 
 #[tokio::test]
 async fn plr2bw_a6_daemon_binding_and_a8_interim() {
     let tape = [0xd2; 16];
-    for ended in [false, true] {
+    use remanence_state::library_log::Tag;
+    // Each successful confirmation leaves a repair fence. Recreate the same
+    // initial fixture for each independent physical suffix change.
+    for (ended, change) in [
+        (false, None),
+        (true, None),
+        (false, Some(true)),
+        (false, Some(false)),
+    ] {
         let f = Plr2bwDaemon::new(false, ended).await;
         let id = f
             .state
@@ -21723,44 +21731,46 @@ async fn plr2bw_a6_daemon_binding_and_a8_interim() {
             f.cursor,
         );
         let valid = plr2bw_echo(tape, &preview, vec![id]);
-        for (case, expected, request) in plr2bw_invalid_echoes(&valid) {
-            let error = f.call(request).await.unwrap_err();
-            assert!(
-                error.message().starts_with(expected),
-                "{case} expected {expected}, got {error}"
-            );
-            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-        }
-        let status = f.call(valid.clone()).await.unwrap_err();
-        assert_eq!(status.message(), PLR2BW_INTERIM);
-        if !ended {
-            // Keep the entire echo fixed, changing only the physical suffix.
-            for missing_mark in [true, false] {
-                {
-                    let mut world = f.world.lock().unwrap();
-                    let media = world.tapes.get_mut("PLR002L9").unwrap();
-                    media.records.truncate(f.cursor as usize);
-                    media.torn_read_bytes = None;
-                    if missing_mark {
-                        assert!(media.missing_eod_sense.is_some());
-                    } else {
-                        media.missing_eod_sense = None;
-                    }
-                }
-                let status = f.call(valid.clone()).await.unwrap_err();
+        let mut expected_tags = before.clone();
+        if let Some(missing_mark) = change {
+            {
+                let mut world = f.world.lock().unwrap();
+                let media = world.tapes.get_mut("PLR002L9").unwrap();
+                media.records.truncate(f.cursor as usize);
+                media.torn_read_bytes = None;
                 if missing_mark {
-                    assert!(status.message().starts_with(PLR2BW_INTERIM), "{status}");
-                    assert!(
-                        status.message().contains("TORN_FILE")
-                            && status.message().contains("NOTHING_READABLE"),
-                        "{status}"
-                    );
+                    assert!(media.missing_eod_sense.is_some());
                 } else {
-                    assert!(status.message().starts_with("TailPreviewPathChanged: the preview's path was REPAIR, this call's is WHOLE_END."), "{status}");
+                    media.missing_eod_sense = None;
                 }
             }
+            let status = f.call(valid).await.unwrap_err();
+            if missing_mark {
+                assert!(status.message().starts_with(PLR2BW_INTERIM), "{status}");
+                assert!(
+                    status.message().contains("TORN_FILE")
+                        && status.message().contains("NOTHING_READABLE"),
+                    "{status}"
+                );
+                expected_tags.extend([Tag::FenceRaised, Tag::SupersedeTail]);
+            } else {
+                assert!(status.message().starts_with("TailPreviewPathChanged: the preview's path was REPAIR, this call's is WHOLE_END."), "{status}");
+            }
+        } else {
+            for (case, expected, request) in plr2bw_invalid_echoes(&valid) {
+                let error = f.call(request).await.unwrap_err();
+                assert!(
+                    error.message().starts_with(expected),
+                    "{case} expected {expected}, got {error}"
+                );
+                assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+            }
+            assert_eq!(plr2a2a_daemon_recovery_tags(&f.state), before);
+            let status = f.call(valid).await.unwrap_err();
+            assert_eq!(status.message(), PLR2BW_INTERIM);
+            expected_tags.extend([Tag::FenceRaised, Tag::SupersedeTail]);
         }
-        assert_eq!(plr2a2a_daemon_recovery_tags(&f.state), before);
+        assert_eq!(plr2a2a_daemon_recovery_tags(&f.state), expected_tags);
         assert_eq!(
             f.world.lock().unwrap().command_log[start..]
                 .iter()

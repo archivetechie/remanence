@@ -737,6 +737,99 @@ impl TapeAuthorityLease {
         Ok(())
     }
 
+    fn session_ending(
+        s: &TapeSummary,
+        session_id: [u8; 16],
+        ended_at_utc: String,
+        reason: SessionEndReason,
+        crash_ack_audit_sequence: Option<u64>,
+        tail: GroupRef,
+    ) -> Result<SessionEnded, StateError> {
+        Ok(SessionEnded {
+            session_id,
+            incarnation: s.incarnation,
+            base_media_sequence: s
+                .last_media_commit
+                .ok_or_else(|| invalid("session before bootstrap"))?,
+            cursor: SessionCursor {
+                partition: s.cursor.partition,
+                lba: s.cursor.lba,
+                next_file: s.next_file,
+            },
+            ended_at_utc,
+            reason,
+            tail,
+            tail_file_count: 0,
+            crash_ack_audit_sequence,
+            synchronized_tail_blocks: 0,
+            possible_tail_blocks: 0,
+            proved_eod: None,
+        })
+    }
+
+    /// Check publication after a first-run filemark repair without staging,
+    /// replacing a suffix or lending a structural publisher. A timestamp plans
+    /// an open-session crash ending. Its citation is still prospective here.
+    /// The caller must validate the actual nonzero receipt before publication.
+    pub fn preflight_repair(
+        &self,
+        session_id: [u8; 16],
+        ended_at_utc: Option<String>,
+        eod: u64,
+        at: &crate::library_log::TapeAt,
+        empty_tail: (u64, [u8; 32]),
+        parity: Option<(u32, &ParityScheme, u64)>,
+    ) -> Result<(), StateError> {
+        use sha2::{Digest, Sha256};
+        self.ensure_abandonment_allowed()?;
+        let core = self.core()?;
+        // with_store captures this prefix before entering either publication.
+        core.snapshot()?;
+        let s = core.summary();
+        if let Some(time) = ended_at_utc {
+            let group = core.prepare_metadata()?;
+            // Use the widest nonzero encoding for the fold trial alone. No
+            // library sequence has been allocated or looked up at this point.
+            let end = Self::session_ending(
+                s,
+                session_id,
+                time,
+                SessionEndReason::CrashRecovered,
+                Some(u64::MAX),
+                group.clone(),
+            )?;
+            core.preflight_metadata(&group, &Record::SessionEnded(end))?;
+            if at.tape.uuid != self.uuid
+                || at.tape.incarnation != s.incarnation
+                || at.sequence >= group.first_sequence
+                || empty_tail != (0, Sha256::digest([]).into())
+            {
+                return Err(invalid("invalid planned crash acknowledgement"));
+            }
+        } else {
+            let mut end = s
+                .last_session_end
+                .clone()
+                .ok_or_else(|| invalid("tail EOD without session ending"))?;
+            if end.proved_eod != Some(eod) {
+                end.proved_eod = Some(eod);
+                let group = core.prepare_metadata()?;
+                core.preflight_metadata(&group, &Record::SessionEnded(end))?;
+            }
+        }
+        if let Some((block_size, scheme, next_file)) = parity {
+            let header = Header {
+                tape_uuid: self.uuid,
+                block_size,
+                scheme: Some(scheme.clone()),
+            };
+            core.check_bound_header(&header)?;
+            self.check_structural_slot(header.tape_uuid)?;
+            check_discard(&core, next_file).map_err(invalid)?;
+        }
+        Ok(())
+    }
+
     /// End a settled session with the exact dispatched suffix, streamed into a
     /// disk-backed group. No media command is issued by authority publication.
     pub fn end_session(
@@ -778,26 +871,18 @@ impl TapeAuthorityLease {
                     &[],
                 )?;
             }
-            let record = Record::SessionEnded(SessionEnded {
+            let mut end = Self::session_ending(
+                s,
                 session_id,
-                incarnation: s.incarnation,
-                base_media_sequence: s
-                    .last_media_commit
-                    .ok_or_else(|| invalid("session before bootstrap"))?,
-                cursor: SessionCursor {
-                    partition: s.cursor.partition,
-                    lba: s.cursor.lba,
-                    next_file: s.next_file,
-                },
                 ended_at_utc,
                 reason,
-                tail: group.reference(0),
-                tail_file_count: count,
                 crash_ack_audit_sequence,
-                synchronized_tail_blocks,
-                possible_tail_blocks,
-                proved_eod: None,
-            });
+                group.reference(0),
+            )?;
+            end.tail_file_count = count;
+            end.synchronized_tail_blocks = synchronized_tail_blocks;
+            end.possible_tail_blocks = possible_tail_blocks;
+            let record = Record::SessionEnded(end);
             core.append(group.close(&record)?)?;
             Ok(())
         })?;
@@ -1166,15 +1251,16 @@ impl TapeAuthorityLease {
         &mut self,
         publisher: impl StructuralAuthority + 'static,
     ) -> Result<(), StateError> {
-        if publisher.tape_uuid() != self.tape_uuid()
-            || self.structural.is_some()
-            || self.scope != Scope::Idle
-        {
+        self.check_structural_slot(publisher.tape_uuid())?;
+        self.structural = Some(Box::new(publisher));
+        Ok(())
+    }
+    fn check_structural_slot(&self, uuid: [u8; 16]) -> Result<(), StateError> {
+        if uuid != self.tape_uuid() || self.structural.is_some() || self.scope != Scope::Idle {
             return Err(invalid(
                 "structural capability does not belong to this unbound writer",
             ));
         }
-        self.structural = Some(Box::new(publisher));
         Ok(())
     }
     /// Lend the facet while retaining the exclusive authority owner.
@@ -2278,6 +2364,14 @@ fn publish_physical(
         )),
     }
 }
+fn check_discard(c: &Lease, next_file: u64) -> Result<(), &'static str> {
+    if next_file == c.summary().next_file || (c.summary().is_fresh() && next_file == 1) {
+        Ok(())
+    } else {
+        Err("cannot discard durable authority")
+    }
+}
+
 #[derive(Debug)]
 struct Structural {
     core: Weak<ObservedLease>,
@@ -2457,13 +2551,7 @@ impl StructuralAuthority for Structural {
         0
     }
     fn discard_suffix(&mut self, next_file: u64) -> Result<(), JournalError> {
-        self.with(|c| {
-            if next_file == c.summary().next_file || (c.summary().is_fresh() && next_file == 1) {
-                Ok(())
-            } else {
-                Err(journal("cannot discard durable authority"))
-            }
-        })
+        self.with(|c| check_discard(c, next_file).map_err(journal))
     }
     fn discard_pending(&mut self, expected: &[FilePublication]) -> Result<(), JournalError> {
         if expected.is_empty() {

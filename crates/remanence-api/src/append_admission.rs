@@ -7,6 +7,7 @@ mod session_suffix;
 use remanence_library::{AppendSession, DriveHandle, DriveHandleSource, TapeIoError, TapePosition};
 use remanence_parity::TerminalTripleWritePlan;
 use remanence_state::authority::TapeAuthorityView;
+use remanence_state::library_log as lib;
 
 /// Physical append proof owned by one write session. Only the funnel below can
 /// construct it; dropping it revokes the handle's adapters.
@@ -1280,8 +1281,6 @@ pub(crate) fn daemon_admission_error(
     error: AdmissionError,
     outcome: &remanence_library::outcome::ClassifiedOutcome,
 ) -> tonic::Status {
-    use remanence_state::library_log as lib;
-
     let record = if matches!(
         error.kind,
         AdmissionErrorKind::Io(_) | AdmissionErrorKind::SuffixIo { .. }
@@ -1353,15 +1352,9 @@ pub(crate) fn daemon_admission_error(
         }
     };
     let json = serde_json::json!({"error": message}).to_string();
-    let mut fence = lib::FenceRaised {
-        detail: tape_fence_detail(barcode.as_deref(), Some(&json)),
-        kind: lib::FenceKind::Write,
-        scope: lib::FenceScope::Tape(tape.tape),
-        cause: lib::FenceCause::AppendAdmissionRefused,
-        evidence: None,
-        at: None,
-        operation: None,
-    };
+    let mut detail = tape_fence_detail(barcode.as_deref(), Some(&json));
+    let mut evidence = None;
+    let mut at = None;
     if let Some(record) = record {
         use lib::DiagnosticValue as Value;
         let cursor = record.cursor.expect("torn_tail requires a complete cursor");
@@ -1371,8 +1364,7 @@ pub(crate) fn daemon_admission_error(
             Recognised::Timeout => "timeout",
         };
         let number = |value: Option<u64>| value.map_or(Value::Null(lib::Unit), Value::Unsigned);
-        let mut add =
-            |key: &str, value| fence.detail.0.push(lib::DiagnosticEntry(key.into(), value));
+        let mut add = |key: &str, value| detail.0.push(lib::DiagnosticEntry(key.into(), value));
         add("boundary_lba", Value::Unsigned(cursor.lba));
         add(
             "boundary_partition",
@@ -1394,16 +1386,14 @@ pub(crate) fn daemon_admission_error(
             "read_transferred_bytes",
             number(record.read.transferred_bytes),
         );
-        fence.detail.0.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        fence.evidence = Some((&record.read).into());
-        fence.at = library.current_native_reference(tape_uuid).unwrap_or_else(|error| {
+        detail.0.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        evidence = Some((&record.read).into());
+        at = library.current_native_reference(tape_uuid).unwrap_or_else(|error| {
             tracing::warn!(?tape_uuid, %error, "cannot read native reference for admission fence");
             None
         });
     }
-    let result = library.append(|authority, view| {
-        authority.fence_raised(fence, actor, remanence_state::SourceLayer::Layer5, view)
-    });
+    let result = raise_append_fence(library, tape.tape, actor, evidence, at, detail);
     match result {
         Ok(_) if record.is_some() => marked(message),
         Ok(_) => outcome
@@ -1438,4 +1428,28 @@ pub(crate) mod b3b_caller_injection {
     pub(crate) fn pending() -> bool {
         FAILURE.with(|slot| slot.borrow().is_some())
     }
+}
+
+/// The sole append-refusal producer. Neither an admission refusal nor a
+/// repair is a drive fault, even on a standalone endpoint.
+pub(crate) fn raise_append_fence(
+    library: &remanence_state::library_runtime::LibraryRuntime,
+    tape: lib::TapeRef,
+    actor: remanence_state::AuditActor,
+    evidence: Option<lib::CompletionEvidence>,
+    at: Option<lib::TapeAt>,
+    detail: lib::Bounded<lib::DiagnosticEntry, 256>,
+) -> Result<lib::Receipt, remanence_state::library_runtime::RuntimeError> {
+    let fence = lib::FenceRaised {
+        detail,
+        kind: lib::FenceKind::Write,
+        scope: lib::FenceScope::Tape(tape),
+        cause: lib::FenceCause::AppendAdmissionRefused,
+        evidence,
+        at,
+        operation: None,
+    };
+    library.append(|authority, view| {
+        authority.fence_raised(fence, actor, remanence_state::SourceLayer::Layer5, view)
+    })
 }

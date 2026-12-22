@@ -2126,3 +2126,429 @@ fn short_prefix_accepts_compatible_partial_sequence_bytes() {
 
 #[path = "session_tests.rs"]
 mod sessions;
+
+/// Independently initialized owners keep the publication oracle separate from preflight.
+fn plr2bw_owner(
+    case: &str,
+) -> (
+    tempfile::TempDir,
+    authority::TapeAuthority,
+    authority::TapeAuthorityLease,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = authority::TapeAuthority::open_fixture(dir.path(), UUID).unwrap();
+    let mut lease = authority.acquire_exclusive().unwrap();
+    if case == "fresh" {
+        return (dir, authority, lease);
+    }
+    if case == "staged" {
+        let (seed, _, _) = crate::authority::contract_tests::structural_fixture(UUID);
+        let report: crate::authority::AuthorityCommit = (&seed).into();
+        lease
+            .publish_initialized(
+                report.block_size,
+                report.scheme.clone(),
+                CommitCursor {
+                    partition: 0,
+                    lba: 2,
+                },
+            )
+            .unwrap();
+        plr2bw_open(&mut lease);
+        lease.stage_report(&report).unwrap();
+        return (dir, authority, lease);
+    }
+    let parity = case.starts_with("parity");
+    lease
+        .publish_initialized(
+            BLOCK,
+            parity.then(scheme),
+            CommitCursor {
+                partition: 0,
+                lba: 2,
+            },
+        )
+        .unwrap();
+    if case != "no-open" && case != "no-ending" {
+        plr2bw_open(&mut lease);
+    }
+    if case.starts_with("ended") {
+        let tails = (case != "ended-empty").then(|| {
+            Ok(TailFile {
+                tape_file_number: 1,
+                identity: TailIdentity::Object("file".into()),
+                known_blocks: 1,
+                unknown_blocks: 1,
+                filemark: TailFilemark::Absent,
+                synchronized_blocks: u64::from(case == "ended-sync"),
+                synchronized_filemark: false,
+            })
+        });
+        lease
+            .end_session(
+                [9; 16],
+                PLR2BW_TIME.into(),
+                SessionEndReason::DriveError,
+                None,
+                tails,
+            )
+            .unwrap();
+        if case == "ended-at-c" || case.starts_with("ended-noop-") {
+            lease.record_session_tail_eod(2).unwrap();
+        }
+        if case == "ended-proved" {
+            lease.record_session_tail_eod(3).unwrap();
+        }
+        if case == "ended-reopened" {
+            plr2bw_open(&mut lease);
+        }
+    }
+    if case == "parity-slot" {
+        let slot = lease.open_structural(BLOCK, scheme()).unwrap();
+        lease.retain_structural_publisher(slot).unwrap();
+    }
+    (dir, authority, lease)
+}
+
+const PLR2BW_TIME: &str = "2026-11-02T00:00:00Z";
+fn plr2bw_open(lease: &mut authority::TapeAuthorityLease) {
+    lease
+        .open_session(
+            [9; 16],
+            PLR2BW_TIME.into(),
+            SessionDrive {
+                serial: "DRV-TEST".into(),
+                vendor: None,
+                product: None,
+                endpoint: crate::library_log::DriveKey::Standalone(
+                    crate::library_log::Standalone {
+                        drive_serial: "DRV-TEST".into(),
+                    },
+                ),
+                drive_uuid: None,
+            },
+        )
+        .unwrap();
+}
+
+fn plr2bw_bytes(dir: &std::path::Path) -> std::collections::BTreeMap<std::ffi::OsString, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), std::fs::read(entry.path()).unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn plr2bw_b3_preflight_and_publication() {
+    use crate::{
+        library_log::{TapeAt, TapeRef},
+        StateError,
+    };
+    use sha2::{Digest, Sha256};
+    // Preserve error kinds and logical reasons, independently of absolute
+    // offsets and the journal facade's wrapping of structural errors.
+    fn kind(e: StateError) -> String {
+        match e {
+            StateError::TapeLog(e) => match *e {
+                store::StoreError::Header => "header".into(),
+                store::StoreError::Codec(CodecError::Recovery(e)) => format!("fold {:?}", e.fault),
+                store::StoreError::Codec(CodecError::EncodeSchema(e)) => format!("encode {e:?}"),
+                store::StoreError::Refused(reason) => format!("refused {reason}"),
+                store::StoreError::BelowProjection { .. } => "below floor".into(),
+                store::StoreError::Fenced => "fenced".into(),
+                other => panic!("unexpected storage error {other:?}"),
+            },
+            StateError::JournalReplayFailed(reason) => reason,
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+    for case in [
+        "open",
+        "ended",
+        "ended-empty",
+        "ended-at-c",
+        "ended-noop-pending",
+        "ended-noop-floor",
+        "parity",
+        "fresh",
+        "no-open",
+        "wrong-session",
+        "bad-time",
+        "no-ending",
+        "ended-sync",
+        "ended-proved",
+        "ended-past",
+        "ended-before",
+        "ended-reopened",
+        "pending",
+        "floor",
+        "fenced",
+        "missing",
+        "parity-header",
+        "parity-slot",
+        "parity-discard",
+        "parity-header-first",
+        "bad-time-floor",
+        "staged",
+    ] {
+        let run = |publish: bool| -> Result<(), String> {
+            let (dir, authority, mut lease) = plr2bw_owner(case);
+            let session = if case == "wrong-session" {
+                [8; 16]
+            } else {
+                [9; 16]
+            };
+            let time = (!case.starts_with("ended") && case != "no-ending").then(|| {
+                if case.starts_with("bad-time") {
+                    "bad".to_string()
+                } else {
+                    PLR2BW_TIME.into()
+                }
+            });
+            let eod = match case {
+                "ended-before" => 1,
+                "ended-past" => 5,
+                _ => 2,
+            };
+            let at = TapeAt {
+                tape: TapeRef {
+                    uuid: UUID,
+                    incarnation: 1,
+                },
+                sequence: lease.log_reference().unwrap().0,
+                record_digest: [1; 32],
+            };
+            let geometry = scheme();
+            let parity = case.starts_with("parity").then_some((
+                if case.starts_with("parity-header") {
+                    BLOCK * 2
+                } else {
+                    BLOCK
+                },
+                &geometry,
+                if case == "parity-discard" || case == "parity-header-first" {
+                    3
+                } else {
+                    1
+                },
+            ));
+            match case {
+                "pending" | "fenced" | "floor" | "ended-noop-pending" | "ended-noop-floor"
+                | "bad-time-floor" => {
+                    lease
+                        .with_store(|core| {
+                            core.plr2bw_fault(if case == "bad-time-floor" {
+                                "floor"
+                            } else {
+                                case
+                            });
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                "missing" => std::fs::remove_file(authority.path()).unwrap(),
+                _ => {}
+            }
+            let before = plr2bw_bytes(dir.path());
+            if !publish {
+                let trial = lease.preflight_repair(
+                    session,
+                    time,
+                    eod,
+                    &at,
+                    (0, Sha256::digest([]).into()),
+                    parity,
+                );
+                assert_eq!(before, plr2bw_bytes(dir.path()), "preflight mutated {case}");
+                return trial.map_err(kind);
+            }
+            if let Some(time) = time {
+                lease
+                    .end_session(
+                        session,
+                        time,
+                        SessionEndReason::CrashRecovered,
+                        Some(12),
+                        [],
+                    )
+                    .map_err(kind)?;
+            } else {
+                lease.record_session_tail_eod(eod).map_err(kind)?;
+            }
+            if let Some((size, scheme, next)) = parity {
+                let publisher = lease.open_structural(size, scheme.clone()).map_err(|e| {
+                    let remanence_parity::JournalError::Codec(reason) = e else {
+                        panic!("{e:?}")
+                    };
+                    assert_eq!(reason, store::StoreError::Header.to_string());
+                    "header".to_string()
+                })?;
+                lease.retain_structural_publisher(publisher).map_err(kind)?;
+                let prior = plr2bw_bytes(dir.path());
+                lease
+                    .with_structural(|lease, slot| {
+                        lease.finish_structural_scope();
+                        slot.unwrap().discard_suffix(next)
+                    })
+                    .unwrap()
+                    .map_err(|e| {
+                        let remanence_parity::JournalError::Codec(reason) = e else {
+                            panic!("{e:?}")
+                        };
+                        reason
+                    })?;
+                assert_eq!(prior, plr2bw_bytes(dir.path()));
+            }
+            if matches!(
+                case,
+                "ended-at-c" | "ended-noop-pending" | "ended-noop-floor"
+            ) {
+                assert_eq!(before, plr2bw_bytes(dir.path()));
+            }
+            Ok(())
+        };
+        let check = run(false);
+        let actual = run(true);
+        assert_eq!(check, actual, "{case} preflight/publication agreement");
+        assert_eq!(
+            actual.is_ok(),
+            matches!(
+                case,
+                "open"
+                    | "ended"
+                    | "ended-empty"
+                    | "ended-at-c"
+                    | "ended-noop-pending"
+                    | "ended-noop-floor"
+                    | "parity"
+            ),
+            "{case}: {actual:?}"
+        );
+    }
+}
+
+#[test]
+fn plr2bw_b3_stage_invariants() {
+    for case in ["sequence", "offset", "prefix"] {
+        let run = |publish| {
+            let (dir, _, mut lease) = plr2bw_owner("open");
+            let before = plr2bw_bytes(dir.path());
+            let err = lease
+                .with_store(|core| Ok(core.plr2bw_stage_trial(case, publish)?))
+                .unwrap_err();
+            assert_eq!(before, plr2bw_bytes(dir.path()));
+            let crate::StateError::TapeLog(error) = err else {
+                panic!("{err:?}")
+            };
+            if case == "prefix" {
+                assert!(matches!(
+                    *error,
+                    store::StoreError::Codec(CodecError::Recovery(_))
+                ));
+            } else {
+                assert!(matches!(
+                    *error,
+                    store::StoreError::Refused("stale prepared group")
+                ));
+            }
+            error.to_string()
+        };
+        assert_eq!(run(false), run(true), "{case}");
+    }
+}
+
+#[test]
+fn plr2bw_b3_citation_timing_and_storage() {
+    use crate::{
+        authority::TapeAuthorityView,
+        library_log::{TapeAt, TapeRef},
+    };
+    use sha2::{Digest, Sha256};
+    let (dir, authority, mut lease) = plr2bw_owner("open");
+    let at = TapeAt {
+        tape: TapeRef {
+            uuid: UUID,
+            incarnation: 1,
+        },
+        sequence: 2,
+        record_digest: [1; 32],
+    };
+    let empty: [u8; 32] = Sha256::digest([]).into();
+    let before = plr2bw_bytes(dir.path());
+    for fact in [
+        "uuid",
+        "incarnation",
+        "sequence",
+        "count",
+        "digest",
+        "valid",
+    ] {
+        let mut at = at.clone();
+        let mut tail = (0, empty);
+        match fact {
+            "uuid" => at.tape.uuid = [6; 16],
+            "incarnation" => at.tape.incarnation += 1,
+            "sequence" => at.sequence += 1,
+            "count" => tail.0 = 1,
+            "digest" => tail.1 = [0; 32],
+            _ => {}
+        }
+        let result = lease.preflight_repair([9; 16], Some(PLR2BW_TIME.into()), 2, &at, tail, None);
+        assert_eq!(
+            result.is_ok(),
+            fact == "valid",
+            "planned {fact}: {result:?}"
+        );
+        assert_eq!(before, plr2bw_bytes(dir.path()));
+    }
+    // A real zero receipt cannot close a session, even after a valid trial.
+    assert!(lease
+        .end_session(
+            [9; 16],
+            PLR2BW_TIME.into(),
+            SessionEndReason::CrashRecovered,
+            Some(0),
+            []
+        )
+        .is_err());
+    assert_eq!(before, plr2bw_bytes(dir.path()));
+    lease
+        .end_session(
+            [9; 16],
+            PLR2BW_TIME.into(),
+            SessionEndReason::CrashRecovered,
+            Some(17),
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        lease
+            .freeze()
+            .unwrap()
+            .tape_summary()
+            .last_session_end
+            .as_ref()
+            .unwrap()
+            .crash_ack_audit_sequence,
+        Some(17)
+    );
+
+    // An injected unreadable file is an environmental failure, independent
+    // of the valid ended-at-C refinement above.
+    std::fs::remove_file(authority.path()).unwrap();
+    std::fs::create_dir(authority.path()).unwrap();
+    for err in [
+        lease
+            .preflight_repair([9; 16], None, 2, &at, (0, empty), None)
+            .unwrap_err(),
+        lease.record_session_tail_eod(2).unwrap_err(),
+    ] {
+        assert!(
+            matches!(err,crate::StateError::TapeLog(ref e) if matches!(**e,store::StoreError::Io(_))),
+            "{err:?}"
+        );
+    }
+}

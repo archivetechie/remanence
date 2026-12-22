@@ -1549,7 +1549,7 @@ fn plr2bw_a7_standalone_repair_stops_after_step_one() {
     assert_eq!(output.code, ExitCode::FAILURE, "{output:?}");
     assert!(
         output.out.contains(
-            "SupersedeRepairInterim: this development build stops the repair after step 1."
+            "SupersedeRepairInterim: this development build stops the repair after step 4."
         ),
         "{output:?}"
     );
@@ -1795,7 +1795,7 @@ fn plr2bw_fr1_original_held_statement() {
     assert_eq!(output.code, ExitCode::FAILURE, "{output:?}");
     assert!(
         output.out.contains(
-            "SupersedeRepairInterim: this development build stops the repair after step 1."
+            "SupersedeRepairInterim: this development build stops the repair after step 4."
         ),
         "{output:?}"
     );
