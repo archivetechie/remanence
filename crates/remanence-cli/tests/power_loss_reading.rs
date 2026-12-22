@@ -1277,7 +1277,11 @@ fn plr2a2b_assert_inspection(
         value["result"]["inspection"]["named_files"],
         serde_json::json!([])
     );
-    assert_eq!(value["result"]["inspection"].as_object().unwrap().len(), 15);
+    assert_eq!(value["result"]["inspection"].as_object().unwrap().len(), 16);
+    assert_eq!(
+        inspection.get("rerun"),
+        Some(&serde_json::Value::Bool(false))
+    );
     assert!(value["result"].get("inspection_error").is_none());
     let cfg = remanence_state::load_config(config(&f.root)).unwrap();
     let id = uuid::Uuid::parse_str(value["result"]["tape_uuid"].as_str().unwrap()).unwrap();
@@ -1886,4 +1890,225 @@ fn plr2bw_c2_shape_change_and_fresh_put() {
         .commands
         .iter()
         .any(|cmd| matches!(cmd[0], 0x0a | 0x8a)));
+}
+
+/// Plant a pre-acknowledgement interruption on the fixture's committed prefix.
+fn plr2br_whole_end(f: &Fixture, world: &SharedVirtualWorld) {
+    use remanence_chaos::model::Record;
+    use remanence_state::library_log::{self as lib, DiagnosticEntry as E, DiagnosticValue as V};
+    use sha2::{Digest, Sha256};
+    let c = f.fourth_start;
+    let digest = {
+        let mut w = world.lock().unwrap();
+        let tape = w.tapes.get_mut(TAPE).unwrap();
+        tape.records.truncate(c as usize);
+        tape.missing_eod_sense = None;
+        let [Record::Block(block), Record::Filemark] = &tape.records[c as usize - 2..] else {
+            panic!()
+        };
+        Sha256::new()
+            .chain_update(
+                Sha256::new()
+                    .chain_update([0])
+                    .chain_update(block)
+                    .finalize(),
+            )
+            .chain_update(Sha256::digest([1]))
+            .finalize()
+    };
+    let state = remanence_state::StateHandle::open_from_config_file(config(&f.root)).unwrap();
+    let tape = state.catalog().get_tape_by_voltag(TAPE).unwrap().unwrap();
+    let id = tape.tape_uuid.as_slice().try_into().unwrap();
+    let snapshot = remanence_state::tape_log::store::Store::open(
+        state.paths().journal_dir.join("tapes"),
+        id,
+        &state.paths().sqlite_path,
+    )
+    .unwrap()
+    .snapshot()
+    .unwrap();
+    let summary = snapshot.summary();
+    assert_eq!(summary.cursor.lba, c);
+    let session = summary.open_session.as_ref().unwrap().session_id;
+    let rt = state.library_runtime();
+    let identity = rt.tape_state(id).unwrap().tape;
+    rt.append(|a, v| {
+        a.fence_raised(
+            lib::FenceRaised {
+                kind: lib::FenceKind::Write,
+                scope: lib::FenceScope::Tape(identity),
+                cause: lib::FenceCause::AppendAdmissionRefused,
+                at: None,
+                evidence: None,
+                operation: None,
+                detail: lib::Bounded(vec![
+                    E("boundary_lba".into(), V::Unsigned(c)),
+                    E("boundary_partition".into(), V::Unsigned(0)),
+                    E("kind".into(), V::Text("repair".into())),
+                    E("session_id".into(), V::Bytes(lib::Blob(session.to_vec()))),
+                    E(
+                        "stretch_digest".into(),
+                        V::Bytes(lib::Blob(digest.to_vec())),
+                    ),
+                    E("stretch_first_position".into(), V::Unsigned(c - 2)),
+                    E("stretch_position_count".into(), V::Unsigned(2)),
+                ]),
+            },
+            lib::AuditActor::System,
+            lib::SourceLayer::Layer5,
+            v,
+        )
+    })
+    .unwrap();
+}
+
+#[test]
+fn plr2br_t8_standalone_reruns() {
+    // Capture the phase callback's real stderr in addition to the test IO buffers.
+    if std::env::var_os("PLR2BR_EOD_CHILD").is_none() {
+        let captured = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "plr2br_t8_standalone_reruns", "--nocapture"])
+            .env("PLR2BR_EOD_CHILD", "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8(captured.stderr).unwrap();
+        assert!(captured.status.success(), "{err}");
+        let eod = err.split_once("PLR2BR measured EOD").unwrap().1;
+        for claim in [
+            "was not measured",
+            "SPACE probed",
+            "Reload time",
+            "30-77 s",
+            "final SPACE",
+        ] {
+            assert!(!eod.contains(claim), "{eod}");
+        }
+        return;
+    }
+    let f = Fixture::new();
+    for whole in [false, true] {
+        let world = f.reset_measured(true);
+        let mut args = vec!["tape", "supersede-tail", "--acknowledge-tape", TAPE];
+        let phrase = ["--confirm-supersede", "SUPERSEDE PLR001L9"];
+        let state = ["--restored-state", "no"];
+        if whole {
+            plr2br_whole_end(&f, &world);
+        } else {
+            world
+                .lock()
+                .unwrap()
+                .drive_states
+                .get_mut(&BAY)
+                .unwrap()
+                .rewrite_fault = Some(remanence_chaos::model::RewriteFault::CutAfterBoth);
+            let mut first = args.clone();
+            first.extend(phrase);
+            first.extend(state);
+            let cut = command(&f.root, &world, &first);
+            assert_eq!(cut.code, ExitCode::FAILURE);
+            assert!(cut.out.contains("TornTailRepairFailed"), "{cut:?}");
+            assert_eq!(
+                cut.trace.commands.iter().filter(|c| c[0] == 0x10).count(),
+                1
+            );
+            args.extend(phrase);
+        }
+        eprintln!("PLR2BR measured EOD");
+        let decline = command(&f.root, &world, &args);
+        no_write(&decline);
+        let json = envelope(&decline);
+        assert_eq!(json["status"], "inspection_only", "{json}");
+        assert_eq!(json["result"]["inspection"]["rerun"], true);
+        assert_eq!(
+            json["result"].get("mark_measured"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        assert_eq!(
+            json["result"]["inspection"]["path"],
+            if whole { "whole_end" } else { "completion" }
+        );
+        let mut human = vec![
+            "rem",
+            "--allow-untrusted-state-volume",
+            "--device",
+            DEVICE,
+            "--allow-device",
+            SERIAL,
+        ];
+        human.extend(args);
+        for proceed in [false, true] {
+            if proceed {
+                human.extend(if whole { phrase } else { state });
+            }
+            let output = run(&f.root, &world, &human, Arc::new(Mutex::new(None)));
+            no_write(&output);
+            let out = &output.out;
+            assert_eq!(
+                out.matches("inspection only;").count(),
+                1,
+                "single preview {output:?}"
+            );
+            assert!(out.contains(if whole {
+                "This is a rerun of an interrupted repair. It will take the whole-end path."
+            } else {
+                "This is a rerun of an interrupted repair. It will take the completion path."
+            }));
+            assert!(out.contains("The READ measured end of data at the committed boundary."));
+            for stream in [out, &output.err] {
+                for claim in [
+                    "was not measured",
+                    "SPACE probed",
+                    "Reload time",
+                    "30-77 s",
+                    "final SPACE",
+                ] {
+                    assert!(!stream.contains(claim), "{stream}");
+                }
+            }
+            if proceed {
+                let success = if whole {
+                    "Tape tail superseded. Append is available."
+                } else {
+                    "Tape tail repaired. Append is available."
+                };
+                assert_eq!(
+                    out.matches(success).count(),
+                    1,
+                    "missing {success}: {output:?}"
+                );
+                assert_eq!(output.code, ExitCode::SUCCESS, "{output:?}");
+                assert!(!out.contains("discarded_object_ids"));
+            } else {
+                assert_eq!(output.code, ExitCode::FAILURE);
+                assert!(
+                    output.err.contains(if whole {
+                        "--confirm-supersede"
+                    } else {
+                        "--restored-state"
+                    }),
+                    "{output:?}"
+                );
+                assert_eq!(output.trace.commands, decline.trace.commands);
+                let reads = output
+                    .trace
+                    .commands
+                    .iter()
+                    .filter(|cmd| {
+                        cmd[0] == 0x92
+                            && u64::from_be_bytes(cmd[4..12].try_into().unwrap())
+                                == f.fourth_start - 2
+                    })
+                    .count();
+                assert_eq!(reads, 1, "decline must not start a second inspection");
+                assert!(!index(&f.root)
+                    .list_active_tape_io_fences()
+                    .unwrap()
+                    .is_empty());
+            }
+        }
+        assert!(index(&f.root)
+            .list_active_tape_io_fences()
+            .unwrap()
+            .is_empty());
+    }
 }

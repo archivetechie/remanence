@@ -2353,6 +2353,7 @@ message TornTailInspection {
   TornTailStretch stretch = 13;
   SupersedePath path = 14;
   SupersedeNativeReference native_reference = 15;
+  optional bool rerun = 16;
 }
 
 // Physical result of the inspection's bounded READ and mark probe.
@@ -2387,7 +2388,7 @@ enum TornTailCondition {
   TORN_TAIL_CONDITION_NOT_COVERED = 4;
 }
 
-// Inspection produces REPAIR; the other paths are reserved for later recovery.
+// A repair rerun can also report COMPLETION or WHOLE_END at end of data.
 enum SupersedePath {
   SUPERSEDE_PATH_UNSPECIFIED = 0;
   SUPERSEDE_PATH_REPAIR = 1;

@@ -21509,9 +21509,37 @@ pub(crate) fn plr2bw_assert_guard(
     assert!(ops.is_empty(), "{ops:?}");
 }
 
-/// Freeze the refusal independently of the planted fence kind.
-pub(crate) fn plr2bw_incomplete_refusal(_: u64, n: u64) -> String {
-    format!("TornTailRepairIncomplete: a repair of this tape was started (fence {n}) and did not complete; this build cannot resume it. The tape stays closed for writing and readable.")
+/// The partial A1 plant lacks the session and stretch evidence.
+pub(crate) fn plr2br_invalid_refusal(_: u64, n: u64) -> String {
+    format!("TornTailRepairFenceInvalid: active repair fence {n} has missing or invalid repair metadata (session_id); the tape stays closed for writing and readable.")
+}
+
+#[tokio::test]
+async fn plr2br_t1_daemon_failure_only() {
+    let f = Plr2bwDaemon::new(false, false).await;
+    let tape = [0xd2; 16];
+    let rt = f.state.library_runtime();
+    plr2bw_raise(&rt, tape, f.cursor, Some("repair-failure"), false);
+    let active = rt.active_tape_fences(tape);
+    let before = plr2a2a_daemon_recovery_tags(&f.state);
+    for confirm in [false, true] {
+        let start = f.world.lock().unwrap().command_log.len();
+        let reply = f
+            .call(plr2bw_request(tape, f.sequence, "PLR002L9", confirm))
+            .await;
+        assert!(f.world.lock().unwrap().command_log[start..]
+            .iter()
+            .all(|c| !matches!(c.opcode, 0x0a | 0x10 | 0x19)));
+        if confirm {
+            let error = reply.unwrap_err();
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+            assert_eq!(error.message(),"SupersedeInspectionOnly: torn-tail inspection cannot confirm a repair without its binding");
+        } else {
+            assert_eq!(reply.unwrap().inspection.unwrap().rerun, Some(false));
+        }
+        assert_eq!(rt.active_tape_fences(tape), active);
+        assert_eq!(plr2a2a_daemon_recovery_tags(&f.state), before);
+    }
 }
 
 pub(crate) fn plr2bw_damaged_refusal(c: u64, n: u64) -> String {
@@ -21545,9 +21573,8 @@ async fn plr2bw_daemon_guard(kind: &str, expected: fn(u64, u64) -> String) {
 
 #[tokio::test]
 async fn plr2bw_a1_daemon_incomplete() {
-    for kind in ["repair", "repair-failure"] {
-        plr2bw_daemon_guard(kind, plr2bw_incomplete_refusal).await;
-    }
+    let kind = "repair";
+    plr2bw_daemon_guard(kind, plr2br_invalid_refusal).await;
 }
 #[tokio::test]
 async fn plr2bw_a2_daemon_damaged() {

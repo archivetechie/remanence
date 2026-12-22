@@ -235,7 +235,11 @@ pub(crate) fn supersede_repair(
         .supersede_with_phases(request.clone(), forward())
         .map_err(legacy_status)?;
     if let Some(inspection) = preview.inspection {
-        if inspection.path == crate::pb::SupersedePath::Repair as i32 {
+        use crate::pb::SupersedePath;
+        if matches!(
+            inspection.path(),
+            SupersedePath::Repair | SupersedePath::Completion | SupersedePath::WholeEnd
+        ) {
             request.repair = confirm(
                 &preview.required_confirmation,
                 &preview.found,
@@ -261,7 +265,10 @@ pub(crate) fn supersede_repair(
     request.expected_found = preview.found;
     #[cfg(test)]
     PLR2BW_FR1_LAST_REQUEST.with(|last| *last.borrow_mut() = Some(request.clone()));
-    let repairing = request.repair.is_some();
+    let repairing = request
+        .repair
+        .as_ref()
+        .is_some_and(|r| r.path() != crate::pb::SupersedePath::WholeEnd);
     let reply = client
         .supersede_with_phases(request, forward())
         .map_err(legacy_status)?;

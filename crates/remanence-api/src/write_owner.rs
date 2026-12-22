@@ -188,4 +188,6 @@ pub(crate) use actor_runtime::spawn_mounted_actor;
 mod tail_recovery;
 pub(crate) use tail_recovery::supersede_mounted_tail;
 #[cfg(test)]
-pub(crate) use tail_recovery::{before_release, cut_after_ack, cut_after_recovery_effect};
+pub(crate) use tail_recovery::{
+    before_release, cut_after_ack, cut_after_recovery_effect, fault_before_preflight,
+};

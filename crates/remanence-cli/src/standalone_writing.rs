@@ -170,10 +170,12 @@ pub(super) fn dispatch(
             } => {
                 let mut inspection_error = None;
                 let mut preview_shape = None;
+                let mut preview_path = None;
                 let outcome = backend.supersede_tail_repair(acknowledge_tape, |expected, found, inspection| {
                         if let Some(inspection) = inspection {
                             use crate::torn_tail_inspection::{confirm_repair, inspection_json, render};
                             preview_shape = Some(inspection.shape());
+                            preview_path = Some(inspection.path());
                             let preview = render(&Uuid::from_bytes(uuid).to_string(), &inspection_json(inspection));
                             let answer = (|| {
                                 if cli.json {
@@ -208,7 +210,13 @@ pub(super) fn dispatch(
                     }, Some(Box::new(|line| { let _ = writeln!(std::io::stderr(), "{line}"); }))).map_err(err)?;
                 match outcome {
                     remanence_api::SupersedeTailOutcome::Superseded(discarded) => {
-                        Ok(json!({"discarded_object_ids": discarded}))
+                        let mut result = json!({"discarded_object_ids": discarded});
+                        if !cli.json
+                            && preview_path == Some(remanence_api::pb::SupersedePath::WholeEnd)
+                        {
+                            result["message"] = json!("Tape tail superseded. Append is available.");
+                        }
+                        Ok(result)
                     }
                     remanence_api::SupersedeTailOutcome::Repaired {
                         inspection,

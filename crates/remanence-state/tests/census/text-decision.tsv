@@ -128,7 +128,7 @@ crates/remanence-api/src/write_owner/tail_recovery.rs::refusal_kind::text-match	
 crates/remanence-api/src/write_owner/tail_recovery.rs::refuse_damaged_filemark::text-equality	1
 crates/remanence-api/src/write_owner/tail_recovery.rs::copy_condition::text-equality	1
 crates/remanence-api/src/write_owner/tail_recovery.rs::base_condition::text-match	2
-crates/remanence-api/src/write_owner/tail_recovery.rs::supersede_mounted_tail::text-equality	6
+crates/remanence-api/src/write_owner/tail_recovery.rs::supersede_mounted_tail::text-equality	7
 crates/remanence-api/src/write_owner/tail_recovery.rs::supersede_mounted_tail::text-matches	1
 crates/remanence-api/src/write_owner/terminal_finalize.rs::preflight_manual_finalize_cancellable::text-matches	1
 crates/remanence-api/src/write_owner/terminal_finalize.rs::validate_manual_finalize_intent::text-equality	1
@@ -267,7 +267,7 @@ crates/remanence-cli/src/standalone.rs::doctor_check_ready::text-equality	1
 crates/remanence-cli/src/standalone.rs::receipt::text-equality	2
 crates/remanence-cli/src/standalone.rs::render_doctor::text-equality	1
 crates/remanence-cli/src/standalone.rs::render_drives::text-strip_prefix	1
-crates/remanence-cli/src/standalone.rs::render_result::text-equality	1
+crates/remanence-cli/src/standalone.rs::render_result::text-matches	1
 crates/remanence-cli/src/standalone.rs::resolve_init_scheme::text-match	2
 crates/remanence-cli/src/standalone.rs::selected_in::text-equality	5
 crates/remanence-cli/src/standalone.rs::selected_in::text-match	6
@@ -286,7 +286,8 @@ crates/remanence-cli/src/torn_tail_inspection.rs::confirm_repair::text-match	2
 crates/remanence-cli/src/torn_tail_inspection.rs::confirm_repair::text-strip_prefix	2
 crates/remanence-cli/src/torn_tail_inspection.rs::inspection_json::text-trim_start_matches	3
 crates/remanence-cli/src/torn_tail_inspection.rs::render::text-equality	2
-crates/remanence-cli/src/torn_tail_inspection.rs::render::text-match	6
+crates/remanence-cli/src/torn_tail_inspection.rs::render::text-match	9
+crates/remanence-cli/src/torn_tail_inspection.rs::render::text-matches	1
 crates/remanence-daemon/src/entry.rs::parse_mem_available_bytes::text-starts_with	1
 crates/remanence-daemon/src/entry.rs::reconcile_spool_orphans::text-strip_prefix	1
 crates/remanence-daemon/src/entry.rs::reconcile_spool_orphans::text-strip_suffix	1

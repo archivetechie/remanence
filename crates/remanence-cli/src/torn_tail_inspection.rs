@@ -78,27 +78,37 @@ pub(crate) fn confirm_repair(
         if phrase.is_empty() {
             return Err(format!("supply --confirm-supersede {expected:?}"));
         }
-        let answer = match restored {
-            None if interactive => prompt(
-                input,
-                err,
-                "Was the state restored from an older copy? (no/yes)",
-            )?,
-            other => other.unwrap_or_default().to_owned(),
-        };
-        let restored_state = match answer.as_str() {
-            "no" => pb::RestoredStateAnswer::NotRestored,
-            "yes" => pb::RestoredStateAnswer::Restored,
-            _ => return Err("supply --restored-state no or yes".into()),
+        let whole = inspection.path() == pb::SupersedePath::WholeEnd;
+        let restored_state = if whole {
+            pb::RestoredStateAnswer::Unspecified
+        } else {
+            let answer = match restored {
+                None if interactive => prompt(
+                    input,
+                    err,
+                    "Was the state restored from an older copy? (no/yes)",
+                )?,
+                other => other.unwrap_or_default().to_owned(),
+            };
+            match answer.as_str() {
+                "no" => pb::RestoredStateAnswer::NotRestored,
+                "yes" => pb::RestoredStateAnswer::Restored,
+                _ => return Err("supply --restored-state no or yes".into()),
+            }
         };
         if phrase != expected {
             return Err(format!(
                 "--confirm-supersede must match {expected:?} exactly"
             ));
         }
-        let mut originals_held = originals.to_vec();
+        let mut originals_held = if whole { vec![] } else { originals.to_vec() };
         let mut missing = Vec::new();
-        for file in inspection.stretch.iter().flat_map(|s| &s.files) {
+        for file in inspection
+            .stretch
+            .iter()
+            .filter(|_| !whole)
+            .flat_map(|s| &s.files)
+        {
             if file.condition() != pb::TornTailCondition::StatementNeeded {
                 continue;
             }
@@ -149,7 +159,11 @@ pub(crate) fn confirm_repair(
             restored_state: restored_state as i32,
             originals_held,
             path: inspection.path,
-            shape: inspection.shape,
+            shape: if whole {
+                pb::TornTailShape::Unspecified as i32
+            } else {
+                inspection.shape
+            },
         })
     };
     collect().map_err(|why| format!("inspection only: nothing was written; {why}"))
@@ -167,6 +181,7 @@ pub(crate) fn inspection_json(inspection: &pb::TornTailInspection) -> Value {
                 "cursor_lba": binding.cursor_lba,
             })),
         })),
+        "rerun": inspection.rerun,
         "site": inspection.site,
         "cursor_partition": inspection.cursor_partition,
         "cursor_lba": inspection.cursor_lba,
@@ -340,11 +355,31 @@ pub(crate) fn render(tape: &str, inspection: &Value) -> String {
     } else {
         false
     };
-    out.push_str(if measured {
-        "One SPACE probed for the closing filemark and crossed none.\n"
-    } else {
-        "Whether a filemark or end-of-data mark follows the boundary was not measured.\n"
-    });
+    if inspection["rerun"] == true {
+        let route = match text("path") {
+            "repair" => "repair from step 5",
+            "completion" => "completion",
+            "whole_end" => "whole-end",
+            _ => "unknown",
+        };
+        writeln!(
+            out,
+            "This is a rerun of an interrupted repair. It will take the {route} path."
+        )
+        .unwrap();
+    }
+    out.push_str(
+        if bounded
+            && matches!(text("path"), "completion" | "whole_end")
+            && inspection["rerun"] == true
+        {
+            "The READ measured end of data at the committed boundary.\n"
+        } else if measured {
+            "One SPACE probed for the closing filemark and crossed none.\n"
+        } else {
+            "Whether a filemark or end-of-data mark follows the boundary was not measured.\n"
+        },
+    );
     if text("path") == "repair" {
         writeln!(out, "C is the committed boundary at block {}. The repair will record the end of data again after the filemark at C−1, discarding everything after C.",inspection["cursor_lba"]).unwrap();
         writeln!(
@@ -387,6 +422,7 @@ mod tests {
     #[test]
     fn plr2bw_fr1_confirm_repair_interactivity() {
         let inspection = pb::TornTailInspection {
+            rerun: Some(false),
             native_reference: Some(pb::SupersedeNativeReference {
                 sequence: Some(7),
                 record_digest: Some(vec![3; 32]),

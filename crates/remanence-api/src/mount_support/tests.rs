@@ -6233,7 +6233,7 @@ fn plr2i_s3_exact_catalogue_identity() {
 }
 
 use crate::write_owner::tests::{
-    plr2bw_assert_guard, plr2bw_damaged_refusal, plr2bw_incomplete_refusal, plr2bw_raise,
+    plr2br_invalid_refusal, plr2bw_assert_guard, plr2bw_damaged_refusal, plr2bw_raise,
     plr2bw_request,
 };
 
@@ -6345,9 +6345,8 @@ fn plr2bw_mounted_guard(kind: &str, expected: fn(u64, u64) -> String) {
 
 #[test]
 fn plr2bw_a1_mounted_incomplete() {
-    for kind in ["repair", "repair-failure"] {
-        plr2bw_mounted_guard(kind, plr2bw_incomplete_refusal);
-    }
+    let kind = "repair";
+    plr2bw_mounted_guard(kind, plr2br_invalid_refusal);
 }
 #[test]
 fn plr2bw_a2_mounted_damaged() {
@@ -8406,23 +8405,38 @@ async fn plr2bw_failed_proof(daemon: bool, case: &'static str) {
     let status = result.unwrap_err();
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);
     let text = status.message();
+    let position = c - if case == "mark" { 1 } else { 2 };
+    let expected_answer = match case {
+        "end" => format!("READ at LBA {c} answered 03/11/00"),
+        "space" => "SPACE to end of data answered host timeout".into(),
+        "partition" => format!("SPACE returned 1:{c}, expected 0:{c}"),
+        "position" => format!("SPACE returned 0:{}, expected 0:{c}", c ^ 1),
+        "timeout" => "WRITE FILEMARKS answered host timeout".into(),
+        "aux" => concat!(
+            "WRITE FILEMARKS answered auxiliary READ POSITION failed ",
+            "(transport error (completion unknown): SG_IO transport error: ",
+            "status=0x00 host_status=0x0003 driver_status=0x0000 info=0x00000001)"
+        )
+        .into(),
+        _ => format!("READ at LBA {position} answered a different block of {BLOCK} bytes"),
+    };
+    assert_eq!(answer, expected_answer);
     assert!(
         text.starts_with(&format!("TornTailRepairFailed: {failure}. {answer}.")),
         "{text}"
     );
     assert!(text.ends_with(
-        "The tape stays closed for writing and readable. This build cannot resume the repair."
+        "The tape stays closed for writing and readable. run supersede-tail again to resume or inspect the repair."
     ));
-    if diff {
+    let differences = if diff {
         assert!(matches!(stages.last(), Some(RepairStage::Diagnostic)));
-        let position = c - if case == "mark" { 1 } else { 2 };
         assert_eq!(plr2bw_text(raised, "positions"), position.to_string());
         assert_eq!(plr2bw_text(raised, "files"), format!("object {}", f.id));
         let assessment = match case {
             "copy" => "copy recorded on COPY",
             "removed" => "no copy stands now",
             "mark" => "no data file",
-            "failed" => "condition unknown (",
+            "failed" => "condition unknown (index prepare native object copy query: no such table: object_instances)",
             "unsettled" => "condition unknown (unsettled catalogue or pending library record)",
             _ => "original held (statement)",
         };
@@ -8436,7 +8450,14 @@ async fn plr2bw_failed_proof(daemon: bool, case: &'static str) {
         if case == "failed" {
             assert!(text.contains("object_instances"), "{text}");
         }
-    }
+        format!(
+            " LBA {position}, object {}, a different block of {BLOCK} bytes, {assessment}.",
+            f.id
+        )
+    } else {
+        String::new()
+    };
+    assert_eq!(text, format!("TornTailRepairFailed: {failure}. {expected_answer}.{differences} The tape stays closed for writing and readable. run supersede-tail again to resume or inspect the repair."));
     if case == "changed" {
         // Keep this very mount and issue another complete confirmation.
         let prior = f.tags();
@@ -8448,7 +8469,9 @@ async fn plr2bw_failed_proof(daemon: bool, case: &'static str) {
             .iter()
             .map(|c| c[0])
             .collect::<Vec<_>>();
-        plr2bw_assert_guard(reply, &plr2bw_incomplete_refusal(c, active[0].0), &ops);
+        plr2br_error(reply, &plr2br_changed(active[0].0));
+        assert!(ops.iter().all(|op| !matches!(op, 0x0a | 0x10 | 0x19)));
+        plr2br_rules(&f, &[0x92, 0x34, 8, 8]);
         assert_eq!(f.rt.active_tape_fences(UUID), active);
         assert_eq!(f.tags(), prior);
     }
@@ -8786,7 +8809,7 @@ fn plr2bw_readings(stages: &[RepairStage], expected: usize) -> Vec<RepairReading
 
 fn plr2bw_changed(error: &tonic::Status, details: &str) {
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-    assert_eq!(error.message(),format!("TornTailConditionChanged: {details}. Nothing was written. The tape stays closed for writing and readable. This build cannot resume the repair."));
+    assert_eq!(error.message(),format!("TornTailConditionChanged: {details}. Nothing was written. The tape stays closed for writing and readable. Run supersede-tail again to resume or inspect the repair."));
 }
 
 async fn plr2bw_copy_change(daemon: bool, case: &'static str) {
@@ -9333,6 +9356,11 @@ async fn plr2bw_3fr1_unconfirmed_raise(daemon: bool, mark: bool) {
         .find(|(_, r)| plr2bw_text(r, "kind") == "repair-failure")
         .expect("F must have committed before projection failed");
     let answer = plr2bw_text(failed, "answer");
+    let position = c - if mark { 1 } else { 2 };
+    assert_eq!(
+        answer,
+        format!("READ at LBA {position} answered a different block of {BLOCK} bytes")
+    );
     assert_eq!(active.len(), 2);
     let status = result.unwrap_err();
     let code = status.code();
@@ -9366,13 +9394,12 @@ async fn plr2bw_3fr1_unconfirmed_raise(daemon: bool, mark: bool) {
         message.contains("FR1 failure fence projection"),
         "{message}"
     );
-    let position = c - if mark { 1 } else { 2 };
     let condition = if mark {
         "no data file"
     } else {
         "condition unknown (repair-failure fence not confirmed)"
     };
-    let ending = format!(" LBA {position}, object {id}, a different block of {BLOCK} bytes, {condition}. The tape stays closed for writing and readable. This build cannot resume the repair.");
+    let ending = format!(" LBA {position}, object {id}, a different block of {BLOCK} bytes, {condition}. The tape stays closed for writing and readable. run supersede-tail again to resume or inspect the repair.");
     let main = format!("TornTailRepairFailed: {answer}. Cannot confirm durable repair-failure fence ({cause}).{ending}");
     let expected = if daemon {
         main
@@ -9621,4 +9648,1026 @@ async fn plr2bw_3fr2_label_pending_mounted() {
 #[tokio::test]
 async fn plr2bw_3fr2_label_pending_daemon() {
     plr2bw_3fr2_label_pending(true).await;
+}
+
+/// Plant P-6 from independent model bytes. A blank barcode contributes no key.
+fn plr2br_plant(rt: &RepairRuntime, world: &SharedVirtualWorld, c: u64, case: &str) -> u64 {
+    use recovery_log::{Blob, DiagnosticEntry as E, DiagnosticValue as V};
+    use sha2::{Digest, Sha256};
+    let digest = {
+        let w = world.lock().unwrap();
+        let [Record::Block(block), Record::Filemark] =
+            &w.tapes["HAND"].records[c as usize - 2..c as usize]
+        else {
+            panic!("model stretch")
+        };
+        Sha256::new()
+            .chain_update(
+                Sha256::new()
+                    .chain_update([0])
+                    .chain_update(block)
+                    .finalize(),
+            )
+            .chain_update(Sha256::digest([1]))
+            .finalize()
+    };
+    let mut detail = crate::append_admission::tape_fence_detail(Some("   "), None);
+    assert!(detail.0.is_empty());
+    detail.0.extend([
+        E(
+            "boundary_lba".into(),
+            V::Unsigned(c + u64::from(case == "lba")),
+        ),
+        E(
+            "boundary_partition".into(),
+            V::Unsigned(u64::from(case == "partition")),
+        ),
+        E("kind".into(), V::Text("repair".into())),
+        E(
+            "session_id".into(),
+            V::Bytes(Blob(vec![if case == "session" { 0xc8 } else { 0xc7 }; 16])),
+        ),
+        E("stretch_digest".into(), V::Bytes(Blob(digest.to_vec()))),
+        E(
+            "stretch_first_position".into(),
+            V::Unsigned(c - 2 + u64::from(case == "first")),
+        ),
+        E(
+            "stretch_position_count".into(),
+            V::Unsigned(2 + u64::from(case == "count")),
+        ),
+    ]);
+    if case == "missing" {
+        detail.0.remove(4);
+    }
+    if case == "type" {
+        detail.0[4].1 = V::Unsigned(32);
+    }
+    if case == "width" {
+        detail.0[4].1 = V::Bytes(Blob(vec![0; 31]));
+    }
+    crate::append_admission::raise_append_fence(
+        rt,
+        rt.tape_state(UUID).unwrap().tape,
+        AuditActor::System,
+        None,
+        rt.current_native_reference(UUID).unwrap(),
+        detail,
+    )
+    .unwrap()
+    .sequence
+}
+
+fn plr2br_error(reply: Result<crate::pb::SupersedeTailResponse, tonic::Status>, expected: &str) {
+    let error = reply.expect_err("recovery must refuse");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(error.message(), expected);
+}
+
+fn plr2br_changed(n: u64) -> String {
+    format!("TornTailStretchChanged: the stretch differs from the copy taken before the write (fence {n}); the tape stays closed for writing and readable.")
+}
+
+/// Exclude preparation's identity LOCATE and retain every command from F.
+fn plr2br_rules(f: &RepairRoute, expected: &[u8]) {
+    let log = f.commands.lock().unwrap().clone();
+    let starts = log
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c[0] == 0x92 && plr2i_located(c) == f.c - 2)
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        starts.len(),
+        1,
+        "expected one rule-0 LOCATE and no rule-4 pass"
+    );
+    assert_eq!(
+        log[starts[0]..].iter().map(|c| c[0]).collect::<Vec<_>>(),
+        expected
+    );
+}
+
+fn plr2br_no_write(f: &RepairRoute) {
+    assert!(f
+        .commands
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|c| !matches!(c[0], 0x0a | 0x10 | 0x19)));
+}
+
+#[tokio::test]
+async fn plr2br_t1_recognition() {
+    for daemon in [false, true] {
+        for case in [
+            "session",
+            "lba",
+            "partition",
+            "multiple",
+            "missing",
+            "type",
+            "width",
+            "matching",
+            "failure",
+        ] {
+            let f = RepairRoute::new(plr2a2a_fixture("open"), daemon);
+            let n = if case == "failure" {
+                0
+            } else {
+                plr2br_plant(&f.rt, &f.world, f.c, case)
+            };
+            let second = if case == "multiple" {
+                plr2br_plant(&f.rt, &f.world, f.c, "matching")
+            } else {
+                plr2bw_raise(&f.rt, UUID, f.c, Some("repair-failure"), false)
+            };
+            let before = f.tags();
+            let active = f.rt.active_tape_fences(UUID);
+            for confirm in [false, true] {
+                let reply = f.call(plr2bw_request(UUID, f.seq, "HAND", confirm)).await;
+                let ops = f
+                    .commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|c| c[0])
+                    .collect::<Vec<_>>();
+                match case {
+                    "multiple" => plr2bw_assert_guard(
+                        reply,
+                        &format!("TornTailMultipleRepairFences: 2 active repair fences stand on this tape ([{n}, {second}]); supersede-tail cannot resume; the tape stays closed for writing and readable."),
+                        &ops,
+                    ),
+                    "missing" | "type" | "width" => plr2bw_assert_guard(
+                        reply,
+                        &format!("TornTailRepairFenceInvalid: active repair fence {n} has missing or invalid repair metadata (stretch_digest); the tape stays closed for writing and readable."),
+                        &ops,
+                    ),
+                    "matching" | "failure" if !confirm => {
+                        let i = reply.unwrap().inspection.unwrap();
+                        assert_eq!(i.rerun, Some(case == "matching"));
+                        assert_eq!(i.path, crate::pb::SupersedePath::Repair as i32);
+                    }
+                    "matching" | "failure" => plr2br_error(
+                        reply,
+                        "SupersedeInspectionOnly: torn-tail inspection cannot confirm a repair without its binding",
+                    ),
+                    _ => {
+                        plr2br_error(reply, &format!(
+                            "TornTailRepairMismatch: active repair fence {n} stands for another session or boundary (the tape's records moved after the repair began); the tape stays closed for writing and readable."
+                        ));
+                        let commands = f.commands.lock().unwrap();
+                        let preparation = if daemon { 1 } else { 2 };
+                        let locations=commands.iter().filter(|c| c[0] == 0x92).map(|c| plr2i_located(c)).collect::<Vec<_>>();
+                        assert_eq!(locations,vec![0;preparation]);
+                        assert!(!ops.contains(&0x11));
+                        assert_eq!(ops.iter().filter(|&&c| c == 8).count(),preparation,"{ops:?}");
+                    }
+                }
+                plr2br_no_write(&f);
+                assert_eq!(f.tags(), before);
+                assert_eq!(f.rt.active_tape_fences(UUID), active);
+                f.assert_readable(active.len());
+            }
+            f.finish();
+        }
+    }
+}
+
+#[tokio::test]
+async fn plr2br_t2_stretch() {
+    for daemon in [false, true] {
+        for (eod, ack) in [(false, false), (false, true), (true, false), (true, true)] {
+            for case in ["flip", "first", "count", "damage"] {
+                let fixture = plr2a2a_fixture(if eod { "empty" } else { "open" });
+                if eod {
+                    plr2i_whole_end(&fixture);
+                }
+                if ack {
+                    plr2i_ack(&fixture);
+                }
+                let f = RepairRoute::new(fixture, daemon);
+                let n = plr2br_plant(&f.rt, &f.world, f.c, case);
+                let pos = f.c as usize - 2;
+                let expected = if case == "damage" {
+                    f.world
+                        .lock()
+                        .unwrap()
+                        .tapes
+                        .get_mut("HAND")
+                        .unwrap()
+                        .unreadable_records
+                        .insert(pos);
+                    format!("TornTailDamagedStretch: the saved block at LBA {pos} did not read (03/11/00); nothing was written. Copy the tape's files elsewhere, then retire it with rem tape retire (which refuses while parity closeout is due). If supersede-tail already ran on this cartridge since it was loaded, reload it and run supersede-tail again.")
+                } else {
+                    if case == "flip" {
+                        let mut w = f.world.lock().unwrap();
+                        let Record::Block(block) =
+                            &mut w.tapes.get_mut("HAND").unwrap().records[pos]
+                        else {
+                            panic!()
+                        };
+                        block[0] ^= 1;
+                    }
+                    plr2br_changed(n)
+                };
+                let active = f.rt.active_tape_fences(UUID);
+                let before = f.tags();
+                for confirm in [false, true] {
+                    plr2br_error(
+                        f.call(plr2bw_request(UUID, f.seq, "HAND", confirm)).await,
+                        &expected,
+                    );
+                    plr2br_rules(
+                        &f,
+                        if case == "damage" {
+                            &[0x92, 0x34, 8]
+                        } else {
+                            &[0x92, 0x34, 8, 8]
+                        },
+                    );
+                    plr2br_no_write(&f);
+                    f.assert_readable(1);
+                    assert_eq!(f.tags(), before);
+                    assert_eq!(f.rt.active_tape_fences(UUID), active);
+                }
+                f.finish();
+            }
+        }
+    }
+}
+
+use crate::pb::SupersedePath as RerunPath;
+
+/// Open-session reruns with real typed acknowledgements where requested.
+fn plr2br_route(daemon: bool, path: RerunPath, ack: bool) -> RepairRoute {
+    let fixture = plr2a2a_fixture(if path == RerunPath::Repair {
+        "open"
+    } else {
+        "empty"
+    });
+    if path != RerunPath::Repair {
+        plr2i_whole_end(&fixture);
+    }
+    plr2br_plant(
+        &fixture.state.library_runtime(),
+        &fixture.world,
+        fixture.cursor,
+        "matching",
+    );
+    if ack {
+        plr2i_ack(&fixture);
+    }
+    RepairRoute::new(fixture, daemon)
+}
+
+fn plr2br_native(f: &RepairRoute) -> std::path::PathBuf {
+    f.paths
+        .journal_dir
+        .join("tapes")
+        .join(format!("{}.remtape", uuid::Uuid::from_bytes(UUID).simple()))
+}
+
+async fn plr2br_preflight(path: RerunPath) {
+    for daemon in [false, true] {
+        let f = plr2br_route(daemon, path, true);
+        let req = f.preview(true).await;
+        assert_eq!(req.repair.as_ref().unwrap().path, path as i32);
+        let before = f.tags();
+        let active = f.rt.active_tape_fences(UUID);
+        let native = plr2br_native(&f);
+        let bytes = std::fs::read(&native).unwrap();
+        crate::write_owner::fault_before_preflight(f.rt.manifest().library_uuid(), native.clone());
+        let reply = f.call(req).await;
+        let ops = f
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c[0])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ops.iter().filter(|&&c| matches!(c, 0x1b | 0x10)).count(),
+            0,
+            "unexpected reload/write {ops:?}"
+        );
+        plr2br_rules(
+            &f,
+            if path == RerunPath::Repair {
+                &[0x92, 0x34, 8, 8, 8, 0x11]
+            } else {
+                &[0x92, 0x34, 8, 8, 8]
+            },
+        );
+        plr2br_no_write(&f);
+        assert_eq!(std::fs::read(native).unwrap(), bytes);
+        plr2br_error(reply,"repair publication preflight: tape-log operation refused: active log disappeared under exclusive lease");
+        assert_eq!(f.tags(), before);
+        assert_eq!(f.rt.active_tape_fences(UUID), active);
+        f.finish();
+    }
+}
+
+#[tokio::test]
+async fn plr2br_t3_repair_preflight() {
+    plr2br_preflight(RerunPath::Repair).await;
+}
+#[tokio::test]
+async fn plr2br_t3_completion_preflight() {
+    plr2br_preflight(RerunPath::Completion).await;
+}
+
+fn plr2br_snapshot(f: &RepairRoute) -> remanence_state::tape_log::authority::AuthoritySnapshot {
+    use remanence_state::authority::TapeAuthorityView;
+    remanence_state::TapeAuthority::open(
+        f.paths.journal_dir.join("tapes"),
+        UUID,
+        &f.paths.sqlite_path,
+    )
+    .unwrap()
+    .freeze()
+    .unwrap()
+}
+
+fn plr2br_ack(f: &RepairRoute) -> Option<recovery_log::SupersedeTail> {
+    f.rt.supersede_for_session(f.rt.tape_state(UUID).unwrap().tape, [0xc7; 16])
+        .unwrap()
+}
+
+fn plr2br_propose(f: &RepairRoute, body: recovery_log::SupersedeTail) -> u64 {
+    let receipt =
+        f.rt.append(|a, v| a.supersede_tail(body, AuditActor::System, SourceLayer::Layer5, v))
+            .unwrap();
+    assert!(receipt.synced);
+    assert_ne!(receipt.sequence, 0);
+    receipt.sequence
+}
+
+#[tokio::test]
+async fn plr2br_t4_receipts() {
+    use recovery_log::Tag;
+    use sha2::{Digest, Sha256};
+    for daemon in [false, true] {
+        for (completion, duplicate) in [(false, true), (false, false), (true, true)] {
+            let mut fixture = plr2a2a_fixture(if completion { "empty" } else { "open" });
+            plr2br_plant(
+                &fixture.state.library_runtime(),
+                &fixture.world,
+                fixture.cursor,
+                "matching",
+            );
+            let original = duplicate.then(|| plr2i_ack(&fixture));
+            if completion {
+                plr2i_whole_end(&fixture);
+                let paths = fixture.state.paths().clone();
+                let config = fixture.state.config().clone();
+                drop(fixture.state);
+                fixture.state = StateHandle::open_with_config(paths, config).unwrap();
+            }
+            let f = RepairRoute::new(fixture, daemon);
+            let mut expected = f.tags();
+            if let Some(seq) = original {
+                let body = plr2br_ack(&f).unwrap();
+                assert_eq!(body.preview_digest, Some(Sha256::digest([]).into()));
+                assert_eq!(body.tail_file_count, 0);
+                assert_eq!(plr2br_propose(&f, body), seq);
+                assert_eq!(f.tags(), expected);
+            }
+            let req = f.preview(true).await;
+            let response = f.call(req.clone()).await.unwrap();
+            assert!(response.completed && response.found.is_empty());
+            let i = response.inspection.as_ref().unwrap();
+            assert_eq!(i.rerun, Some(true));
+            if completion {
+                assert_eq!(i.path(), RerunPath::Completion);
+                plr2br_no_write(&f);
+                let ops = f
+                    .commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|c| c[0])
+                    .collect::<Vec<_>>();
+                assert!(!ops.contains(&0x1b));
+                assert!(ops.ends_with(&[1, 0x92, 0x34, 8, 8, 1, 0x92, 0x34, 8, 8, 0x11, 0x34]));
+            } else {
+                plr2bw_repaired(&response, &req, crate::pb::TornTailShape::TornFile);
+                plr2bw_completed_commands(&f.commands.lock().unwrap(), f.c);
+            }
+            if !duplicate {
+                expected.push(Tag::SupersedeTail);
+            }
+            expected.push(Tag::FenceReleased);
+            assert_eq!(f.tags(), expected);
+            let sequences = plr2bw_receipts(&f.paths, f.rt.manifest().library_uuid())
+                .into_iter()
+                .filter_map(|(tag, n)| (tag == Tag::SupersedeTail).then_some(n))
+                .collect::<Vec<_>>();
+            assert_eq!(sequences.len(), 1);
+            let seq = sequences[0];
+            assert_eq!(original.unwrap_or(seq), seq);
+            let snapshot = plr2br_snapshot(&f);
+            assert_eq!(snapshot.tape_summary().last_closed_sequence, f.seq + 1);
+            assert_eq!(
+                snapshot
+                    .tape_summary()
+                    .last_session_end
+                    .as_ref()
+                    .unwrap()
+                    .crash_ack_audit_sequence,
+                Some(seq)
+            );
+            assert!(f.rt.active_tape_fences(UUID).is_empty());
+            f.finish();
+        }
+    }
+}
+
+/// Compare all EOD wire fields to the native frame, model READ and catalogue.
+async fn plr2br_preview(f: &RepairRoute, path: RerunPath) -> crate::pb::SupersedeTailRequest {
+    use crate::pb;
+    let before = f.tags();
+    let preview = f
+        .call(plr2bw_request(UUID, f.seq, "HAND", false))
+        .await
+        .unwrap();
+    assert_eq!(f.tags(), before);
+    plr2br_no_write(f);
+    assert_eq!(preview.required_confirmation, "SUPERSEDE HAND");
+    assert!(!preview.completed && preview.found.is_empty());
+    assert_eq!(preview.tape_log_sequence, f.seq);
+    let i = preview.inspection.as_ref().unwrap();
+    assert_eq!(i.path(), path);
+    assert_eq!(i.rerun, Some(true));
+    if path != RerunPath::Repair {
+        let at = f.rt.native_reference(&plr2br_snapshot(f)).unwrap();
+        assert_eq!(
+            i,
+            &pb::TornTailInspection {
+                site: "inspection".into(),
+                cursor_partition: 0,
+                cursor_lba: f.c,
+                file_start_lba: f.c,
+                failing_lba: f.c,
+                blocks_read: 0,
+                read_sense: "08/00/05".into(),
+                accounted_bytes: Some(0),
+                host_bytes: Some(0),
+                head: "unknown".into(),
+                named_files: vec![],
+                shape: 0,
+                path: path as i32,
+                rerun: Some(true),
+                stretch: Some(pb::TornTailStretch {
+                    first_position: Some(f.c - 2),
+                    position_count: Some(2),
+                    files: vec![pb::TornTailStretchFile {
+                        name: format!("object {}", f.id),
+                        condition: pb::TornTailCondition::StatementNeeded as i32,
+                        copy_tape: None,
+                        copy_verified_at: None
+                    }]
+                }),
+                native_reference: Some(pb::SupersedeNativeReference {
+                    sequence: Some(f.seq),
+                    record_digest: Some(at.record_digest.to_vec()),
+                    binding: Some(pb::supersede_native_reference::SupersedePreviewBinding {
+                        session_id: Some(vec![0xc7; 16]),
+                        cursor_partition: Some(0),
+                        cursor_lba: Some(f.c)
+                    })
+                })
+            }
+        );
+    }
+    let mut req = plr2bw_echo(UUID, &preview, vec![f.id.clone()]);
+    if path == RerunPath::WholeEnd {
+        plr2br_admissions(f, 1);
+        let binding = req.repair.as_mut().unwrap();
+        binding.restored_state = 0;
+        binding.originals_held.clear();
+    }
+    req
+}
+
+/// Admission proves C on entry and restores C before returning.
+fn plr2br_admissions(f: &RepairRoute, proofs: usize) {
+    let count = f
+        .commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|cmd| cmd[0] == 0x92 && plr2i_located(cmd) == f.c - 1)
+        .count();
+    assert_eq!(count, 2 * proofs);
+}
+
+async fn plr2br_refuse(f: &RepairRoute, req: crate::pb::SupersedeTailRequest, expected: &str) {
+    let before = f.tags();
+    let active = f.rt.active_tape_fences(UUID);
+    let native = std::fs::read(plr2br_native(f)).unwrap();
+    plr2br_error(f.call(req).await, expected);
+    plr2br_no_write(f);
+    assert_eq!(f.tags(), before);
+    assert_eq!(f.rt.active_tape_fences(UUID), active);
+    assert_eq!(std::fs::read(plr2br_native(f)).unwrap(), native);
+}
+
+#[tokio::test]
+async fn plr2br_t5_binding() {
+    use sha2::{Digest, Sha256};
+    use RerunPath::{Completion, Repair, WholeEnd};
+    for daemon in [false, true] {
+        for (from, to) in [
+            (Repair, Completion),
+            (Completion, Repair),
+            (Repair, WholeEnd),
+            (WholeEnd, Repair),
+            (WholeEnd, Completion),
+            (Completion, WholeEnd),
+        ] {
+            let synthetic = (from, to) == (Completion, WholeEnd);
+            let start = if synthetic { WholeEnd } else { from };
+            let f = plr2br_route(daemon, start, start == Completion);
+            let mut req = plr2br_preview(&f, start).await;
+            if synthetic {
+                req.repair.as_mut().unwrap().path = Completion as i32;
+            } else {
+                {
+                    let mut w = f.world.lock().unwrap();
+                    let tape = w.tapes.get_mut("HAND").unwrap();
+                    tape.records.truncate(f.c as usize);
+                    tape.missing_eod_sense = (to == Repair).then_some((3, 0x14, 0));
+                }
+                if to == Completion {
+                    plr2br_propose(
+                        &f,
+                        recovery_log::SupersedeTail {
+                            at: f.rt.native_reference(&plr2br_snapshot(&f)).unwrap(),
+                            session_id: Some([0xc7; 16]),
+                            operation: None,
+                            preview_digest: Some(Sha256::digest([]).into()),
+                            tail_file_count: 0,
+                        },
+                    );
+                }
+            }
+            let name = |p: RerunPath| p.as_str_name().trim_start_matches("SUPERSEDE_PATH_");
+            plr2br_refuse(&f,req,&format!("TailPreviewPathChanged: the preview's path was {}, this call's is {}. Preview supersede-tail again.",name(from),name(to))).await;
+            f.finish();
+        }
+        for path in [Repair, Completion, WholeEnd] {
+            let f = plr2br_route(daemon, path, path == Completion);
+            let mut req = plr2br_preview(&f, path).await;
+            let mut stale = req.clone();
+            stale
+                .repair
+                .as_mut()
+                .unwrap()
+                .preview_reference
+                .as_mut()
+                .unwrap()
+                .record_digest = Some(vec![]);
+            plr2br_refuse(&f,stale,"TailPreviewStale: missing, malformed or changed record digest. Preview supersede-tail again.").await;
+            let mut absent = req.clone();
+            absent.repair = None;
+            plr2br_refuse(&f,absent,"SupersedeInspectionOnly: torn-tail inspection cannot confirm a repair without its binding").await;
+            if path == Completion {
+                req.repair.as_mut().unwrap().restored_state = 0;
+                plr2br_refuse(&f,req,"SupersedeRestoredStateRequired: say whether this state was restored from an older copy with --restored-state no or yes.").await;
+            } else if path == Repair {
+                f.world
+                    .lock()
+                    .unwrap()
+                    .tapes
+                    .get_mut("HAND")
+                    .unwrap()
+                    .records
+                    .truncate(f.c as usize);
+                let result = f.call(req.clone()).await.unwrap();
+                plr2bw_repaired(&result, &req, crate::pb::TornTailShape::NothingReadable);
+                assert!(f.rt.active_tape_fences(UUID).is_empty());
+            }
+            f.finish();
+        }
+    }
+}
+
+#[tokio::test]
+async fn plr2br_t5_failed_admission() {
+    for daemon in [false, true] {
+        let fixture = plr2a2a_fixture("floor");
+        fixture
+            .world
+            .lock()
+            .unwrap()
+            .tapes
+            .get_mut("HAND")
+            .unwrap()
+            .records
+            .truncate(fixture.cursor as usize);
+        plr2i_whole_end(&fixture);
+        let f = RepairRoute::new(fixture, daemon);
+        plr2br_plant(&f.rt, &f.world, f.c, "matching");
+        for confirm in [false, true] {
+            let mut req = plr2bw_request(UUID, f.seq, "HAND", confirm);
+            if confirm {
+                req.repair = Some(crate::pb::SupersedeRepairConfirmation {
+                    path: RerunPath::WholeEnd as i32,
+                    ..Default::default()
+                });
+            }
+            plr2br_refuse(&f,req,&format!("SessionSuffixContradiction: tape {} suffix at 0:{} does not match tape-log sequence {}; writes are fenced.",uuid::Uuid::from_bytes(UUID),f.c,f.seq)).await;
+        }
+        f.finish();
+    }
+}
+
+#[tokio::test]
+async fn plr2br_t6_published() {
+    for daemon in [false, true] {
+        for proved in [false, true] {
+            let mut fixture = plr2a2a_fixture("empty");
+            plr2i_whole_end(&fixture);
+            plr2br_plant(
+                &fixture.state.library_runtime(),
+                &fixture.world,
+                fixture.cursor,
+                "matching",
+            );
+            let seq = plr2i_ack(&fixture);
+            let old = fixture
+                .state
+                .library_runtime()
+                .current_native_reference(UUID)
+                .unwrap()
+                .unwrap();
+            plr2i_end(&mut fixture, None, false, Some(seq), proved);
+            let f = RepairRoute::new(fixture, daemon);
+            let body = plr2br_ack(&f).unwrap();
+            assert_eq!(body.at, old);
+            assert!(old.sequence < f.seq);
+            let mut tags = f.tags();
+            let req = plr2br_preview(&f, RerunPath::Completion).await;
+            let result = f.call(req).await.unwrap();
+            assert!(result.completed);
+            assert_eq!(result.inspection.unwrap().path(), RerunPath::Completion);
+            plr2br_no_write(&f);
+            let after = plr2br_snapshot(&f);
+            assert_eq!(
+                after.tape_summary().last_closed_sequence,
+                f.seq,
+                "no second ending"
+            );
+            assert_eq!(
+                after
+                    .tape_summary()
+                    .last_session_end
+                    .as_ref()
+                    .unwrap()
+                    .proved_eod,
+                proved.then_some(f.c)
+            );
+            assert_eq!(plr2br_ack(&f).unwrap(), body);
+            tags.push(recovery_log::Tag::FenceReleased);
+            assert_eq!(f.tags(), tags);
+            assert!(f.rt.active_tape_fences(UUID).is_empty());
+            f.finish();
+        }
+    }
+}
+
+#[tokio::test]
+async fn plr2br_t7_order() {
+    use recovery_log::Tag;
+    for daemon in [false, true] {
+        for path in [
+            RerunPath::Repair,
+            RerunPath::Completion,
+            RerunPath::WholeEnd,
+        ] {
+            let fixture = plr2a2a_fixture(if path == RerunPath::Repair {
+                "open"
+            } else {
+                "empty"
+            });
+            if path != RerunPath::Repair {
+                plr2i_whole_end(&fixture);
+            }
+            if path == RerunPath::Completion {
+                plr2i_ack(&fixture);
+            }
+            let f = RepairRoute::new(fixture, daemon);
+            let first = plr2bw_raise(&f.rt, UUID, f.c, Some("torn-end"), false);
+            let own = plr2br_plant(&f.rt, &f.world, f.c, "matching");
+            let later = plr2bw_raise(&f.rt, UUID, f.c, Some("repair-failure"), false);
+            let sql = f.connection();
+            sql.execute_batch("create table observed_releases(id text);
+                create trigger remember_release after update of state on tape_io_fences
+                when new.state='released' begin insert into observed_releases values(new.quarantine_id); end;").unwrap();
+            let req = plr2br_preview(&f, path).await;
+            let mut tags = f.tags();
+            let reply = f.call(req).await;
+            // A duplicate attempt can itself fail. Check the first releases before the status.
+            let order = sql
+                .prepare("select id from observed_releases order by rowid")
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                order,
+                [first, later, own].map(|n| format!("library:{n}")),
+                "own last once"
+            );
+            let reply = reply.unwrap();
+            assert!(reply.completed && reply.found.is_empty());
+            if path == RerunPath::Repair {
+                tags.push(Tag::SupersedeTail);
+            } else {
+                plr2br_no_write(&f);
+            }
+            if path == RerunPath::WholeEnd {
+                assert!(reply.inspection.is_none());
+                plr2br_admissions(&f, 2);
+                assert_eq!(
+                    plr2br_snapshot(&f).tape_summary().last_closed_sequence,
+                    f.seq
+                );
+                assert!(plr2br_ack(&f).is_none());
+            }
+            tags.extend([Tag::FenceReleased; 3]);
+            assert_eq!(f.tags(), tags);
+            assert!(f.rt.active_tape_fences(UUID).is_empty());
+            f.finish();
+        }
+    }
+}
+
+#[tokio::test]
+async fn plr2br_t7_gate() {
+    for daemon in [false, true] {
+        for path in [RerunPath::Completion, RerunPath::Repair] {
+            let f = plr2br_route(daemon, path, true);
+            let req = plr2br_preview(&f, path).await;
+            let n = plr2bw_raise(&f.rt, UUID, f.c, None, true);
+            plr2br_refuse(&f,req.clone(),&format!("TornTailFenced: fence {n} has cause SessionSuffixContradiction; the repair runs only while every fence on the tape refuses appends; nothing was written.")).await;
+            let n = plr2bw_raise(&f.rt, UUID, f.c, Some("damaged-filemark"), false);
+            plr2br_refuse(&f, req, &plr2bw_damaged_refusal(f.c, n)).await;
+            assert!(f.commands.lock().unwrap().is_empty());
+            f.finish();
+        }
+    }
+}
+
+#[tokio::test]
+async fn plr2br_t7_release_refusals() {
+    use recovery_log::{Bounded, FenceReleased, Tag};
+    for daemon in [false, true] {
+        for path in [
+            RerunPath::Repair,
+            RerunPath::Completion,
+            RerunPath::WholeEnd,
+        ] {
+            let f = if path == RerunPath::Repair {
+                RepairRoute::new(plr2a2a_fixture("open"), daemon)
+            } else {
+                plr2br_route(daemon, path, path == RerunPath::Completion)
+            };
+            let stale = plr2bw_raise(&f.rt, UUID, f.c, Some("torn-end"), false);
+            let keep = plr2bw_raise(&f.rt, UUID, f.c, Some("timeout"), false);
+            let req = if path == RerunPath::Repair {
+                f.preview(true).await
+            } else {
+                plr2br_preview(&f, path).await
+            };
+            let mut tags = f.tags();
+            let rt = f.rt.clone();
+            crate::write_owner::before_release(
+                rt.manifest().library_uuid(),
+                Box::new(move || {
+                    rt.append(|a, v| {
+                        a.fence_released(
+                            FenceReleased {
+                                fence: stale,
+                                evidence: "another owner".into(),
+                                forced: false,
+                                detail: Bounded(vec![]),
+                            },
+                            AuditActor::System,
+                            SourceLayer::Layer4,
+                            v,
+                        )
+                    })
+                    .unwrap();
+                }),
+            );
+            let published = if path == RerunPath::WholeEnd {
+                ""
+            } else {
+                " The tape is repaired and its records are published."
+            };
+            plr2br_error(f.call(req).await,&format!("SupersedeReleaseRefused: fence {stale} is unreadable; nothing was released.{published}"));
+            if path == RerunPath::Repair {
+                tags.extend([Tag::FenceRaised, Tag::SupersedeTail]);
+            }
+            tags.push(Tag::FenceReleased);
+            assert_eq!(f.tags(), tags);
+            assert!(f.rt.active_fence(stale).is_none());
+            assert!(f.rt.active_fence(keep).is_some());
+            assert_eq!(f.rt.active_tape_fences(UUID).len(), 2);
+            f.finish();
+        }
+    }
+}
+
+#[test]
+fn plr2br_t8_mounted_client() {
+    use crate::{pb, SupersedeTailOutcome};
+    for path in [
+        RerunPath::Completion,
+        RerunPath::WholeEnd,
+        RerunPath::Repair,
+    ] {
+        let fixture = plr2a2a_fixture(if path == RerunPath::Repair {
+            "open"
+        } else {
+            "empty"
+        });
+        if path != RerunPath::Repair {
+            plr2i_whole_end(&fixture);
+        }
+        plr2br_plant(
+            &fixture.state.library_runtime(),
+            &fixture.world,
+            fixture.cursor,
+            "matching",
+        );
+        if path == RerunPath::Completion {
+            plr2i_ack(&fixture);
+        }
+        let mut f = Plr2bwMount::new(fixture);
+        for proceed in [false, true] {
+            let before = f.tags();
+            let mut called = false;
+            let result = f
+                .actor
+                .supersede_tail_repair(
+                    "HAND",
+                    |phrase, found, i| {
+                        called = true;
+                        let i = i.unwrap();
+                        assert_eq!(i.rerun, Some(true));
+                        assert_eq!(i.path(), path);
+                        assert!(found.is_empty());
+                        assert_eq!(phrase, "SUPERSEDE HAND");
+                        if !proceed {
+                            return Ok(None);
+                        }
+                        let mut answer = pb::SupersedeRepairConfirmation {
+                            preview_reference: i.native_reference.clone(),
+                            path: i.path,
+                            shape: i.shape,
+                            ..Default::default()
+                        };
+                        if path != RerunPath::WholeEnd {
+                            answer.restored_state = pb::RestoredStateAnswer::NotRestored as i32;
+                            answer.originals_held = f.id.clone().into_iter().collect();
+                        }
+                        Ok(Some(answer))
+                    },
+                    None,
+                )
+                .unwrap();
+            if !proceed {
+                assert!(matches!(
+                    result,
+                    SupersedeTailOutcome::InspectionOnly { .. }
+                ));
+                assert_eq!(f.tags(), before);
+            } else if path == RerunPath::WholeEnd {
+                assert!(matches!(result,SupersedeTailOutcome::Superseded(ids) if ids.is_empty()));
+            } else {
+                assert!(
+                    matches!(result,SupersedeTailOutcome::Repaired{inspection,..} if inspection.path()==path),
+                    "expected completed repair"
+                );
+            }
+            if proceed {
+                assert!(called);
+            }
+        }
+        f.actor.finish().unwrap();
+    }
+}
+
+/// A real, complete extra object with an independently known identity and delimiter.
+fn plr2br_object() -> (String, Vec<Record>) {
+    let dir = tempfile::tempdir().unwrap();
+    let w = world();
+    set_rollback_bootstrap(&w, crate::ParityConfig::None);
+    let mut state = state(dir.path());
+    append_for_rollback!(&mut state, &w, dir.path(), "A").unwrap();
+    let b = append_for_rollback!(&mut state, &w, dir.path(), "B").unwrap();
+    let id = uuid::Uuid::from_bytes(b.object.object_id).to_string();
+    let w = w.lock().unwrap();
+    let records = &w.tapes["HAND"].records;
+    let file = b.object.copies[0].tape_file_number as usize;
+    let start = records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| matches!(r, Record::Filemark))
+        .nth(file - 1)
+        .unwrap()
+        .0
+        + 1;
+    let end = start
+        + records[start..]
+            .iter()
+            .position(|r| matches!(r, Record::Filemark))
+            .unwrap();
+    (id, records[start..=end].to_vec())
+}
+
+#[tokio::test]
+async fn plr2br_t9_crossings() {
+    let (id, records) = plr2br_object();
+    for daemon in [false, true] {
+        let fixture = plr2a2a_fixture("empty");
+        plr2i_whole_end(&fixture);
+        fixture
+            .world
+            .lock()
+            .unwrap()
+            .tapes
+            .get_mut("HAND")
+            .unwrap()
+            .records
+            .extend(records.clone());
+        let control = RepairRoute::new(fixture, daemon);
+        let ordinary = control
+            .call(plr2bw_request(UUID, control.seq, "HAND", false))
+            .await
+            .unwrap();
+        assert_eq!(ordinary.found, std::slice::from_ref(&id));
+        assert!(ordinary.inspection.is_none() && !ordinary.completed);
+        plr2br_no_write(&control);
+        control.finish();
+        for space in [true, false] {
+            let f = plr2br_route(daemon, RerunPath::WholeEnd, false);
+            let req = plr2br_preview(&f, RerunPath::WholeEnd).await;
+            let n = f.rt.active_tape_fences(UUID)[0].0;
+            f.world
+                .lock()
+                .unwrap()
+                .tapes
+                .get_mut("HAND")
+                .unwrap()
+                .records
+                .extend(if space {
+                    records.clone()
+                } else {
+                    vec![Record::Filemark]
+                });
+            for call in [plr2bw_request(UUID, f.seq, "HAND", false), req] {
+                plr2br_refuse(&f,call,&format!("TornTailRepairMismatch: observed a filemark crossing at or after LBA {} under active repair fence {n}; the tape stays closed for writing and readable.",f.c)).await;
+                plr2br_rules(
+                    &f,
+                    if space {
+                        &[0x92, 0x34, 8, 8, 8, 0x11, 0x34]
+                    } else {
+                        &[0x92, 0x34, 8, 8, 8]
+                    },
+                );
+                if space {
+                    let log = f.commands.lock().unwrap();
+                    let cmd = log.iter().find(|c| c[0] == 0x11).unwrap();
+                    assert_eq!(&cmd[1..5], &[1, 0, 0, 1]);
+                }
+                assert!(plr2br_ack(&f).is_none());
+                f.assert_readable(1);
+            }
+            f.finish();
+        }
+    }
+}
+
+#[tokio::test]
+async fn plr2br_t10_pending() {
+    for daemon in [false, true] {
+        let f = plr2br_route(daemon, RerunPath::WholeEnd, false);
+        let req = plr2br_preview(&f, RerunPath::WholeEnd).await;
+        let marker = plr2br_native(&f).with_extension("repair-required");
+        std::fs::write(&marker, b"pending").unwrap();
+        for call in [plr2bw_request(UUID, f.seq, "HAND", false), req] {
+            plr2br_refuse(&f, call, "TornTailIneligible: repair pending").await;
+            plr2br_rules(&f, &[0x92, 0x34, 8, 8, 8]);
+            assert_eq!(std::fs::read(&marker).unwrap(), b"pending");
+            assert!(plr2br_ack(&f).is_none());
+            f.assert_readable(1);
+        }
+        f.finish();
+    }
 }

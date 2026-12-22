@@ -813,8 +813,11 @@ fn render_result(
                 let _ = writeln!(out, "{}", cell(&v["message"]));
             }
             Ok(v) if inspection_error.is_some() => {
-                // A repair preview was presented before collecting the statements.
-                if v["inspection"]["path"] != "repair" {
+                // The callback already showed each preview with a confirmation path.
+                if !matches!(
+                    v["inspection"]["path"].as_str(),
+                    Some("repair" | "completion" | "whole_end")
+                ) {
                     let _ = write!(
                         out,
                         "{}",
@@ -875,6 +878,16 @@ fn render_result(
             Ok(v) if incomplete_verification => {
                 let _ = writeln!(out, "{}", serde_json::to_string_pretty(v).unwrap());
                 let _ = writeln!(errors, "error: full verification incomplete");
+            }
+            Ok(v)
+                if matches!(
+                    cli.command,
+                    Command::Tape {
+                        command: Tape::SupersedeTail { .. }
+                    }
+                ) && v["message"].is_string() =>
+            {
+                let _ = writeln!(out, "{}", cell(&v["message"]));
             }
             Ok(v) if !matches!(cli.command, Command::Put { .. }) => {
                 let _ = writeln!(out, "{}", serde_json::to_string_pretty(v).unwrap());

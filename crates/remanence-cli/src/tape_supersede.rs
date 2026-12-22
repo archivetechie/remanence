@@ -91,7 +91,12 @@ fn run_connected(
                 )
             )
             .map_err(|e| e.to_string())?;
-            if inspection.path != pb::SupersedePath::Repair as i32 {
+            if !matches!(
+                inspection.path(),
+                pb::SupersedePath::Repair
+                    | pb::SupersedePath::Completion
+                    | pb::SupersedePath::WholeEnd
+            ) {
                 return Err(
                     crate::torn_tail_inspection::refusal(args.confirm_supersede.is_some()).into(),
                 );
@@ -107,8 +112,10 @@ fn run_connected(
                 input,
                 err,
             )?);
-            writeln!(err, "{}", crate::torn_tail_inspection::REPAIR_ESTIMATE)
-                .map_err(|e| e.to_string())?;
+            if inspection.path() == pb::SupersedePath::Repair {
+                writeln!(err, "{}", crate::torn_tail_inspection::REPAIR_ESTIMATE)
+                    .map_err(|e| e.to_string())?;
+            }
         } else {
             writeln!(err, "Tail to discard: {}", preview.found.join(", "))
                 .map_err(|e| e.to_string())?;
@@ -147,7 +154,10 @@ fn run_connected(
         if !completed.completed {
             return Err("daemon did not complete tail recovery".into());
         }
-        if let Some(before) = preview.inspection {
+        if let Some(before) = preview
+            .inspection
+            .filter(|i| i.path() != pb::SupersedePath::WholeEnd)
+        {
             let after = completed
                 .inspection
                 .ok_or("daemon did not return the repair inspection")?;
@@ -390,6 +400,7 @@ mod tests {
         pb::SupersedeTailResponse {
             tape_log_sequence: 41,
             inspection: Some(pb::TornTailInspection {
+                rerun: None,
                 native_reference: None,
                 shape: 0,
                 stretch: None,
@@ -408,6 +419,13 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn plr2br_pathless_inspection_has_null_rerun() {
+        let i = inspection_preview().inspection.unwrap();
+        let value = crate::torn_tail_inspection::inspection_json(&i);
+        assert_eq!(value.get("rerun"), Some(&serde_json::Value::Null));
     }
 
     fn catalog_exchange(
@@ -944,6 +962,130 @@ The final SPACE to end of data can take up to 3,600 s.\nerror: "),"{err}");
                 assert_eq!(code, ExitCode::FAILURE);
                 assert_eq!(out, rendered);
                 assert!(err.ends_with("error: daemon did not return the repair inspection\n"), "{err}");
+            }
+        }
+    }
+    #[test]
+    fn plr2br_t8_daemon_reruns() {
+        use pb::SupersedePath::{Completion, Repair, WholeEnd};
+        let phrase = Some("SUPERSEDE LABEL");
+        for (path, route) in [
+            (Completion, "completion"),
+            (WholeEnd, "whole-end"),
+            (Repair, "repair from step 5"),
+        ] {
+            let mut preview = inspection_preview();
+            preview.required_confirmation = "SUPERSEDE LABEL".into();
+            let i = preview.inspection.as_mut().unwrap();
+            i.rerun = Some(true);
+            i.site = "inspection".into();
+            i.path = path as i32;
+            i.native_reference = Some(pb::SupersedeNativeReference {
+                sequence: Some(41),
+                record_digest: Some(vec![0xab; 32]),
+                binding: Some(pb::supersede_native_reference::SupersedePreviewBinding {
+                    session_id: Some(vec![0xcd; 16]),
+                    cursor_partition: Some(2),
+                    cursor_lba: Some(100),
+                }),
+            });
+            i.stretch = Some(pb::TornTailStretch {
+                first_position: Some(98),
+                position_count: Some(2),
+                files: vec![pb::TornTailStretchFile {
+                    name: "object saved".into(),
+                    condition: pb::TornTailCondition::StatementNeeded as i32,
+                    copy_tape: None,
+                    copy_verified_at: None,
+                }],
+            });
+            if path == Repair {
+                i.shape = pb::TornTailShape::TornFile as i32;
+            } else {
+                i.blocks_read = 0;
+                i.failing_lba = 100;
+                i.head = "unknown".into();
+                i.read_sense = "08/00/05".into();
+                i.accounted_bytes = Some(0);
+                i.host_bytes = Some(0);
+            }
+            let mut second = preview.clone();
+            second.completed = true;
+            if path == WholeEnd {
+                second.inspection = None;
+            }
+            let whole = path == WholeEnd;
+            let mut cases = vec![(None, None, &[][..], Some("--confirm-supersede"))];
+            if !whole {
+                cases.extend([
+                    (phrase, None, &[][..], Some("--restored-state")),
+                    (phrase, Some("no"), &[][..], Some("--original-held saved")),
+                ]);
+            }
+            cases.push((
+                phrase,
+                (!whole).then_some("no"),
+                if whole { &[][..] } else { &["saved"][..] },
+                None,
+            ));
+            for (answer, state, ids, decline) in cases {
+                let (code, out, err, requests) =
+                    catalog_with_reply(preview.clone(), answer, state, ids, Some(second.clone()));
+                assert_eq!(out.matches("inspection only;").count(), 1, "{out}");
+                assert!(
+                    out.contains(&format!(
+                        "This is a rerun of an interrupted repair. It will take the {route} path."
+                    )),
+                    "{out}"
+                );
+                if path != Repair {
+                    assert!(
+                        out.contains("The READ measured end of data at the committed boundary.")
+                    );
+                    for stream in [&out, &err] {
+                        for false_claim in [
+                            "was not measured",
+                            "SPACE probed",
+                            "Reload time",
+                            "30-77 s",
+                            "final SPACE",
+                        ] {
+                            assert!(!stream.contains(false_claim), "{stream}");
+                        }
+                    }
+                }
+                if let Some(reason) = decline {
+                    assert_eq!(requests.len(), 1);
+                    assert_eq!(code, ExitCode::FAILURE);
+                    assert!(err.contains(reason), "{err}");
+                    continue;
+                }
+                assert_eq!(requests.len(), 2);
+                let binding = requests[1].repair.as_ref().unwrap();
+                let i = preview.inspection.as_ref().unwrap();
+                assert_eq!(binding.preview_reference, i.native_reference);
+                assert_eq!((binding.path, binding.shape), (i.path, i.shape));
+                assert_eq!(
+                    binding.restored_state,
+                    if whole {
+                        0
+                    } else {
+                        pb::RestoredStateAnswer::NotRestored as i32
+                    }
+                );
+                assert_eq!(binding.originals_held, ids);
+                assert_eq!(requests[1].confirm_supersede.as_deref(), phrase);
+                let success = if whole {
+                    "tail superseded"
+                } else {
+                    "tail repaired"
+                };
+                assert_eq!(
+                    out.matches(success).count(),
+                    1,
+                    "missing {success}: {out} {err}"
+                );
+                assert_eq!(code, ExitCode::SUCCESS, "{err}");
             }
         }
     }

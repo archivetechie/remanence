@@ -1107,6 +1107,7 @@ mod tests {
         let preview = pb::SupersedeTailResponse {
             tape_log_sequence: 42,
             inspection: Some(pb::TornTailInspection {
+                rerun: None,
                 native_reference: None,
                 shape: pb::TornTailShape::TornFile as i32,
                 stretch: Some(pb::TornTailStretch {

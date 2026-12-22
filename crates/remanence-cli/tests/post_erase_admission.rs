@@ -1033,7 +1033,11 @@ fn plr2a2b_u5_named_file_inspection() {
     assert_eq!(value["status"], "inspection_only");
     assert_eq!(value["result"]["inspection"]["site"], "inspection");
     let inspection = &value["result"]["inspection"];
-    assert_eq!(inspection.as_object().unwrap().len(), 15);
+    assert_eq!(inspection.as_object().unwrap().len(), 16);
+    assert_eq!(
+        inspection.get("rerun"),
+        Some(&serde_json::Value::Bool(false))
+    );
     let summary = snapshot.summary();
     let sequence = summary.last_closed_sequence;
     let digest = snapshot.record_evidence(sequence).unwrap().unwrap().digest;
