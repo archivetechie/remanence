@@ -54,6 +54,7 @@ struct IoTrace {
     fault_at: Option<u64>,
     eod_succeeded: bool,
     late_armed: bool,
+    truncate_after_probe: Option<u64>,
 }
 fn missing_signature(error: &ScsiError) -> bool {
     matches!(error, ScsiError::CheckCondition { sense, .. }
@@ -114,6 +115,15 @@ impl SgTransport for CaptureTransport {
             }
         }
         let result = self.inner.execute_none(cdb);
+        if cdb[0] == 0x11 {
+            if let Some(c) = trace.truncate_after_probe.take() {
+                let mut world = self.world.lock().unwrap();
+                let tape = world.tapes.get_mut(TAPE).unwrap();
+                tape.records.truncate(c as usize);
+                tape.torn_read_bytes = None;
+                assert!(tape.missing_eod_sense.is_some());
+            }
+        }
         if cdb.first() == Some(&0x11) && cdb[1] & 7 == 3 && result.is_ok() {
             trace.eod_succeeded = true;
         }
@@ -171,10 +181,25 @@ fn run_with_fault(
     capture: Arc<Mutex<Option<Snapshot>>>,
     fault_at: Option<u64>,
 ) -> Output {
-    let trace = Arc::new(Mutex::new(IoTrace {
-        fault_at,
-        ..Default::default()
-    }));
+    run_traced(
+        root,
+        world,
+        args,
+        capture,
+        IoTrace {
+            fault_at,
+            ..Default::default()
+        },
+    )
+}
+fn run_traced(
+    root: &Path,
+    world: &SharedVirtualWorld,
+    args: &[&str],
+    capture: Arc<Mutex<Option<Snapshot>>>,
+    observations: IoTrace,
+) -> Output {
+    let trace = Arc::new(Mutex::new(observations));
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = remanence_cli::run_with_standalone_test_io(
@@ -1528,7 +1553,7 @@ fn plr2bw_a10_reference() {
 }
 
 #[test]
-fn plr2bw_a7_standalone_repair_stops_after_step_one() {
+fn plr2bw_a7_standalone_repair_completes() {
     let f = Fixture::new();
     let world = f.reset_measured(true);
     let output = command(
@@ -1545,23 +1570,7 @@ fn plr2bw_a7_standalone_repair_stops_after_step_one() {
             "no",
         ],
     );
-    no_write(&output);
-    assert_eq!(output.code, ExitCode::FAILURE, "{output:?}");
-    assert!(
-        output.out.contains(
-            "SupersedeRepairInterim: this development build stops the repair after step 5."
-        ),
-        "{output:?}"
-    );
-    assert_eq!(
-        output
-            .trace
-            .commands
-            .iter()
-            .filter(|cmd| cmd[0] == 0x11)
-            .count(),
-        2
-    );
+    plr2bw_cli_repaired(&output, f.fourth_start);
 }
 
 /// Re-run a marked inner test with real process streams and a bounded lifetime.
@@ -1715,7 +1724,8 @@ fn plr2bw_fr1_terminal() -> (std::fs::File, std::fs::File) {
 
 #[test]
 fn plr2bw_fr1_test_input_on_terminal() {
-    plr2bw_fr1_child("plr2bw_fr1_test_input_on_terminal_inner", true);
+    let (stdout, _) = plr2bw_fr1_child("plr2bw_fr1_test_input_on_terminal_inner", true);
+    assert!(stdout.contains("T5(a) terminal input complete"), "{stdout}");
 }
 
 /// The test entry's input policy suppresses prompts even with a terminal stdin.
@@ -1739,6 +1749,7 @@ fn plr2bw_fr1_test_input_on_terminal_inner() {
         "inspection only: nothing was written; supply --confirm-supersede \"SUPERSEDE PLR001L9\"",
         &f,
     );
+    println!("T5(a) terminal input complete");
 }
 
 /// A bare original id reaches the repair; omitting it sends only the preview.
@@ -1791,13 +1802,20 @@ fn plr2bw_fr1_original_held_statement() {
     let mut args = args.to_vec();
     args.extend(["--original-held", id]);
     let output = command(&f.root, &world, &args);
-    no_write(&output);
-    assert_eq!(output.code, ExitCode::FAILURE, "{output:?}");
-    assert!(
-        output.out.contains(
-            "SupersedeRepairInterim: this development build stops the repair after step 5."
-        ),
-        "{output:?}"
+    plr2bw_cli_repaired(&output, f.fourth_start);
+}
+
+fn plr2bw_cli_repaired(output: &Output, c: u64) {
+    assert_eq!(output.code, ExitCode::SUCCESS, "{output:?}");
+    let value = envelope(output);
+    assert_eq!(value["ok"], true);
+    let result = &value["result"];
+    assert_eq!(result["repaired"], true);
+    assert_eq!(result["inspection"]["cursor_lba"], c);
+    assert_eq!(result["inspection"]["path"], "repair");
+    assert_eq!(
+        result["tape_log_sequence"],
+        result["inspection"]["native_reference"]["sequence"]
     );
     assert_eq!(
         output
@@ -1806,6 +1824,66 @@ fn plr2bw_fr1_original_held_statement() {
             .iter()
             .filter(|cmd| cmd[0] == 0x11)
             .count(),
-        2
+        3
     );
+    let writes = output
+        .trace
+        .commands
+        .iter()
+        .filter(|cmd| matches!(cmd[0], 0x0a | 0x8a | 0x10 | 0x80 | 0x19))
+        .map(Vec::as_slice)
+        .collect::<Vec<_>>();
+    assert_eq!(writes, [[0x10, 0, 0, 0, 1, 0]]);
+}
+
+#[test]
+fn plr2bw_c2_shape_change_and_fresh_put() {
+    let f = Fixture::new();
+    let world = f.reset_measured(true);
+    let output = run_traced(
+        &f.root,
+        &world,
+        &[
+            "rem",
+            "--allow-untrusted-state-volume",
+            "tape",
+            "supersede-tail",
+            "--acknowledge-tape",
+            TAPE,
+            "--confirm-supersede",
+            "SUPERSEDE PLR001L9",
+            "--restored-state",
+            "no",
+            "--device",
+            DEVICE,
+            "--allow-device",
+            SERIAL,
+        ],
+        Arc::new(Mutex::new(None)),
+        IoTrace {
+            truncate_after_probe: Some(f.fourth_start),
+            ..Default::default()
+        },
+    );
+    assert_eq!(output.code, ExitCode::SUCCESS, "{output:?}");
+    assert!(output.out.contains("Tape tail repaired. Append is available. The shape changed from a torn file to nothing readable at the boundary."),"{output:?}");
+    assert_eq!(
+        output
+            .trace
+            .commands
+            .iter()
+            .filter(|cmd| cmd[0] == 0x10)
+            .map(Vec::as_slice)
+            .collect::<Vec<_>>(),
+        [[0x10, 0, 0, 0, 1, 0]]
+    );
+    let file = f.root.join("after-repair.txt");
+    std::fs::write(&file, b"new payload on a fresh mount").unwrap();
+    let next = command(&f.root, &world, &["put", file.to_str().unwrap()]);
+    assert_eq!(next.code, ExitCode::SUCCESS, "{next:?}");
+    assert!(next
+        .trace
+        .commands
+        .iter()
+        .any(|cmd| matches!(cmd[0], 0x0a | 0x8a)));
 }

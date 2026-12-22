@@ -1036,6 +1036,19 @@ pub(super) fn drive_loop(
                     );
                     match (result, preview) {
                         (
+                            Ok(super::tail_recovery::SupersedeResult::Repaired {
+                                inspection,
+                                sequence,
+                            }),
+                            Some(mut response),
+                        ) => {
+                            response.completed = true;
+                            response.inspection = Some(inspection);
+                            response.tape_log_sequence = sequence;
+                            Ok(response)
+                        }
+
+                        (
                             Ok(super::tail_recovery::SupersedeResult::InspectionOnly {
                                 inspection,
                                 required_confirmation,

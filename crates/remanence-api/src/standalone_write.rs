@@ -150,6 +150,10 @@ pub(crate) fn legacy_status(error: crate::engine::drive_adapter::ActorFailure) -
 #[allow(clippy::large_enum_variant)]
 pub enum SupersedeTailOutcome {
     Superseded(Vec<String>),
+    Repaired {
+        inspection: crate::pb::TornTailInspection,
+        tape_log_sequence: u64,
+    },
     InspectionOnly {
         inspection: crate::pb::TornTailInspection,
         tape_log_sequence: u64,
@@ -257,10 +261,23 @@ pub(crate) fn supersede_repair(
     request.expected_found = preview.found;
     #[cfg(test)]
     PLR2BW_FR1_LAST_REQUEST.with(|last| *last.borrow_mut() = Some(request.clone()));
-    client
+    let repairing = request.repair.is_some();
+    let reply = client
         .supersede_with_phases(request, forward())
-        .map(|reply| SupersedeTailOutcome::Superseded(reply.found))
-        .map_err(legacy_status)
+        .map_err(legacy_status)?;
+    if repairing {
+        let Some(inspection) = reply
+            .inspection
+            .filter(|_| reply.completed && reply.found.is_empty())
+        else {
+            return Err(refusal("missing completed repair inspection"));
+        };
+        return Ok(SupersedeTailOutcome::Repaired {
+            inspection,
+            tape_log_sequence: reply.tape_log_sequence,
+        });
+    }
+    Ok(SupersedeTailOutcome::Superseded(reply.found))
 }
 
 /// Operator acknowledgements are checked before the shared finalization admission.

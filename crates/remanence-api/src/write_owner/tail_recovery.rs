@@ -173,6 +173,10 @@ fn refuse_structural_head(
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SupersedeResult {
     Superseded(Vec<String>),
+    Repaired {
+        inspection: pb::TornTailInspection,
+        sequence: u64,
+    },
     InspectionOnly {
         inspection: crate::pb::TornTailInspection,
         required_confirmation: String,
@@ -220,6 +224,7 @@ struct InspectionStretch {
 }
 
 /// A committed file's data interval excludes its trailing filemark.
+#[derive(PartialEq, Eq)]
 struct PlacedFile {
     start: u64,
     mark: u64,
@@ -241,15 +246,16 @@ struct StretchSample {
 impl InspectionStretch {
     fn place(files: &[remanence_state::TapeFileRecord], c: u64) -> Result<Vec<PlacedFile>, String> {
         let mut placed = Vec::new();
-        for file in files {
-            let start =
-                super::restore::derive_physical_file_start_lba(files, file.tape_file_number)
-                    .ok_or_else(|| {
-                        format!(
-                            "catalogue cannot place file {} before LBA {c}",
-                            file.tape_file_number
-                        )
-                    })?;
+        let mut next = Some(0u64);
+        for (number, file) in files.iter().enumerate() {
+            let start = next
+                .filter(|_| file.tape_file_number == number as u64)
+                .ok_or_else(|| {
+                    format!(
+                        "catalogue cannot place file {} before LBA {c}",
+                        file.tape_file_number
+                    )
+                })?;
             if start >= c {
                 return Err(format!(
                     "catalogue records file {} at or after the committed boundary LBA {c}",
@@ -259,6 +265,8 @@ impl InspectionStretch {
             let mark = start
                 .checked_add(file.block_count)
                 .ok_or_else(|| format!("catalogue file placement overflows before LBA {c}"))?;
+            // Defer a missing successor until the next row or the final C check.
+            next = mark.checked_add(1);
             let name = match &file.object_id {
                 Some(id) => format!("object {id}"),
                 None => format!("{} file {}", file.kind, file.tape_file_number),
@@ -272,7 +280,7 @@ impl InspectionStretch {
                 object_id: file.object_id.clone(),
             });
         }
-        if placed.last().and_then(|f| f.mark.checked_add(1)) != Some(c) {
+        if placed.is_empty() || next != Some(c) {
             return Err(format!(
                 "catalogue's last file does not end at committed boundary LBA {c}"
             ));
@@ -450,6 +458,475 @@ impl PlacedFile {
         }
         (file, None)
     }
+}
+
+fn condition_changed(reason: impl std::fmt::Display) -> tonic::Status {
+    tonic::Status::failed_precondition(format!("TornTailConditionChanged: {reason}. Nothing was written. The tape stays closed for writing and readable. This build cannot resume the repair."))
+}
+
+impl InspectionStretch {
+    fn check_mapping(&self, current: &Self) -> Result<(), tonic::Status> {
+        let placed = self.placement.as_deref().expect("confirmed placement");
+        let actual = current.placement.as_deref().map_err(condition_changed)?;
+        let mut before = Self::protected_files(self.first, placed);
+        let mut after = Self::protected_files(current.first, actual);
+        let describe = |file: Option<&PlacedFile>| {
+            file.map_or_else(
+                || "no file".into(),
+                |f| {
+                    format!(
+                        "file {} {} ({}) at {} through mark {}",
+                        f.number,
+                        inspection_line(&f.name),
+                        inspection_line(&f.kind),
+                        f.start,
+                        f.mark
+                    )
+                },
+            )
+        };
+        loop {
+            let pair = (before.next(), after.next());
+            if pair == (None, None) {
+                return Ok(());
+            }
+            if pair.0 != pair.1 {
+                return Err(condition_changed(format!(
+                    "protected placement changed from {} to {}",
+                    describe(pair.0),
+                    describe(pair.1)
+                )));
+            }
+        }
+    }
+
+    /// The two catalogue readings bracket the first runtime reading. Each
+    /// retry slides the pair by one. Neither guard survives a sample.
+    fn decide(
+        &self,
+        index: &remanence_state::CatalogIndex,
+        library: &LibraryRuntime,
+        tape: lib::Id,
+        c: u64,
+        size: u32,
+        repair: &pb::SupersedeRepairConfirmation,
+    ) -> Result<(), tonic::Status> {
+        let mut previous: Option<StretchSample> = None;
+        for number in 1..=5 {
+            #[cfg(test)]
+            super::tests::plr2bw_stage(library, index, super::tests::RepairStage::Before(number));
+            if previous.as_ref().is_some_and(|p| p.projection_unsettled) {
+                library
+                    .catch_up()
+                    .map_err(|e| condition_changed(format!("catalogue catch-up failed ({e})")))?;
+                #[cfg(test)]
+                super::tests::plr2bw_stage(library, index, super::tests::RepairStage::CatchUp);
+            }
+            let (reading, sample) = Self::sample(index, library, tape, c, size, None);
+            self.check_mapping(&reading)?;
+            let sample =
+                sample.map_err(|e| condition_changed(format!("catalogue reading failed ({e})")))?;
+            #[cfg(test)]
+            super::tests::plr2bw_stage(
+                library,
+                index,
+                super::tests::RepairStage::Sample {
+                    stamp: sample.stamp,
+                    pending: sample.pending,
+                    unsettled: sample.projection_unsettled,
+                    outcomes: sample.outcomes.clone(),
+                },
+            );
+            if let Some(prior) = previous {
+                for ((a, old), (b, new)) in prior.outcomes.iter().zip(&sample.outcomes) {
+                    if a.condition != b.condition || old != new {
+                        let fact = |file: &pb::TornTailStretchFile, uuid: &Option<lib::Id>| {
+                            let name = file.condition().as_str_name();
+                            uuid.map_or_else(
+                                || name.to_owned(),
+                                |id| format!("{name} on {}", uuid::Uuid::from_bytes(id)),
+                            )
+                        };
+                        return Err(condition_changed(format!(
+                            "{} changed from {} to {}",
+                            inspection_line(&a.name),
+                            fact(a, old),
+                            fact(b, new)
+                        )));
+                    }
+                }
+                if prior.settled() && sample.settled() && prior.stamp == sample.stamp {
+                    // Statements bound at H18 still stand if a copy appeared.
+                    return check_repair_conditions(repair, self, &self.wire(sample), false);
+                }
+            }
+            if number == 5 {
+                return Err(condition_changed(match sample.pending {
+                    Some(id) => format!(
+                        "a pending library record names tape {}",
+                        uuid::Uuid::from_bytes(id)
+                    ),
+                    None => "the catalogue changed under every reading".into(),
+                }));
+            }
+            previous = Some(sample);
+        }
+        unreachable!("the fifth sample decides or refuses")
+    }
+}
+
+impl StretchSample {
+    fn settled(&self) -> bool {
+        self.stamp.is_some() && self.pending.is_none() && !self.projection_unsettled
+    }
+}
+
+/// A single-use capability for this drive's final approach.
+struct RepairProof {
+    tape: lib::Id,
+    partition: u32,
+    lba: u64,
+    generation: u64,
+}
+
+// SAFETY: Only final_approach constructs this value, after a newly bound
+// reload, exact LOCATE and generation check. The same exclusive drive is
+// retained without commands across the decision and consumes it once.
+unsafe impl remanence_library::RecoveryWriteProof for RepairProof {
+    fn into_recovery_boundary(self) -> (lib::Id, u32, u64, u64) {
+        (self.tape, self.partition, self.lba, self.generation)
+    }
+}
+
+/// Step 6. The preparation left the proved volume at BOT.
+fn final_approach(
+    drive: &mut DriveHandle,
+    tape: lib::Id,
+    cursor: remanence_library::TapePosition,
+) -> Result<RepairProof, tonic::Status> {
+    let generation = drive.identity_generation();
+    let target = cursor
+        .lba
+        .checked_sub(1)
+        .ok_or_else(|| tonic::Status::failed_precondition("missing committed filemark position"))?;
+    let pos = drive
+        .locate(target)
+        .map_err(|e| tonic::Status::failed_precondition(format!("repair LOCATE: {e}")))?;
+    if pos.partition != cursor.partition
+        || pos.lba != target
+        || drive.identity_generation() != generation
+    {
+        return Err(tonic::Status::failed_precondition(format!(
+            "repair LOCATE did not prove {}:{target} on the reloaded tape",
+            cursor.partition
+        )));
+    }
+    Ok(RepairProof {
+        tape,
+        partition: pos.partition,
+        lba: pos.lba,
+        generation,
+    })
+}
+
+/// A failed comparison carries the first command evidence and every
+/// differing position that could be read without losing the cursor.
+struct RepairFailure {
+    failure: &'static str,
+    answer: String,
+    evidence: Option<lib::CompletionEvidence>,
+    differences: Vec<(u64, String)>,
+}
+
+impl RepairFailure {
+    fn new(
+        failure: &'static str,
+        answer: String,
+        evidence: Option<&remanence_library::outcome::CompletionEvidence>,
+    ) -> Self {
+        Self {
+            failure,
+            answer,
+            evidence: evidence.map(Into::into),
+            differences: vec![],
+        }
+    }
+
+    fn io(failure: &'static str, command: &str, error: &remanence_library::TapeIoError) -> Self {
+        let evidence = error.completion_evidence();
+        let reason =
+            if evidence.fact == remanence_library::outcome::CompletionFact::PostTransferFailure {
+                format!("auxiliary READ POSITION failed ({error})")
+            } else if evidence.host_status == Some(remanence_scsi::error::SG_ERR_DID_TIME_OUT) {
+                "host timeout".into()
+            } else {
+                inspection_answer(error)
+            };
+        Self::new(
+            failure,
+            format!("{command} answered {reason}"),
+            Some(&evidence),
+        )
+    }
+}
+
+/// Step 8, rule 4. A GOOD or informational filemark result is not proof
+/// of the end. Rewind to invalidate the drive's read-after-write view.
+fn prove_rewrite(
+    drive: &mut DriveHandle,
+    cursor: remanence_library::TapePosition,
+    first: u64,
+    saved: &SavedStretch,
+    size: u32,
+) -> Result<(), RepairFailure> {
+    use remanence_library::{SpaceKind, TapeIoErrorKind};
+    let c = cursor.lba;
+    let approach = |drive: &mut DriveHandle, lba: u64| {
+        drive
+            .rewind()
+            .map_err(|e| RepairFailure::io("end-not-proven", "REWIND", &e))?;
+        let pos = drive
+            .locate(lba)
+            .map_err(|e| RepairFailure::io("end-not-proven", "LOCATE", &e))?;
+        if pos.partition != cursor.partition || pos.lba != lba {
+            return Err(RepairFailure::new(
+                "end-not-proven",
+                format!(
+                    "LOCATE to {}:{lba} returned {}:{}",
+                    cursor.partition, pos.partition, pos.lba
+                ),
+                drive.last_command_outcome().map(|o| &o.evidence),
+            ));
+        }
+        Ok(())
+    };
+    approach(drive, first)?;
+    let mut buffer = vec![0; size as usize];
+    let mut mismatch: Option<RepairFailure> = None;
+    for (lba, expected) in (first..c).zip(&saved.positions) {
+        let (answer, lost) = match drive.read_block(&mut buffer) {
+            Ok(n)
+                if n == buffer.len()
+                    && lba != c - 1
+                    && position_digest(Some(&buffer[..n])) == *expected =>
+            {
+                continue
+            }
+            Ok(n) => (format!("a different block of {n} bytes"), false),
+            Err(e) if matches!(e.kind, TapeIoErrorKind::FilemarkEncountered) => {
+                if position_digest(None) == *expected {
+                    continue;
+                }
+                ("an unexpected filemark".into(), false)
+            }
+            Err(e) => (inspection_answer(&e), true),
+        };
+        let failure = mismatch.get_or_insert_with(|| {
+            RepairFailure::new(
+                "stretch-differs",
+                format!("READ at LBA {lba} answered {answer}"),
+                drive.last_command_outcome().map(|o| &o.evidence),
+            )
+        });
+        failure.differences.push((lba, answer));
+        if lost {
+            break;
+        }
+    }
+    if let Some(failure) = mismatch {
+        return Err(failure);
+    }
+    approach(drive, c - 1)?;
+    match drive.read_block(&mut buffer) {
+        Err(e) if matches!(e.kind, TapeIoErrorKind::FilemarkEncountered) => (),
+        other => {
+            let answer = other.map_or_else(
+                |e| inspection_answer(&e),
+                |n| format!("a block of {n} bytes"),
+            );
+            let mut failure = RepairFailure::new(
+                "stretch-differs",
+                format!("filemark at LBA {} answered {answer}", c - 1),
+                drive.last_command_outcome().map(|o| &o.evidence),
+            );
+            failure.differences.push((c - 1, answer));
+            return Err(failure);
+        }
+    }
+    match drive.read_block(&mut buffer) {
+        Err(e) if e.is_physical_eod() => (),
+        Err(e) => {
+            return Err(RepairFailure::io(
+                "end-not-proven",
+                &format!("READ at LBA {c}"),
+                &e,
+            ))
+        }
+        Ok(n) => {
+            return Err(RepairFailure::new(
+                "end-not-proven",
+                format!("READ at LBA {c} answered {n} bytes"),
+                drive.last_command_outcome().map(|o| &o.evidence),
+            ))
+        }
+    }
+    let space = drive
+        .space(0, SpaceKind::EndOfData)
+        .map_err(|e| RepairFailure::io("end-not-proven", "SPACE to end of data", &e))?;
+    // The inline READ POSITION is mandatory even on a boundary stop.
+    let pos = space.position_after;
+    if pos.partition != cursor.partition || pos.lba != c {
+        return Err(RepairFailure::new(
+            "end-not-proven",
+            format!(
+                "SPACE returned {}:{}, expected {}:{c}",
+                pos.partition, pos.lba, cursor.partition
+            ),
+            drive.last_command_outcome().map(|o| &o.evidence),
+        ));
+    }
+    Ok(())
+}
+
+/// P-6 list limits apply to encoded UTF-8 bytes, including separators and
+/// the count of omitted entries. Never split a name.
+fn failure_list(values: &[String]) -> String {
+    let mut n = values.len().min(64);
+    loop {
+        let mut text = values[..n].join(", ");
+        if n < values.len() {
+            if n > 0 {
+                text.push_str(", ");
+            }
+            text.push_str(&format!("+{}", values.len() - n));
+        }
+        if text.len() <= 4096 {
+            return text;
+        }
+        n -= 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_repair_failure(
+    index: &remanence_state::CatalogIndex,
+    library: &LibraryRuntime,
+    actor: AuditActor,
+    at: lib::TapeAt,
+    barcode: Option<&str>,
+    session: lib::Id,
+    cursor: remanence_library::TapePosition,
+    size: u32,
+    stretch: &InspectionStretch,
+    repair: &pb::SupersedeRepairConfirmation,
+    failure: RepairFailure,
+) -> tonic::Status {
+    use lib::{DiagnosticEntry as Entry, DiagnosticValue as Value};
+    let tape = at.tape.uuid;
+    let files = stretch.placement.as_deref().expect("confirmed placement");
+    let file_at = |lba: u64| files.iter().find(|f| f.start <= lba && lba <= f.mark);
+    let mut detail = crate::append_admission::tape_fence_detail(barcode, None);
+    detail.0.extend([
+        Entry(
+            "answer".into(),
+            Value::Text(inspection_line(&failure.answer).as_str().into()),
+        ),
+        Entry("boundary_lba".into(), Value::Unsigned(cursor.lba)),
+        Entry(
+            "boundary_partition".into(),
+            Value::Unsigned(cursor.partition.into()),
+        ),
+        Entry("failure".into(), Value::Text(failure.failure.into())),
+        Entry("kind".into(), Value::Text("repair-failure".into())),
+        Entry(
+            "session_id".into(),
+            Value::Bytes(lib::Blob(session.to_vec())),
+        ),
+    ]);
+    if !failure.differences.is_empty() {
+        let positions = failure
+            .differences
+            .iter()
+            .map(|(lba, _)| lba.to_string())
+            .collect::<Vec<_>>();
+        let mut names = failure
+            .differences
+            .iter()
+            .filter_map(|(lba, _)| file_at(*lba))
+            .map(|f| f.name.clone())
+            .collect::<Vec<_>>();
+        names.dedup();
+        detail.0.push(Entry(
+            "positions".into(),
+            Value::Text(failure_list(&positions).as_str().into()),
+        ));
+        detail.0.push(Entry(
+            "files".into(),
+            Value::Text(failure_list(&names).as_str().into()),
+        ));
+    }
+    detail.0.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    if let Err(e) = crate::append_admission::raise_append_fence(
+        library,
+        at.tape,
+        actor,
+        failure.evidence,
+        Some(at),
+        detail,
+    ) {
+        return tonic::Status::unavailable(format!("TornTailRepairFailed: {}. Cannot confirm durable repair-failure fence ({e}). The tape stays closed for writing and readable. This build cannot resume the repair.",failure.answer));
+    }
+    #[cfg(test)]
+    super::tests::plr2bw_stage(library, index, super::tests::RepairStage::Fenced);
+    let mut text = format!(
+        "TornTailRepairFailed: {}. {}.",
+        failure.failure, failure.answer
+    );
+    if !failure.differences.is_empty() {
+        // Only after the fence is durable. Retain the originally protected
+        // files even if the damaged tape's projection has since changed.
+        #[cfg(test)]
+        super::tests::plr2bw_stage(library, index, super::tests::RepairStage::Diagnostic);
+        let (reading, sample) =
+            InspectionStretch::sample(index, library, tape, cursor.lba, size, Some(files));
+        let assessment = sample
+            .map_err(|e| inspection_line(&e.to_string()))
+            .and_then(|sample| {
+                reading.placement.as_ref().map_err(|e| inspection_line(e))?;
+                if !sample.settled() {
+                    return Err("unsettled catalogue or pending library record".into());
+                }
+                Ok(InspectionStretch::protected_files(stretch.first, files)
+                    .zip(sample.outcomes)
+                    .map(|(file, (shown, _))| (file.number, shown))
+                    .collect::<std::collections::BTreeMap<_, _>>())
+            });
+        for (lba, answer) in failure.differences {
+            let file = file_at(lba);
+            let name = file.map_or_else(|| "filemark".into(), |f| inspection_line(&f.name));
+            let condition = match file.filter(|f| {
+                lba < f.mark && f.base_condition() == pb::TornTailCondition::StatementNeeded
+            }) {
+                None => "no data file".into(),
+                Some(f) => match &assessment {
+                    Err(reason) => format!("condition unknown ({reason})"),
+                    Ok(rows) => match rows.get(&f.number).and_then(|row| row.copy_tape.as_ref()) {
+                        Some(copy) => format!("copy recorded on {}", inspection_line(copy)),
+                        None if f
+                            .object_id
+                            .as_ref()
+                            .is_some_and(|id| repair.originals_held.contains(id)) =>
+                        {
+                            "original held (statement)".into()
+                        }
+                        None => "no copy stands now".into(),
+                    },
+                },
+            };
+            text.push_str(&format!(" LBA {lba}, {name}, {answer}, {condition}."));
+        }
+    }
+    tonic::Status::failed_precondition(format!("{text} The tape stays closed for writing and readable. This build cannot resume the repair."))
 }
 
 /// Format evidence for a refusal without parsing or classifying sense text.
@@ -781,6 +1258,7 @@ fn check_repair_conditions(
     repair: &pb::SupersedeRepairConfirmation,
     stretch: &InspectionStretch,
     wire: &pb::TornTailStretch,
+    reject_extra: bool,
 ) -> Result<(), tonic::Status> {
     use pb::TornTailCondition as Condition;
     let refuse = |message: String| tonic::Status::failed_precondition(message);
@@ -818,7 +1296,7 @@ fn check_repair_conditions(
     if let Some(extra) = repair
         .originals_held
         .iter()
-        .find(|id| !required.contains(id))
+        .find(|id| reject_extra && !required.contains(id))
     {
         return Err(refuse(format!("SupersedeStatementMismatch: {} is not a requested object id. Preview supersede-tail again.",inspection_line(extra))));
     }
@@ -1036,6 +1514,30 @@ pub(crate) fn supersede_mounted_tail(
                 .map_err(crate::status_from_state_error)?,
         )
         .map_err(crate::status_from_state_error)?;
+    // Both branches validate the same retained structure. Discarding the
+    // suffix here checks the next file and publishes no tape-log record.
+    let discard_suffix = |lease: &mut remanence_state::TapeAuthorityLease| {
+        if let remanence_parity::ParityConfig::Scheme(scheme) = &parity {
+            let journal = lease
+                .open_structural(size, scheme.clone())
+                .map_err(|e| e.to_string())?;
+            lease
+                .retain_structural_publisher(journal)
+                .map_err(|error| error.to_string())?;
+            lease
+                .with_structural(|lease, rows| {
+                    lease.finish_structural_scope();
+                    crate::append_admission::discard_reconciled_parity_suffix(
+                        rows.ok_or_else(|| "missing retained structural capability".to_string())?,
+                        lease,
+                    )
+                })
+                .map_err(|error| error.to_string())??;
+            #[cfg(test)]
+            super::tests::plr2bw_stage(library, index, super::tests::RepairStage::Discard);
+        }
+        Ok::<_, String>(())
+    };
     let repaired_tail = lease
         .repair_pending()
         .map_err(crate::status_from_state_error)?;
@@ -1110,9 +1612,13 @@ pub(crate) fn supersede_mounted_tail(
             InspectionStretch::sample(index, library, tape_uuid, last.cursor.lba, size, None)
         })
         .unzip();
-    if let Some(phase) = input.as_mut().and_then(|input| input.phases.as_mut()) {
-        phase("Looking after the committed boundary. This can take minutes, up to 3,600 s.");
-    }
+    let mut phases = input.as_mut().and_then(|input| input.phases.take());
+    let mut announce = |line: &str| {
+        if let Some(phase) = &mut phases {
+            phase(line);
+        }
+    };
+    announce("Looking after the committed boundary. This can take minutes, up to 3,600 s.");
     let repair = input.as_ref().and_then(|input| input.confirmation);
     let inspected = if let Some(stretch) = &stretch {
         match inspect_torn_end(
@@ -1372,7 +1878,8 @@ pub(crate) fn supersede_mounted_tail(
         }
         let mut required_confirmation = String::new();
         let mut native_reference = None;
-        if let Some((_, shape, saved)) = &inspected {
+        let mut completed = false;
+        if let Some((_, _, saved)) = &inspected {
             required_confirmation = format!("SUPERSEDE {label}");
             let at = library
                 .native_reference(&snapshot)
@@ -1411,6 +1918,7 @@ pub(crate) fn supersede_mounted_tail(
                     repair,
                     stretch.as_ref().expect("rule 1 stretch"),
                     inspection_stretch.as_ref().expect("rule 1 files"),
+                    true,
                 )?;
                 check_repair_fences(library, tape_uuid)?;
 
@@ -1456,7 +1964,7 @@ pub(crate) fn supersede_mounted_tail(
                         Value::Unsigned(saved.positions.len() as u64),
                     ),
                 ]);
-                crate::append_admission::raise_append_fence(
+                let own = crate::append_admission::raise_append_fence(
                     library,
                     at.tape,
                     actor.clone(),
@@ -1484,7 +1992,12 @@ pub(crate) fn supersede_mounted_tail(
                 };
                 lease
                     .preflight_repair(
-                        session_id, crash_time, cursor.lba, &at, empty_tail, structural,
+                        session_id,
+                        crash_time.clone(),
+                        cursor.lba,
+                        &at,
+                        empty_tail,
+                        structural,
                     )
                     .map_err(|e| failure(format!("repair publication preflight: {e}")))?;
 
@@ -1502,11 +2015,12 @@ pub(crate) fn supersede_mounted_tail(
                         ack.at.sequence
                     )));
                 }
+                let mut citation = None;
                 let receipt = library
                     .append(|authority, view| {
-                        authority.supersede_tail(
+                        let appended = authority.supersede_tail(
                             lib::SupersedeTail {
-                                at,
+                                at: at.clone(),
                                 operation: None,
                                 session_id: Some(session_id),
                                 preview_digest: Some(empty_tail.1),
@@ -1515,7 +2029,10 @@ pub(crate) fn supersede_mounted_tail(
                             actor.clone(),
                             SourceLayer::Layer5,
                             view,
-                        )
+                        )?;
+                        citation = authority
+                            .with_fold(|fold| fold.supersede(appended.receipt.sequence).cloned());
+                        Ok(appended)
                     })
                     .map_err(|e| failure(e.to_string()))?;
                 if receipt.sequence == 0 {
@@ -1523,6 +2040,7 @@ pub(crate) fn supersede_mounted_tail(
                 }
                 // Step 5. Keep the mounted generation unchanged. Only the daemon
                 // can be carrying another cartridge's calibration hook.
+                announce("Reloading and checking the tape.");
                 let standalone = cfg.mounted_endpoint.is_some();
                 #[cfg(test)]
                 let before = drive.media_write_dispatch_count();
@@ -1544,16 +2062,163 @@ pub(crate) fn supersede_mounted_tail(
                         ._calibration_store;
                     install_volume_fence(drive, store, tape_uuid);
                 }
-                let change = if repair.shape != *shape as i32 {
-                    format!(
-                        " The shape changed from {} to {}.",
-                        repair.shape().as_str_name(),
-                        shape.as_str_name()
-                    )
-                } else {
-                    String::new()
+
+                #[cfg(test)]
+                super::tests::plr2bw_stage(library, index, super::tests::RepairStage::Prepared);
+                // Step 6. Only the bound generation and the LOCATE's own
+                // position report can authorize the final approach.
+                announce("Locating the committed filemark.");
+                let proof = final_approach(drive, tape_uuid, cursor)?;
+                let protected = stretch.as_ref().expect("confirmed stretch");
+                // Step 7. The decision runs without issuing commands. Arm only
+                // when the final two whole readings agree.
+                announce("Checking the stretch conditions and writing one filemark.");
+                let before = drive.media_write_dispatch_count();
+                protected.decide(index, library, tape_uuid, cursor.lba, size, repair)?;
+                #[cfg(test)]
+                super::tests::plr2bw_before_permit(library, index, drive);
+                drive
+                    .install_recovery_permit(proof)
+                    .map_err(|e| failure(format!("repair permit: {e}")))?;
+                let written = drive.write_filemarks(1);
+                let delta = drive.media_write_dispatch_count() - before;
+                let evidence = drive.last_command_outcome().map(|o| &o.evidence);
+                #[cfg(test)]
+                super::tests::plr2bw_stage(
+                    library,
+                    index,
+                    super::tests::RepairStage::Write(
+                        delta,
+                        written
+                            .as_ref()
+                            .err()
+                            .map(|e| e.completion_evidence())
+                            .or_else(|| evidence.cloned())
+                            .unwrap(),
+                    ),
+                );
+                let write_result = match written {
+                    Err(e)
+                        if delta == 0
+                            && e.completion_evidence().dispatch
+                                == remanence_library::outcome::Dispatch::NotIssued =>
+                    {
+                        return Err(failure(format!("repair WRITE FILEMARKS not issued: {e}")));
+                    }
+                    Err(e) => Err(RepairFailure::io("write-filemarks", "WRITE FILEMARKS", &e)),
+                    Ok(_)
+                        if delta != 1
+                            || !evidence.is_some_and(|e| {
+                                e.opcode == Some(0x10)
+                                    && e.dispatch == remanence_library::outcome::Dispatch::Issued
+                                    && !e.failed
+                            }) =>
+                    {
+                        Err(RepairFailure::new(
+                            "write-filemarks",
+                            "missing single WRITE FILEMARKS completion".into(),
+                            evidence,
+                        ))
+                    }
+                    Ok(_) => Ok(()),
                 };
-                return Err(failure(format!("SupersedeRepairInterim: this development build stops the repair after step 5.{change}")));
+                // Step 8. This proof also decides informational EW/EOM success.
+                let result = write_result.and_then(|()| {
+                    announce(concat!(
+                        "Reading back the stretch and proving the end of data. ",
+                        "SPACE can take up to 3,600 s."
+                    ));
+                    prove_rewrite(
+                        drive,
+                        cursor,
+                        protected.first.expect("checked stretch"),
+                        saved,
+                        size,
+                    )
+                });
+                if let Err(error) = result {
+                    return Err(record_repair_failure(
+                        index,
+                        library,
+                        actor,
+                        at,
+                        tape.voltag.as_deref(),
+                        session_id,
+                        cursor,
+                        size,
+                        protected,
+                        repair,
+                        error,
+                    ));
+                }
+
+                // Step 9. Verify the record selected by the actual receipt
+                // before publishing a citation, while retaining this lease.
+                let publication = (|| {
+                    if let Some(time) = crash_time {
+                        if !receipt.synced
+                            || !citation.is_some_and(|got| {
+                                got.at == at
+                                    && got.at.sequence <= sequence
+                                    && got.session_id == Some(session_id)
+                                    && got.tail_file_count == 0
+                                    && got.preview_digest == Some(empty_tail.1)
+                            })
+                        {
+                            return Err("invalid crash acknowledgement receipt".to_string());
+                        }
+                        lease
+                            .end_session(
+                                session_id,
+                                time,
+                                remanence_state::tape_log::SessionEndReason::CrashRecovered,
+                                Some(receipt.sequence),
+                                std::iter::empty(),
+                            )
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        lease
+                            .record_session_tail_eod(cursor.lba)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    discard_suffix(&mut lease)?;
+                    Ok::<_, String>(())
+                })();
+                if let Err(error) = publication {
+                    if lease.ensure_abandonment_allowed().is_err() {
+                        crate::write_owner::raise_tape_io_fence(
+                            index,
+                            cfg,
+                            remanence_state::TapeIoFenceInput {
+                                tape_uuid,
+                                barcode: tape.voltag,
+                                reason: "AuthorityAmbiguous".into(),
+                                evidence_json: Some(serde_json::json!({"error":error}).to_string()),
+                            },
+                            drive.endpoint().durable_key().filter(|key| {
+                                matches!(key, remanence_library::DriveKey::Standalone { .. })
+                            }),
+                            None,
+                        )
+                        .map_err(crate::status_from_state_error)?;
+                    }
+                    return Err(Status::unavailable(error));
+                }
+                index
+                    .project_tape_log(&lease.freeze().map_err(crate::status_from_state_error)?)
+                    .map_err(crate::status_from_state_error)?;
+                // Step 10. Resolve the whole entry set before releasing any
+                // candidate. The repair's own fence is always last.
+                release_recovery_fences(
+                    library,
+                    tape_uuid,
+                    suffix_fences,
+                    false,
+                    Some(own.sequence),
+                    actor,
+                    "operator acknowledgment and successful physical tail recovery",
+                )?;
+                completed = true;
             }
             native_reference = Some(current);
         } else if confirmation_supplied {
@@ -1586,40 +2251,48 @@ pub(crate) fn supersede_mounted_tail(
                 },
             }
         };
-        return Ok(SupersedeResult::InspectionOnly {
-            required_confirmation,
-            inspection: crate::pb::TornTailInspection {
-                native_reference,
-                site: if inspected.is_some() {
-                    "inspection"
-                } else {
-                    site
-                }
-                .into(),
-                cursor_partition: cursor.partition,
-                cursor_lba: cursor.lba,
-                file_start_lba: record.file_start_lba,
-                failing_lba: record.failing_lba,
-                blocks_read: record.blocks_read,
-                read_sense: record
-                    .read
-                    .current_sense()
-                    .map_or_else(String::new, |sense| {
-                        format!("{:02x}/{:02x}/{:02x}", sense.key, sense.asc, sense.ascq)
-                    }),
-                accounted_bytes: record.read.transferred_bytes,
-                host_bytes: record.read.host_transferred_bytes,
-                head: inspection_line(&head),
-                named_files,
-                shape: inspected.as_ref().map_or(0, |(_, shape, _)| *shape as i32),
-                stretch: inspection_stretch,
-                path: if inspected.is_some() {
-                    crate::pb::SupersedePath::Repair as i32
-                } else {
-                    0
-                },
+        let inspection = crate::pb::TornTailInspection {
+            native_reference,
+            site: if inspected.is_some() {
+                "inspection"
+            } else {
+                site
+            }
+            .into(),
+            cursor_partition: cursor.partition,
+            cursor_lba: cursor.lba,
+            file_start_lba: record.file_start_lba,
+            failing_lba: record.failing_lba,
+            blocks_read: record.blocks_read,
+            read_sense: record
+                .read
+                .current_sense()
+                .map_or_else(String::new, |sense| {
+                    format!("{:02x}/{:02x}/{:02x}", sense.key, sense.asc, sense.ascq)
+                }),
+            accounted_bytes: record.read.transferred_bytes,
+            host_bytes: record.read.host_transferred_bytes,
+            head: inspection_line(&head),
+            named_files,
+            shape: inspected.as_ref().map_or(0, |(_, shape, _)| *shape as i32),
+            stretch: inspection_stretch,
+            path: if inspected.is_some() {
+                crate::pb::SupersedePath::Repair as i32
+            } else {
+                0
             },
-            sequence,
+        };
+        return Ok(if completed {
+            SupersedeResult::Repaired {
+                inspection,
+                sequence,
+            }
+        } else {
+            SupersedeResult::InspectionOnly {
+                inspection,
+                required_confirmation,
+                sequence,
+            }
         });
     }
     let whole_end = match admission.expect("hand-off to admission") {
@@ -1870,23 +2543,7 @@ pub(crate) fn supersede_mounted_tail(
                 )
                 .map_err(|e| e.to_string())?;
         }
-        if let remanence_parity::ParityConfig::Scheme(scheme) = &parity {
-            let journal = lease
-                .open_structural(size, scheme.clone())
-                .map_err(|e| e.to_string())?;
-            lease
-                .retain_structural_publisher(journal)
-                .map_err(|error| error.to_string())?;
-            lease
-                .with_structural(|lease, rows| {
-                    lease.finish_structural_scope();
-                    crate::append_admission::discard_reconciled_parity_suffix(
-                        rows.ok_or_else(|| "missing retained structural capability".to_string())?,
-                        lease,
-                    )
-                })
-                .map_err(|error| error.to_string())??;
-        }
+        discard_suffix(&mut lease)?;
         if repaired_tail {
             let expected = last
                 .as_ref()
@@ -2000,6 +2657,105 @@ pub(crate) fn cut_after_recovery_effect(library: [u8; 16]) {
 #[cfg(test)]
 fn take_effect_cut(library: [u8; 16]) -> bool {
     effect_cuts().lock().unwrap().remove(&library)
+}
+
+#[cfg(test)]
+pub(super) fn check_linear_placement() {
+    // Independent oracle from the original per-file restore derivation.
+    fn original(
+        files: &[remanence_state::TapeFileRecord],
+        c: u64,
+    ) -> Result<Vec<PlacedFile>, String> {
+        let mut placed = Vec::new();
+        for file in files {
+            let start =
+                super::restore::derive_physical_file_start_lba(files, file.tape_file_number)
+                    .ok_or_else(|| {
+                        format!(
+                            "catalogue cannot place file {} before LBA {c}",
+                            file.tape_file_number
+                        )
+                    })?;
+            if start >= c {
+                return Err(format!(
+                    "catalogue records file {} at or after the committed boundary LBA {c}",
+                    file.tape_file_number
+                ));
+            }
+            let mark = start
+                .checked_add(file.block_count)
+                .ok_or_else(|| format!("catalogue file placement overflows before LBA {c}"))?;
+            let name = match &file.object_id {
+                Some(id) => format!("object {id}"),
+                None => format!("{} file {}", file.kind, file.tape_file_number),
+            };
+            placed.push(PlacedFile {
+                start,
+                mark,
+                number: file.tape_file_number,
+                name,
+                kind: file.kind.clone(),
+                object_id: file.object_id.clone(),
+            });
+        }
+        if placed.last().and_then(|f| f.mark.checked_add(1)) != Some(c) {
+            return Err(format!(
+                "catalogue's last file does not end at committed boundary LBA {c}"
+            ));
+        }
+        Ok(placed)
+    }
+
+    use remanence_state::TapeFileRecord;
+    for (counts, boundary) in [
+        (&[(0, 1), (1, 4), (2, 0)][..], 8),
+        (&[(0, 1), (2, 1)], 4),
+        (&[(1, 1)], 2),
+        (&[(0, 1), (1, 1)], 2),
+        (&[(0, 4), (1, 1)], 2),
+        (&[(0, 1), (1, u64::MAX)], 4),
+        (&[(0, u64::MAX), (1, 1)], u64::MAX),
+        (&[(0, u64::MAX)], u64::MAX),
+        (&[(0, 1), (1, 2)], 9),
+        (&[], 1),
+    ] {
+        let rows = counts
+            .iter()
+            .map(|&(n, blocks)| TapeFileRecord {
+                tape_uuid: vec![0; 16],
+                tape_file_number: n,
+                block_count: blocks,
+                kind: if n == 0 { "bootstrap" } else { "object" }.into(),
+                object_id: (n != 0).then(|| n.to_string()),
+                canonical_metadata_hash: None,
+                canonical_metadata_hash_algorithm: None,
+            })
+            .collect::<Vec<_>>();
+        let facts = |files: Vec<PlacedFile>| {
+            files
+                .into_iter()
+                .map(|p| (p.start, p.mark, p.number, p.name, p.kind, p.object_id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            InspectionStretch::place(&rows, boundary).map(facts),
+            original(&rows, boundary).map(facts),
+            "{counts:?}, C={boundary}"
+        );
+    }
+}
+
+#[cfg(test)]
+pub(super) fn check_failure_lists() {
+    let name = "表".repeat(680);
+    let list = failure_list(&vec![name.clone(); 70]);
+    assert_eq!(list, format!("{name}, {name}, +68"));
+    assert!(list.len() <= 4096);
+    assert_eq!(failure_list(&["表".repeat(1366)]), "+1");
+    assert_eq!(
+        failure_list(&vec!["x".into(); 65]),
+        format!("{}, +1", ["x"; 64].join(", "))
+    );
 }
 
 #[cfg(test)]

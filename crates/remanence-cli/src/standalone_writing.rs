@@ -169,9 +169,11 @@ pub(super) fn dispatch(
                 original_held,
             } => {
                 let mut inspection_error = None;
+                let mut preview_shape = None;
                 let outcome = backend.supersede_tail_repair(acknowledge_tape, |expected, found, inspection| {
                         if let Some(inspection) = inspection {
                             use crate::torn_tail_inspection::{confirm_repair, inspection_json, render};
+                            preview_shape = Some(inspection.shape());
                             let preview = render(&Uuid::from_bytes(uuid).to_string(), &inspection_json(inspection));
                             let answer = (|| {
                                 if cli.json {
@@ -207,6 +209,20 @@ pub(super) fn dispatch(
                 match outcome {
                     remanence_api::SupersedeTailOutcome::Superseded(discarded) => {
                         Ok(json!({"discarded_object_ids": discarded}))
+                    }
+                    remanence_api::SupersedeTailOutcome::Repaired {
+                        inspection,
+                        tape_log_sequence,
+                    } => {
+                        let mut result = json!({"repaired":true,"tape_log_sequence":tape_log_sequence,
+                            "inspection":crate::torn_tail_inspection::inspection_json(&inspection)});
+                        if !cli.json {
+                            result["message"] = json!(crate::torn_tail_inspection::repair_success(
+                                preview_shape.expect("repair preview"),
+                                inspection.shape()
+                            ));
+                        }
+                        Ok(result)
                     }
                     remanence_api::SupersedeTailOutcome::InspectionOnly {
                         inspection,

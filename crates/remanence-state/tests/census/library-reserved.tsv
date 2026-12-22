@@ -38,6 +38,7 @@ crates/remanence-api/src/pool_write/capacity.rs::ensure_selected_tape_accepts_wr
 crates/remanence-api/src/pool_write/selection.rs::admit_pinned_tape_for_write_session::library_log	3
 crates/remanence-api/src/pool_write/selection.rs::select_tape_in_pool_with_policy_and_eligibility::library_log	1
 crates/remanence-api/src/tape_admission.rs::<module>::library_log	1
+crates/remanence-api/src/write_owner/mounted_commands.rs::settle_audit::library_log	1
 crates/remanence-api/src/write_owner/placement.rs::mounted_admission_inner::library_log	2
 crates/remanence-api/src/write_owner/read_session.rs::handle_drive_open_read::library_log	4
 crates/remanence-api/src/write_owner/read_session.rs::session_open_reject_tape_io_fences::library_log	2

@@ -20983,6 +20983,15 @@ pub(crate) fn plr2a2a_service(
             completed: true,
             ..Default::default()
         }),
+        super::tail_recovery::SupersedeResult::Repaired {
+            inspection,
+            sequence,
+        } => Ok(pb::SupersedeTailResponse {
+            completed: true,
+            inspection: Some(inspection),
+            tape_log_sequence: sequence,
+            ..Default::default()
+        }),
         super::tail_recovery::SupersedeResult::InspectionOnly {
             inspection,
             sequence,
@@ -21366,6 +21375,47 @@ async fn plr2bw_send(
     result
 }
 
+/// Hold one actor over preview, confirmation and any later attempt.
+pub(crate) struct Plr2bwSeated {
+    tx: mpsc::Sender<DriveCommand>,
+    serial: String,
+    _store: CalibrationControlStore,
+}
+impl Plr2bwSeated {
+    pub(crate) fn new(state: &StateHandle, mut library: remanence_library::LibraryHandle) -> Self {
+        let serial = library.library().serial.clone();
+        let cfg = test_state_write_owner_config(
+            state,
+            &library,
+            library_snapshot_cell(library.library().clone()),
+        );
+        let drive = library.open_drive(0x100, &cfg.policy).unwrap();
+        let store = cfg.calibration_store.clone();
+        let tx = spawn_drive_actor(0x100, drive, cfg);
+        Self {
+            tx,
+            serial,
+            _store: store,
+        }
+    }
+    pub(crate) async fn call(
+        &self,
+        barcode: &str,
+        drive_serial: &str,
+        request: pb::SupersedeTailRequest,
+    ) -> Result<pb::SupersedeTailResponse, Status> {
+        plr2bw_send(
+            &self.tx,
+            &self.serial,
+            barcode,
+            drive_serial,
+            false,
+            request,
+        )
+        .await
+    }
+}
+
 /// Drive the very same structural heads through the library actor, including an open parity epoch.
 pub(crate) async fn plr2bw_library_head(
     state: &StateHandle,
@@ -21724,14 +21774,11 @@ pub(crate) fn plr2bw_invalid_echoes(
     cases
 }
 
-pub(crate) const PLR2BW_INTERIM: &str =
-    "SupersedeRepairInterim: this development build stops the repair after step 5.";
-
 #[tokio::test]
-async fn plr2bw_a6_daemon_binding_and_b6_interim() {
+async fn plr2bw_a6_daemon_binding_and_c2() {
     let tape = [0xd2; 16];
     use remanence_state::library_log::Tag;
-    // Each successful confirmation leaves a repair fence. Recreate the same
+    // Each successful confirmation replaces the suffix. Recreate the same
     // initial fixture for each independent physical suffix change.
     for (ended, change) in [
         (false, None),
@@ -21749,6 +21796,7 @@ async fn plr2bw_a6_daemon_binding_and_b6_interim() {
             .find_map(|file| file.object_id)
             .unwrap();
         let before = plr2a2a_daemon_recovery_tags(&f.state);
+        let cmd_start = f.commands.borrow().len();
         let start = f.world.lock().unwrap().command_log.len();
         let preview = f
             .call(plr2bw_request(tape, f.sequence, "PLR002L9", false))
@@ -21776,16 +21824,17 @@ async fn plr2bw_a6_daemon_binding_and_b6_interim() {
                     media.missing_eod_sense = None;
                 }
             }
-            let status = f.call(valid.clone()).await.unwrap_err();
             if missing_mark {
-                assert!(status.message().starts_with(PLR2BW_INTERIM), "{status}");
-                assert!(
-                    status.message().contains("TORN_FILE")
-                        && status.message().contains("NOTHING_READABLE"),
-                    "{status}"
+                assert_eq!(
+                    valid.repair.as_ref().unwrap().shape(),
+                    pb::TornTailShape::TornFile
                 );
-                expected_tags.extend([Tag::FenceRaised, Tag::SupersedeTail]);
+                let reply = f.call(valid.clone()).await.unwrap();
+                plr2bw_repaired(&reply, &valid, pb::TornTailShape::NothingReadable);
+                assert_eq!(reply.inspection.unwrap().blocks_read, 0);
+                expected_tags.extend([Tag::FenceRaised, Tag::SupersedeTail, Tag::FenceReleased]);
             } else {
+                let status = f.call(valid.clone()).await.unwrap_err();
                 assert!(status.message().starts_with("TailPreviewPathChanged: the preview's path was REPAIR, this call's is WHOLE_END."), "{status}");
             }
         } else {
@@ -21798,21 +21847,18 @@ async fn plr2bw_a6_daemon_binding_and_b6_interim() {
                 assert_eq!(error.code(), tonic::Code::FailedPrecondition);
             }
             assert_eq!(plr2a2a_daemon_recovery_tags(&f.state), before);
-            let status = f.call(valid.clone()).await.unwrap_err();
-            assert_eq!(status.message(), PLR2BW_INTERIM);
-            expected_tags.extend([Tag::FenceRaised, Tag::SupersedeTail]);
+            let reply = f.call(valid.clone()).await.unwrap();
+            plr2bw_repaired(&reply, &valid, valid.repair.as_ref().unwrap().shape());
+            assert_eq!(reply.inspection, preview.inspection);
+            expected_tags.extend([Tag::FenceRaised, Tag::SupersedeTail, Tag::FenceReleased]);
         }
         if change != Some(false) {
-            let runtime = f.state.library_runtime();
-            let n = plr2bw_assert_repair_stands(&runtime, tape);
-            let mark = f.commands.borrow().len();
-            let reply = f.call(valid).await;
-            let ops = f.commands.borrow()[mark..]
-                .iter()
-                .map(|c| c[0])
-                .collect::<Vec<_>>();
-            plr2bw_assert_guard(reply, &plr2bw_incomplete_refusal(f.cursor, n), &ops);
-            assert_eq!(n, plr2bw_assert_repair_stands(&runtime, tape));
+            assert!(f
+                .state
+                .library_runtime()
+                .active_tape_fences(tape)
+                .is_empty());
+            plr2bw_one_mark(&f.commands.borrow()[cmd_start..]);
         }
         assert_eq!(plr2a2a_daemon_recovery_tags(&f.state), expected_tags);
         assert_eq!(
@@ -21820,7 +21866,7 @@ async fn plr2bw_a6_daemon_binding_and_b6_interim() {
                 .iter()
                 .filter(|c| matches!(c.opcode, 0x0a | 0x10 | 0x19))
                 .count(),
-            0
+            usize::from(change != Some(false))
         );
     }
 }
@@ -21975,6 +22021,24 @@ impl Plr2bwDaemon {
         plr2bw_echo(PLR2BW_B, &preview, vec![id])
     }
 
+    fn assert_repaired(
+        &self,
+        mut before: Vec<library_log::Tag>,
+        start: usize,
+        reply: pb::SupersedeTailResponse,
+        request: &pb::SupersedeTailRequest,
+    ) {
+        use library_log::Tag;
+        before.extend([Tag::FenceRaised, Tag::SupersedeTail, Tag::FenceReleased]);
+        assert_eq!(plr2a2a_daemon_recovery_tags(&self.state), before);
+        assert!(self
+            .state
+            .library_runtime()
+            .active_tape_fences(PLR2BW_B)
+            .is_empty());
+        plr2bw_one_mark(&self.commands.borrow()[start..]);
+        plr2bw_repaired(&reply, request, request.repair.as_ref().unwrap().shape());
+    }
     fn assert_stopped(&self, mut before: Vec<library_log::Tag>, start: usize) {
         use library_log::Tag;
         before.extend([Tag::FenceRaised, Tag::SupersedeTail]);
@@ -21999,16 +22063,27 @@ async fn plr2bw_b5_daemon_transition() {
         .unwrap()
         .ready_transition_after_load = true;
     let start = f.commands.borrow().len();
-    let result = f.call(valid).await;
+    let runtime = f.state.library_runtime();
+    let prior = f.calibration_store.row(PLR2BW_B);
+    plr2bw_watch(&runtime, false, |rt, _, event| {
+        if matches!(event, RepairStage::Prepared) {
+            plr2bw_assert_repair_stands(rt, PLR2BW_B);
+        }
+    });
+    let result = f.call(valid.clone()).await;
+    assert!(matches!(
+        plr2bw_stages(&runtime).first(),
+        Some(RepairStage::Prepared)
+    ));
     let commands = f.commands.borrow()[start..].to_vec();
-    plr2bw_reload_sequence(&commands, false, false);
+    plr2bw_reload_sequence(&commands[..commands.len() - 16], false, false);
     plr2bw_reload_records(
         f.state.paths(),
         f.state.library_runtime().manifest().library_uuid(),
         false,
     );
-    f.assert_stopped(before, start);
-    assert_eq!(result.unwrap_err().message(), PLR2BW_INTERIM);
+    plr2bw_epoch(&f.calibration_store, prior);
+    f.assert_repaired(before, start, result.unwrap(), &valid);
 }
 
 #[tokio::test]
@@ -22103,6 +22178,7 @@ async fn plr2bw_b8_seated_retry_replaces_previous_volume() {
         .lock()
         .unwrap()
         .put_tape_in_drive(0x100, "PLR001L9", Some(0x400), first);
+    plr2bw_calibrate_b(&f.calibration_store);
     let a = f.calibration_store.row(PLR2BW_A);
     let arrived = |tape, barcode| {
         plr2bw_send(
@@ -22142,25 +22218,44 @@ async fn plr2bw_b8_seated_retry_replaces_previous_volume() {
     let before = plr2a2a_daemon_recovery_tags(&f.state);
     let valid = f.valid().await;
     let start = f.commands.borrow().len();
-    let result = f.call(valid).await;
-    let installs = plr2bw_take_installs(library);
-    assert_eq!(installs.len(), 1, "expected B install after reload");
-    let (tape, store, at) = &installs[0];
-    assert_eq!(*tape, PLR2BW_B);
+    let runtime = f.state.library_runtime();
+    let prior = f.calibration_store.row(PLR2BW_B);
+    let unchanged = f.calibration_store.row(PLR2BW_A);
+    let observed = Arc::new(Mutex::new(None));
+    let saved = observed.clone();
+    let captured = f.calibration_store.clone();
+    plr2bw_watch(&runtime, false, move |rt, _, event| {
+        if matches!(event, RepairStage::Prepared) {
+            let installs = plr2bw_take_installs(library);
+            assert_eq!(installs.len(), 1, "expected B install after reload");
+            let (tape, store, at) = &installs[0];
+            assert_eq!(*tape, PLR2BW_B);
+            assert_eq!(captured.rows(), harvested);
+            assert_eq!(store.rows(), harvested);
+            plr2bw_assert_repair_stands(rt, PLR2BW_B);
+            *saved.lock().unwrap() = Some((store.clone(), *at));
+        }
+    });
+    let result = f.call(valid.clone()).await;
+    assert!(matches!(
+        plr2bw_stages(&runtime).first(),
+        Some(RepairStage::Prepared)
+    ));
+    let (store, at) = observed.lock().unwrap().take().unwrap();
     let world = f.world.lock().unwrap();
-    assert_eq!(*at, world.command_log.len());
+    assert_eq!(at + 16, world.command_log.len());
     assert_eq!(
-        world.command_log[at - 10..]
+        world.command_log[at - 10..at]
             .iter()
             .map(|c| c.opcode)
             .collect::<Vec<_>>(),
         [1, 0x92, 0x34, 8, 1, 5, 0x1a, 0x15, 5, 0x1a]
     );
     drop(world);
-    assert_eq!(f.calibration_store.rows(), harvested);
-    assert_eq!(store.rows(), harvested);
-    f.assert_stopped(before, start);
-    assert_eq!(result.unwrap_err().message(), PLR2BW_INTERIM);
+    plr2bw_epoch(&f.calibration_store, prior);
+    assert_eq!(f.calibration_store.row(PLR2BW_A), unchanged);
+    assert_eq!(f.calibration_store.rows(), store.rows());
+    f.assert_repaired(before, start, result.unwrap(), &valid);
     // An independent open would have the same snapshot but miss this change.
     f.calibration_store.record_map_evicted(PLR2BW_B).unwrap();
     assert_eq!(store.rows(), f.calibration_store.rows());
@@ -22224,4 +22319,272 @@ pub(crate) fn plr2bw_assert_copy_read(library: TapeUuid, projected: usize, typed
             }
         )]
     );
+}
+
+#[test]
+fn plr2bw_f1_linear_placement() {
+    super::tail_recovery::check_linear_placement();
+}
+
+/// Only the owning library's drive thread runs its observer. Never hold the
+/// registry mutex over a fixture callback, SQL or a runtime acquisition.
+#[derive(Clone, Debug)]
+pub(crate) enum RepairStage {
+    Prepared,
+    Before(usize),
+    CatchUp,
+    Sample {
+        stamp: Option<(u64, u64)>,
+        pending: Option<TapeUuid>,
+        unsettled: bool,
+        outcomes: Vec<(pb::TornTailStretchFile, Option<TapeUuid>)>,
+    },
+    Permit,
+    Write(u64, remanence_library::outcome::CompletionEvidence),
+    Fenced,
+    Diagnostic,
+    Discard,
+}
+type RepairAction =
+    Box<dyn FnMut(&library_runtime::LibraryRuntime, &CatalogIndex, &RepairStage) + Send>;
+struct RepairObserver {
+    action: RepairAction,
+    stages: Vec<RepairStage>,
+    reject: bool,
+}
+static REPAIR_OBSERVERS: std::sync::LazyLock<Mutex<HashMap<TapeUuid, RepairObserver>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn plr2bw_watch(
+    runtime: &library_runtime::LibraryRuntime,
+    reject: bool,
+    action: impl FnMut(&library_runtime::LibraryRuntime, &CatalogIndex, &RepairStage) + Send + 'static,
+) {
+    assert!(REPAIR_OBSERVERS
+        .lock()
+        .unwrap()
+        .insert(
+            runtime.manifest().library_uuid(),
+            RepairObserver {
+                action: Box::new(action),
+                stages: vec![],
+                reject
+            }
+        )
+        .is_none());
+}
+pub(crate) fn plr2bw_stages(runtime: &library_runtime::LibraryRuntime) -> Vec<RepairStage> {
+    let observer = REPAIR_OBSERVERS
+        .lock()
+        .unwrap()
+        .remove(&runtime.manifest().library_uuid());
+    observer.expect("repair observer returned by drive").stages
+}
+pub(super) fn plr2bw_stage(
+    runtime: &library_runtime::LibraryRuntime,
+    index: &CatalogIndex,
+    event: RepairStage,
+) {
+    let key = runtime.manifest().library_uuid();
+    let observer = REPAIR_OBSERVERS.lock().unwrap().remove(&key);
+    if let Some(mut observer) = observer {
+        (observer.action)(runtime, index, &event);
+        observer.stages.push(event);
+        REPAIR_OBSERVERS.lock().unwrap().insert(key, observer);
+    }
+}
+pub(super) fn plr2bw_before_permit(
+    runtime: &library_runtime::LibraryRuntime,
+    index: &CatalogIndex,
+    drive: &mut DriveHandle,
+) {
+    struct Reject;
+    impl remanence_library::MediaWriteFence for Reject {
+        fn fence_media_write(&mut self) -> Result<(), remanence_library::MediaWriteFenceError> {
+            Err(remanence_library::MediaWriteFenceError::new(
+                "C3 refused epoch",
+            ))
+        }
+    }
+    if REPAIR_OBSERVERS
+        .lock()
+        .unwrap()
+        .get(&runtime.manifest().library_uuid())
+        .is_some_and(|o| o.reject)
+    {
+        drive.install_media_write_fence(Box::new(Reject));
+    }
+    plr2bw_stage(runtime, index, RepairStage::Permit);
+}
+
+pub(crate) fn plr2bw_repaired(
+    reply: &pb::SupersedeTailResponse,
+    request: &pb::SupersedeTailRequest,
+    shape: pb::TornTailShape,
+) {
+    assert!(reply.completed && reply.found.is_empty());
+    let current = reply.inspection.as_ref().unwrap();
+    let binding = request.repair.as_ref().unwrap();
+    assert_eq!(current.native_reference, binding.preview_reference);
+    assert_eq!(current.shape(), shape);
+    assert_eq!(current.path(), pb::SupersedePath::Repair);
+    assert_eq!(
+        Some(reply.tape_log_sequence),
+        request.observed_tape_log_sequence
+    );
+    let at = current
+        .native_reference
+        .as_ref()
+        .unwrap()
+        .binding
+        .as_ref()
+        .unwrap();
+    assert_eq!(Some(current.cursor_partition), at.cursor_partition);
+    assert_eq!(Some(current.cursor_lba), at.cursor_lba);
+}
+pub(crate) fn plr2bw_one_mark(commands: &[Vec<u8>]) {
+    let writes = commands
+        .iter()
+        .filter(|cmd| matches!(cmd[0], 0x0a | 0x10 | 0x19 | 0x80 | 0x8a))
+        .map(Vec::as_slice)
+        .collect::<Vec<_>>();
+    assert_eq!(writes, [[0x10, 0, 0, 0, 1, 0]], "one synchronous filemark");
+}
+
+fn plr2bw_epoch(store: &CalibrationControlStore, prior: VolumeCalibrationRow) {
+    let after = store.row(PLR2BW_B);
+    assert_eq!(after.write_epoch, prior.write_epoch + 1, "B write epoch");
+    assert_eq!(after.state, VolumeCalibrationState::Uncalibrated);
+    assert!(after.calibration_generation > prior.calibration_generation);
+}
+
+#[test]
+fn plr2bw_c3_bounded_failure_lists() {
+    super::tail_recovery::check_failure_lists();
+}
+
+fn plr2bw_calibrate_b(store: &CalibrationControlStore) {
+    let epoch = store.row(PLR2BW_B).write_epoch;
+    store.record_harvest_success(PLR2BW_B, epoch).unwrap();
+    assert_eq!(
+        store.row(PLR2BW_B).state,
+        VolumeCalibrationState::Calibrated
+    );
+}
+
+#[tokio::test]
+async fn plr2bw_c8_seated_without_load_harvest() {
+    let f = Plr2bwDaemon::new(false, false).await;
+    let before = plr2a2a_daemon_recovery_tags(&f.state);
+    plr2bw_calibrate_b(&f.calibration_store);
+    let prior = f.calibration_store.row(PLR2BW_B);
+    let req = f.valid().await;
+    assert_eq!(f.calibration_store.row(PLR2BW_B), prior);
+    let start = f.commands.borrow().len();
+    let result = f.call(req.clone()).await;
+    plr2bw_epoch(&f.calibration_store, prior);
+    f.assert_repaired(before, start, result.unwrap(), &req);
+}
+
+thread_local! {
+    static PLR2BW_AUDIT: std::cell::RefCell<Option<Vec<(Uuid,remanence_state::AuditEvent)>>> = const { std::cell::RefCell::new(None) };
+}
+pub(super) fn plr2bw_audit(id: Uuid, event: &remanence_state::AuditEvent) {
+    PLR2BW_AUDIT.with_borrow_mut(|log| {
+        if let Some(log) = log {
+            log.push((id, event.clone()));
+        }
+    });
+}
+
+/// Each case owns a newly opened, still outstanding audit. Damage only the
+/// SQL view for the last case, after committing the typed write fence.
+#[test]
+fn plr2bw_c6_direct_settlement() {
+    use remanence_state::{library_log::FenceCause, AuditEvent};
+    let tape = [94; 16];
+    for case in ["ordinary", "repair", "repair-failure", "unavailable"] {
+        let typed = crate::tests::TypedRoot::open_with_tapes(&[(tape, "SETTLE94L9")]);
+        let mut index = typed.catalog().write_handle();
+        let world = Arc::new(Mutex::new(VirtualWorld::single_drive(
+            "C6", 0x100, "C6D", 0x400, 1,
+        )));
+        let library = open_model_library(world);
+        let mut cfg = test_typed_write_owner_config(
+            &typed,
+            &library,
+            library_snapshot_cell(library.library().clone()),
+        );
+        let (mut drive, _) = b3b_carrier_tests::drive_with_failure(255, 0, None);
+        cfg.placement = ActorPlacement::Mounted(MountedDriveContext {
+            endpoint: drive.endpoint().durable_key().unwrap().clone(),
+            tape_uuid: tape,
+            barcode: None,
+            cartridge_generation: None,
+            identity_generation: drive.identity_generation(),
+            actor: AuditActor::System,
+            audit_error: Arc::new(Mutex::new(None)),
+            audit_session: Arc::new(Mutex::new(None)),
+            direct_replay_fault: None,
+        });
+        let rt = cfg.authority.runtime().unwrap();
+        let session = Uuid::new_v4();
+        PLR2BW_AUDIT.set(Some(vec![]));
+        super::mounted_commands::open_audit(&mut index, &cfg, session).unwrap();
+        let exempt = matches!(case, "repair" | "unavailable");
+        if case != "ordinary" {
+            plr2bw_raise(
+                rt,
+                tape,
+                2,
+                Some(if exempt { "repair" } else { "repair-failure" }),
+                false,
+            );
+        }
+        let prior = rt.active_tape_fences(tape);
+        let before = drive.media_write_dispatch_count();
+        drive.write_block_unpositioned(&[0; 512]).unwrap();
+        assert_eq!(drive.media_write_dispatch_count(), before + 1);
+        let sql = rusqlite::Connection::open(index.path()).unwrap();
+        if case == "unavailable" {
+            sql.execute_batch("alter table tape_io_fences rename to unavailable_fences")
+                .unwrap();
+            assert!(index.tape_io_admission_conflicts(&tape, None).is_err());
+        }
+        let settled = super::mounted_commands::settle_audit(&mut index, &cfg, &mut drive, before);
+        if case == "unavailable" {
+            sql.execute_batch("alter table unavailable_fences rename to tape_io_fences")
+                .unwrap();
+        }
+        settled.unwrap();
+        let active = rt.active_tape_fences(tape);
+        let holds = rt.standalone_drive_holds().unwrap();
+        if exempt {
+            assert_eq!(active, prior, "extra settlement fence");
+            assert!(holds.is_empty());
+            assert!(drive.media_failure_outcome_after(before).is_none());
+            assert!(!drive.media_failure_outcome_applied());
+        } else {
+            assert_eq!(active.len(), prior.len() + 1);
+            assert_eq!(active.last().unwrap().1.cause, FenceCause::TransferError);
+            assert_eq!(holds.len(), 1);
+            assert_eq!(holds[0].cause, FenceCause::TransferError);
+            assert_eq!(holds[0].drive_serial, "C6A");
+            assert!(drive.media_failure_outcome_applied());
+        }
+        assert_eq!(
+            PLR2BW_AUDIT.take().unwrap(),
+            [
+                (session, AuditEvent::SessionOpened),
+                (session, AuditEvent::SessionOrphaned)
+            ]
+        );
+        assert!(cfg
+            .mounted()
+            .unwrap()
+            .audit_session
+            .lock()
+            .unwrap()
+            .is_none());
+    }
 }

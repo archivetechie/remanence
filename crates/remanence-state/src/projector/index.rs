@@ -4785,6 +4785,9 @@ impl CatalogCore {
     /// Keep placement, the per-instance log joins and all candidate evidence
     /// in one read transaction. Use the same connection for the bounds, just
     /// outside the transaction so its read view cannot hide a concurrent commit.
+    /// The held core excludes this connection's writes in either gap, and a
+    /// commit on another connection in either gap changes data_version between
+    /// readings, withholding the stamp and forcing another decision sample.
     pub(super) fn stretch_snapshot(
         &self,
         tape: &[u8; 16],

@@ -801,6 +801,17 @@ fn render_result(
         let _ = writeln!(out, "{value}");
     } else {
         match &result {
+            Ok(v)
+                if v["repaired"] == true
+                    && matches!(
+                        cli.command,
+                        Command::Tape {
+                            command: Tape::SupersedeTail { .. }
+                        }
+                    ) =>
+            {
+                let _ = writeln!(out, "{}", cell(&v["message"]));
+            }
             Ok(v) if inspection_error.is_some() => {
                 // A repair preview was presented before collecting the statements.
                 if v["inspection"]["path"] != "repair" {

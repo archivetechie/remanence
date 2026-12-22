@@ -147,6 +147,17 @@ fn run_connected(
         if !completed.completed {
             return Err("daemon did not complete tail recovery".into());
         }
+        if let Some(before) = preview.inspection {
+            let after = completed
+                .inspection
+                .ok_or("daemon did not return the repair inspection")?;
+            return writeln!(
+                out,
+                "Tape {tape}. {}",
+                crate::torn_tail_inspection::repair_success(before.shape(), after.shape())
+            )
+            .map_err(|e| e.to_string());
+        }
         writeln!(out, "Tape {tape} tail superseded; append is available.")
             .map_err(|e| e.to_string())
     })();
@@ -227,7 +238,7 @@ mod tests {
             let mut reply = self.preview.clone();
             if requests.len() == 2 && requests[1].repair.is_some() {
                 return Err(Status::failed_precondition(
-                    "SupersedeRepairInterim: this development build stops the repair after step 1.",
+                    "TornTailRepairFailed: the test server refuses the repair.",
                 ));
             }
             reply.completed = requests.len() == 2;
@@ -804,7 +815,7 @@ The final SPACE to end of data can take up to 3,600 s."));
         assert!(err.starts_with("Looking after the committed boundary. This can take minutes, up to 3,600 s.\nLooking after C on each call can take minutes, up to 3,600 s. Reload time is unmeasured.
 Allow 30-77 s each for four long LOCATEs and five REWINDs (six on standalone), measured near BOT on one drive.
 The final SPACE to end of data can take up to 3,600 s.\nerror: "),"{err}");
-        assert!(err.contains("SupersedeRepairInterim:"));
+        assert!(err.contains("TornTailRepairFailed:"));
         for (answer, originals, missing) in [
             (None, &ids[..], "--restored-state"),
             (

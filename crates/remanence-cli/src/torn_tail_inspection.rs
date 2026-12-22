@@ -15,6 +15,24 @@ pub(crate) fn refusal(confirmation_supplied: bool) -> &'static str {
     }
 }
 
+pub(crate) fn repair_success(before: pb::TornTailShape, after: pb::TornTailShape) -> String {
+    let mut line = "Tape tail repaired. Append is available.".to_owned();
+    if before != after {
+        let shape = |value| match value {
+            pb::TornTailShape::TornFile => "a torn file",
+            pb::TornTailShape::CloseoutSidecar => "an interrupted parity closeout sidecar",
+            pb::TornTailShape::NothingReadable => "nothing readable at the boundary",
+            pb::TornTailShape::Unspecified => "an unclassified tail",
+        };
+        line.push_str(&format!(
+            " The shape changed from {} to {}.",
+            shape(before),
+            shape(after)
+        ));
+    }
+    line
+}
+
 pub(crate) const LOOK_ESTIMATE: &str =
     "Looking after the committed boundary. This can take minutes, up to 3,600 s.";
 pub(crate) const REPAIR_ESTIMATE: &str =

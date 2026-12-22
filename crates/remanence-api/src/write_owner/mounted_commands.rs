@@ -50,6 +50,8 @@ fn event(
         .audit_session
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = (event == AuditEvent::SessionOpened).then_some(id);
+    #[cfg(test)]
+    super::tests::plr2bw_audit(id, &event);
     Ok(())
 }
 
@@ -71,13 +73,24 @@ pub(super) fn settle_audit(
         return Ok(());
     };
     let uncertain = before != drive.media_write_dispatch_count();
-    // Explicit tail recovery already records its own durable invocation fence.
-    // Preserve its single-fence contract until B5 removes the reason comparison.
-    let supersede_fenced = index
-        .tape_io_admission_conflicts(&mounted.tape_uuid, mounted.barcode.as_deref())
-        .map_err(crate::status_from_state_error)?
-        .iter()
-        .any(|fence| fence.reason == "supersede_tail_failed");
+    // The fold binds these raises to the current tape incarnation. A repair
+    // owns its own failure handling even when its projection is unavailable.
+    let repair_fenced = cfg.authority.runtime().is_some_and(|library| {
+        library
+            .active_tape_fences(mounted.tape_uuid)
+            .iter()
+            .any(|(_, raise)| {
+                raise.kind == remanence_state::library_log::FenceKind::Write
+                    && super::tail_recovery::refusal_kind(raise)
+                        == Some(super::tail_recovery::RefusalKind::Repair)
+            })
+    });
+    let supersede_fenced = repair_fenced
+        || index
+            .tape_io_admission_conflicts(&mounted.tape_uuid, mounted.barcode.as_deref())
+            .map_err(crate::status_from_state_error)?
+            .iter()
+            .any(|fence| fence.reason == "supersede_tail_failed");
     let applied_this_invocation = drive.media_failure_outcome_after(before).is_some()
         && drive.media_failure_outcome_applied();
     if uncertain && !supersede_fenced && !applied_this_invocation {
@@ -361,6 +374,19 @@ pub(super) fn supersede(
             },
         );
         match (result, preview) {
+            (
+                Ok(super::tail_recovery::SupersedeResult::Repaired {
+                    inspection,
+                    sequence,
+                }),
+                Some(mut response),
+            ) => {
+                response.completed = true;
+                response.inspection = Some(inspection);
+                response.tape_log_sequence = sequence;
+                Ok(response)
+            }
+
             (
                 Ok(super::tail_recovery::SupersedeResult::InspectionOnly {
                     inspection,

@@ -1098,6 +1098,35 @@ impl LibraryRuntime {
         self.0.projection_dirty.store(true, Ordering::Release);
     }
 
+    /// Replay actual records while deferring one native proof. The live
+    /// queue then lasts until ordinary resolution or another refold.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn fixture_hold_pending(&self, deferred: lib::TapeAt) -> Vec<lib::fold::PendingRecord> {
+        struct Waiting(NativeTapeView, lib::TapeAt);
+        impl lib::TapeView for Waiting {
+            fn lookup(&self, at: &lib::TapeAt) -> Result<lib::TapeLookup, lib::FoldError> {
+                if at == &self.1 {
+                    Ok(lib::TapeLookup::NotYet)
+                } else {
+                    self.0.lookup(at)
+                }
+            }
+        }
+        let _dispatch = self.0.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+        let view = self
+            .0
+            .view
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (scanned, refusal) = self
+            .0
+            .authority
+            .refold_replaced_view(&Waiting(view, deferred));
+        assert!(scanned && refusal.is_none(), "{refusal:?}");
+        self.0.authority.with_fold(|fold| fold.pending.to_vec())
+    }
+
     /// Recover a failed projection response from authority before admission.
     pub fn catch_up(&self) -> Result<(), RuntimeError> {
         let _dispatch = self.0.dispatch.lock().unwrap_or_else(|e| e.into_inner());
