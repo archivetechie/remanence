@@ -1,40 +1,48 @@
 # After a power cut during a write
 
-<!-- code-anchor: crates/remanence-api/src/write_owner/tail_recovery.rs crates/remanence-state/src/library_runtime.rs crates/remanence-cli/src/tape_supersede.rs crates/remanence-cli/src/standalone_writing.rs @ 1ddd1b55 -->
+<!-- code-anchor: crates/remanence-api/src/write_owner/tail_recovery.rs crates/remanence-state/src/library_runtime.rs crates/remanence-cli/src/tape_supersede.rs crates/remanence-cli/src/standalone_writing.rs crates/remanence-cli/src/torn_tail_inspection.rs @ 1ddd1b55 -->
 If the drive loses power while `rem put` or the daemon is writing, the files
-committed before the cut are safe and readable. A tape with a torn tail stays
-closed for writing until you repair it. `rem tape supersede-tail` inspects the
-tape and repairs it only with your confirmation. There is no automatic repair.
+committed before the cut are safe and readable. The tape stays closed for
+writing until you repair it, and nothing is lost by waiting.
+`rem tape supersede-tail` inspects the tape and repairs it only with your
+confirmation; there is no automatic repair. The repair writes the closing
+mark of the last committed file again, and with it a short piece of the
+committed data before that mark. So before it acts, it lists the committed
+files stored there and asks you about any that have no copy on another tape.
 
 <!-- code-anchor: crates/remanence-api/src/write_owner/checkpoint.rs crates/remanence-api/src/write_owner/tail_recovery.rs crates/remanence-library/src/outcome/mod.rs @ 1ddd1b55 -->
 ## What the cut leaves on the tape
 
-A tape file ends with a filemark. The drive can still have some of the file
-in its buffer. At a barrier, Remanence waits for the buffer to empty onto
-the tape and checks the drive's position. It then writes a commit record to
-the tape log on the host. Once that record is safely on disk, the files it
-covers are committed.
+A tape file ends with a filemark. Remanence commits files in groups. Before
+each commit it runs a [barrier](reference-glossary.md#barrier): it waits
+until the drive has written its buffer to the tape, and checks the drive's
+position. It then writes a commit record to the tape log on the host. Once
+that record is safely on disk, the files it covers are committed.
 
 The committed boundary, called C, is the block just after the filemark of
-the last committed file. The filemark itself is at C−1.
+the last committed file. The filemark itself is at C−1. In the messages
+below, the tape's suffix is everything from C onwards.
 
-If the drive loses power partway through the next file, it can leave part of
-the file starting at C, with no closing filemark and no end-of-data mark.
-This unfinished end is a torn tail. A READ there can take minutes and fail
-with `03/11/00`. A SPACE, which asks the drive to skip to the next filemark,
-can search for minutes and fail with `03/14/00`. Sometimes the drive can
-read nothing at all at C.
+If the drive loses power partway through the next file, it can leave part
+of that file at C, with no closing filemark and no end-of-data mark. This
+unfinished end is a torn tail. A drive that meets it answers slowly and
+with errors. A READ there can take minutes and fail with sense data
+`03/11/00`, a medium error in which the block could not be read. A SPACE,
+which asks the drive to skip to the next filemark, can search for minutes
+and fail with `03/14/00`, which means no recorded mark was found. Sometimes
+the drive can read nothing at all at C.
 
-The files from C onwards are uncommitted. Keep the original of the object
-you were writing. You need to write it again.
+The files from C onwards were never committed. Keep the original of the
+object that was being written, because it has to be written again.
 
-<!-- code-anchor: crates/remanence-cli/src/torn_tail_inspection.rs crates/remanence-cli/src/lib.rs crates/remanence-cli/src/standalone.rs crates/remanence-cli/src/top.rs crates/remanence-api/src/append_admission.rs crates/remanence-api/src/mount_support.rs crates/remanence-api/src/tape_admission.rs crates/remanence-api/src/pool_write/selection.rs crates/remanence-library/src/handle/tape_io/mod.rs crates/remanence-library/src/outcome/mod.rs @ 1ddd1b55 -->
+<!-- code-anchor: crates/remanence-cli/src/torn_tail_inspection.rs crates/remanence-cli/src/lib.rs crates/remanence-cli/src/standalone.rs crates/remanence-cli/src/top.rs crates/remanence-api/src/append_admission.rs crates/remanence-api/src/mount_support.rs crates/remanence-api/src/tape_admission.rs crates/remanence-api/src/pool_write/selection.rs crates/remanence-library/src/handle/tape_io/mod.rs crates/remanence-library/src/outcome/mod.rs crates/remanence-state/src/projector/apply.rs @ 1ddd1b55 -->
 ## What you see
 
 When `rem put` next tries to write to the tape, the drive first has to find
-the end of the recording. If that check fails, the diagnostic can begin
-`append suffix at LBA` or `tape identity invalidated`. If the READ times out,
-the diagnostic begins with these words, where N is the block address.
+the end of the recording. If that check fails, the refusal's diagnostic can
+begin `append suffix at LBA` or `tape identity invalidated`. If the drive
+does not answer the READ in time, the diagnostic begins with these words,
+where N is the block address.
 
 ```text
 the drive did not answer the READ at LBA N within its time limit;
@@ -53,61 +61,77 @@ If the drive lost power during a write, `rem tape supersede-tail --tape-uuid <uu
 ```
 
 Remanence records a tape-I/O fence with cause `append_admission_refused`.
-A fence keeps the tape closed for writing across restarts. On a standalone
-drive, a later attempt to write can give this refusal.
+The fence keeps the tape closed for writing across restarts. On a
+standalone drive, a later attempt to write can give this refusal.
 
 ```text
 write blocked by active tape-I/O fence <ID>: <reason>; evidence: <evidence>; this fence is not released: recover the tape's tail with `rem tape supersede-tail`, withdraw the tape with `rem tape retire`, or start from a newer copy of the state directory
 ```
 
 In the evidence, `boundary_lba` is C and `failing_lba` is where the READ
-failed. The `kind` tells you why the write stopped.
+failed. The `kind` says what the check met.
 
-- `torn-end` means the drive reports a medium error at or beyond C.
-- `damaged-filemark` means the last committed filemark does not read.
-- `timeout` means the drive gives no answer within the time limit.
+- `torn-end` means the drive reported a medium error at or beyond C.
+- `damaged-filemark` means the last committed filemark did not read.
+- `timeout` means the drive gave no answer within the time limit.
 
 On a standalone drive, `rem tape quarantine list` shows the fence. In a
-library, look in `rem top`, `rem catalog tapes --json` or
-`rem daemon health --json`. The pool moves on to another eligible tape if
-one is available. Later writes skip the fenced tape before mounting it.
+library, `rem top` shows a `FENCED` line for the tape, and
+`rem catalog tapes --json` and `rem daemon health --json` list the fence
+with its quarantine id and its reason, `append_admission_refused`. These
+lists do not show the `kind` or C; the inspection below reports C and what
+lies there. In a library the pool moves on to another tape that can take
+writes, if it has one, and later writes skip the fenced tape before
+mounting it.
 
 If you find this fence in the morning, you can wait without losing any
-committed files. This fence alone leaves the tape open for reads.
+committed files. With only this fence on the tape, file reads such as
+`rem get` proceed. Writing, parity closeout, finalization and the index
+reads `rem tape inventory` and `rem tape verify-index` are refused; see
+[Tape-I/O fences](guide-troubleshooting.md#tape-io-fences).
 
 <!-- code-anchor: crates/remanence-api/src/tape_admission.rs crates/remanence-api/src/write_owner/tail_recovery.rs crates/remanence-cli/src/lib.rs @ 1ddd1b55 -->
 ## What not to do
 
-- Do not erase or initialize the cartridge or issue an ERASE by hand.
-  A write at the wrong position can destroy committed files.
-- Do not try `rem tape quarantine release`. Remanence refuses release for
-  this cause because it still has to prove where writing can safely resume.
-- Do not put back an older copy of the state directory to clear the refusal.
-  Its boundary can fall before files you have since committed, so the repair
-  refuses restored state with `TornTailRestoredState`.
+- Do not erase or initialize the cartridge, and do not issue an ERASE or
+  any other write by hand. A mark written at the wrong position destroys
+  committed files.
+- Do not try `rem tape quarantine release`. Remanence refuses to release
+  this fence, because it still has to prove where writing can safely
+  resume.
+- Do not put back an older copy of the state directory to clear the
+  refusal. Its boundary can fall before files you have since committed, so
+  the repair refuses restored state with `TornTailRestoredState`.
 
 <!-- code-anchor: crates/remanence-cli/src/lib.rs crates/remanence-cli/src/standalone.rs crates/remanence-state/src/library_runtime.rs @ 1ddd1b55 -->
 ## If you need the files now
 
-You can read committed files with `rem get` before repairing the tape.
-On a standalone drive, `rem tape restore --scan --out rescued` looks for
+You can read committed files with `rem get` before repairing the tape. On a
+standalone drive, `rem tape restore --scan --out rescued` also looks for
 files from the beginning of the tape. A scan can stop at an unreadable
-filemark before extraction starts. Check the report and the files you
+filemark before extraction starts, so check the report and the files you
 recover. The [troubleshooting guide](guide-troubleshooting.md#a-standalone-drive-is-missing-or-read-only)
 gives the details, including how to read encrypted files.
+
+To see which files the state records on the tape, run
+`rem list --tape <LABEL>` on a standalone drive, or
+`rem catalog tape-files <UUID>` in a library. The inspection names objects
+by id. To read one object by its id, give the id to `rem get`, with
+`--out <DIR>` on a standalone drive or `--dest <DIR>` in a library.
 
 <!-- code-anchor: crates/remanence-cli/src/torn_tail_inspection.rs crates/remanence-cli/src/standalone.rs crates/remanence-cli/src/standalone_writing.rs crates/remanence-cli/src/tape_supersede.rs crates/remanence-api/src/standalone_write.rs crates/remanence-api/src/write_owner/tail_recovery.rs proto/layer5.proto @ 1ddd1b55 -->
 ## Inspect the tape
 
-Use the same drive and state directory as the interrupted write. In home
-mode, give the label or UUID of the loaded tape.
+Use the same drive and state directory as the interrupted write. In
+[home mode](reference-glossary.md#home-mode), give the label or UUID of the
+loaded tape.
 
 ```text
 rem tape supersede-tail --acknowledge-tape <LABEL|UUID>
 ```
 
-For an explicit device, add `--device <PATH> --allow-device <SERIAL>` and
-use the same `--config` option if you supplied one to `rem put`.
+For an explicit device, add `--device <PATH> --allow-device <SERIAL>`, and
+use the same `--config` option if you gave one to `rem put`.
 
 In a library, give the tape UUID twice and use the same daemon endpoint.
 
@@ -115,23 +139,18 @@ In a library, give the tape UUID twice and use the same daemon endpoint.
 rem tape supersede-tail --tape-uuid <UUID> --ack-tape-uuid <UUID> --endpoint <ENDPOINT>
 ```
 
-The inspection writes nothing to the tape. To stop after the preview on a
-terminal, press Enter at the first prompt. On the repair path an empty line
-gives exit status 1 and the following diagnostic.
-
-```text
-error: inspection only: nothing was written; supply --confirm-supersede "SUPERSEDE <LABEL>"
-```
-
-The first inspection message goes to standard error. A warning
-about active fences can precede it.
+The inspection writes nothing to the tape. It first prints this line on
+standard error, where "looking after" means looking beyond the boundary. A
+warning about active fences can come before it.
 
 ```text
 Looking after the committed boundary. This can take minutes, up to 3,600 s.
 ```
 
-In this preview of a torn file, angle brackets mark fields that can vary.
+The preview follows on standard output. In this preview of a torn file,
+angle brackets mark fields that vary.
 
+<!-- TO CONFIRM AFTER 4b-3: the preview's last three lines (the estimate), as REPAIR_ESTIMATE in torn_tail_inspection.rs prints them after 4b-3. -->
 ```text
 Tape <uuid>: inspection only; this command wrote nothing to the tape and discarded nothing.
 Site: inspection.
@@ -153,89 +172,132 @@ Allow 30-77 s each for four long LOCATEs and five REWINDs (six on standalone), m
 The final SPACE to end of data can take up to 3,600 s.
 ```
 
-The partition and block locate C. The inspection makes one READ there.
-It can read a whole block, account for part of one or read nothing.
+`Site: inspection.` means that the lines come from the inspection at C;
+other sites print an eight-line suffix report, which the CLI reference
+describes. The partition and block locate C. The inspection makes one READ
+there. It can read a whole block, account for part of one, or read nothing.
 The two byte counts give what the drive accounts for and what the host
-reports receiving. A missing count prints as `unknown`. The head is what
-Remanence recognizes in the first bytes. The names on the next line come
-from the tape log. They cannot tell you how much reached the tape.
+reports receiving; a missing count prints as `unknown`. `Head observed`
+describes the first bytes found at C, as far as Remanence recognizes them;
+it does not refer to the drive's head. The names on the next line come from
+the tape log. They cannot tell you how much of each file reached the tape.
 
-The shape tells you whether the drive finds a torn file, an interrupted
-parity closeout sidecar or nothing readable. A sidecar holds parity for
-files already written. For either kind of file the inspection looks for
-its closing filemark with one SPACE. If the READ returns no data with a
-medium error, the inspection sends no SPACE and prints this line.
+The shape says whether the drive found a torn file, an interrupted parity
+closeout sidecar, or nothing readable. A sidecar is the tape file of parity
+that protects files already written. Parity closeout is the step that
+writes a session's last sidecar, and closeout is due while a session has
+files that no sidecar protects yet. For a torn file or a sidecar, the
+inspection looks for the closing filemark with one SPACE. If the READ
+returns no data with a medium error, the inspection sends no SPACE and
+prints this line.
 
 ```text
 Whether a filemark or end-of-data mark follows the boundary was not measured.
 ```
 
 The drive records several blocks and filemarks together in a data set.
-Recording the filemark at C−1 again also records the data set that holds it.
-That is why the inspection first reads a stretch of saved tape ending at
-C−1. It covers at least 256 positions and at least as many positions as
-there are blocks in 64 MiB. A position can be a block or a filemark.
+Writing the filemark at C−1 again also records again the data set that
+holds it, and with it the end of the last committed files. A second power
+cut during that write could damage those files. That is why the inspection
+first reads a stretch of saved tape ending at C−1, and why it lists the
+committed files with data in it. The stretch covers at least 256 positions,
+and at least as many positions as there are blocks in 64 MiB. A position is
+a block or a filemark.
 
-The list includes each file with a data block in that stretch. A filemark
-alone does not put a file on the list. The condition beside each name tells
-you what protects that file if power fails during the repair.
+The list includes each file with a data block in that stretch; a filemark
+alone does not put a file on the list. These are committed files, not the
+object that was being written. The condition beside each name says what
+protects that file if power fails during the repair.
 
 - `parity data; needs no other copy` applies to a parity sidecar or map.
 - `another copy on tape <label-or-uuid>, latest verification complete at <time>`
-  identifies a committed copy on another eligible tape and gives the time
-  of its last verification. The other form ends with
-  `latest verification not recorded as complete`. The copy still qualifies.
+  names a committed copy of the same object on another tape that the repair
+  can rely on, and the time of its last complete verification. If that
+  copy's last verification is not recorded as complete, the line ends with
+  `latest verification not recorded as complete`. The repair still relies on
+  that copy, and you may want to verify that tape before you confirm.
 - `no copy on another tape that a repair may rely on; a repair would need your statement about it`
-  means you must still hold the original and say so for this object.
+  means the repair asks whether you hold this object's content elsewhere
+  (question 3 under [Repair the tape](#repair-the-tape)).
 - A condition beginning `not covered by a repair` means the repair refuses
   this kind of file with `TornTailNotCovered`.
 
-`Path a repair would take: repair.` means that confirmation asks Remanence
-to discard the uncommitted tail and record a new end at C. Check that you
-can do without everything from C onwards before you confirm. The CLI
-reference describes the full output for a
+`Path a repair would take: repair.` means that confirming asks Remanence to
+discard the uncommitted tail and record a new end at C. Check that you can
+do without everything from C onwards before you confirm. The line about an
+orchestrator matters only for a tape an orchestrator wrote; on a standalone
+drive it has no bearing. The last three lines estimate the repair's time,
+as [How long it takes](#how-long-it-takes) explains.
+
+<!-- TO CONFIRM AT RELEASE: both supersede-tail sections of reference-cli.md describe the repair, --restored-state, --original-held and the success answer, and agree with this page (at 1ddd1b55 they say discarding a torn tail is unavailable). -->
+The CLI reference describes the full output for a
 [standalone drive](reference-cli.md#rem-tape-supersede-tail-standalone)
 and a [library](reference-cli.md#rem-tape-supersede-tail-library).
 
-<!-- code-anchor: crates/remanence-api/src/write_owner/tail_recovery.rs crates/remanence-api/src/tape_admission.rs crates/remanence-cli/src/tape_supersede.rs crates/remanence-cli/src/standalone_writing.rs crates/remanence-cli/src/standalone.rs crates/remanence-cli/src/torn_tail_inspection.rs @ 1ddd1b55 -->
+<!-- code-anchor: crates/remanence-api/src/write_owner/tail_recovery.rs crates/remanence-api/src/write_owner/placement.rs crates/remanence-api/src/tape_admission.rs crates/remanence-cli/src/tape_supersede.rs crates/remanence-cli/src/standalone_writing.rs crates/remanence-cli/src/standalone.rs crates/remanence-cli/src/torn_tail_inspection.rs crates/remanence-cli/src/lib.rs @ 1ddd1b55 -->
 ## What the inspection can find
 
-Checks can refuse before the preview or at confirmation. The table quotes
-the way out where the refusal gives one. `rem tape retire` refuses while
-parity closeout is due.
+Checks can refuse before the preview or at confirmation. Every refusal
+writes nothing to the tape: the tape stays closed for writing and its
+committed files stay readable. Where a row below gives no other way out,
+the way out is the same. Keep the tape closed for writing, or copy its
+files elsewhere and then retire it. On a standalone drive,
+`rem tape restore --scan` or `rem get` copies the files out; in a library,
+`rem get` does. Retiring marks every copy on the tape `missing` in the
+catalog, so copy the files first; see
+[`rem tape retire`](reference-cli.md#rem-tape-retire).
+
+Retirement refuses with `CloseoutRequired` while parity closeout is due,
+and closeout itself is refused while this fence stands. In a library,
+`closeout_due` in `rem catalog tapes --json` shows whether closeout is due
+for the tape. A tape in that state cannot be retired. Keep it closed for
+writing, and copy out the files you need.
 
 | What the tape or the records show | What you see | What to do next |
 |---|---|---|
-| A file starts at C and has no closing filemark. | `Shape: a torn file at the boundary.` | Check the listed files and confirm the repair. |
-| The cut interrupts a parity sidecar while the session is open and closeout is due. | `Shape: an interrupted parity closeout sidecar at the boundary.` | You can confirm the repair. Closeout writes the sidecar again. |
-| The READ at C gives a medium error and no bytes. | `Shape: nothing readable at the boundary.` | Check that the state is current before you confirm the repair. |
-| The drive finds end of data at C and the append check confirms it. | `Tail to discard:` with an empty list if there are fences to release. | No repair is needed. Confirm the whole end as described below. |
-| One or more complete files follow C before the tear. | `CompleteFileAfterCommit` | `Copy the tape's files elsewhere with rem tape restore --scan (on a drive outside a library), or retire the tape with rem tape retire (which refuses while parity closeout is due), or wait for a build that can discard them.` |
-| The cut interrupts closeout after the session ends with no files named after C. | `TornTailInterruptedCloseout` | `Copy the tape's files elsewhere with rem tape restore --scan (on a drive outside a library), or wait for a build that can repair it.` |
-| A saved block or filemark does not read. | `TornTailDamagedStretch` | `Copy the tape's files elsewhere, then retire it with rem tape retire (which refuses while parity closeout is due). If supersede-tail already ran on this cartridge since it was loaded, reload it and run supersede-tail again.` |
-| The check before writing fails to read the filemark at C−1. | `TornTailDamagedFilemark` | `Copy the tape's files elsewhere, then retire it with rem tape retire.` |
-| C is so near the start that the repair could rewrite the tape label. | `TornTailNearBootstrap` | The refusal names the files. `Copy them elsewhere and retire the tape.` |
-| The first bytes at C do not belong there or disagree with the file named in the log. | `TornTailForeignHead` | The refusal identifies the conflict and gives no further action. |
-| A parity map, index replica or separation extent starts at C. | `TornTailStructuralHead` | `Copy the tape's files elsewhere, then retire it with rem tape retire.` |
-| The library log contradicts the tape log. | `TornTailContradicted` | `restore the exact log or retire the tape` |
-| You report a restore from an older copy, or a closed session names no files after C and no closeout is due. | `TornTailRestoredState` or `TornTailIneligible: the session ended at LBA N naming no files after it, as happens after a restore from an older copy of the state` | `The tape stays readable and closed for writing. Keep it so, withdraw it with rem tape retire, or start the service from a newer copy of the state directory.` |
-| A fence has another cause. | `TornTailFenced` | `the repair runs only while every fence on the tape refuses appends; nothing was written.` |
-| A drive answer is inconclusive. | `TornTailUnclassified` | The refusal gives the command, block and answer. It ends with `nothing was written.` |
+| A file starts at C and has no closing filemark. | `Shape: a torn file at the boundary.` | Check the listed files, then confirm the repair. |
+| The cut interrupted a parity sidecar while the session is open and closeout is due. | `Shape: an interrupted parity closeout sidecar at the boundary.` | Confirm the repair. Closeout writes the sidecar again afterwards. |
+| The READ at C gives a medium error and no bytes. | `Shape: nothing readable at the boundary.` | Check that the state is current (question 2 under [Repair the tape](#repair-the-tape)), then confirm the repair. |
+| The drive finds an end of data at C, a whole end. | `Tail to discard:` | No repair is needed. See [A whole end](#a-whole-end) below. |
+| One or more complete files follow C before the tear. | `CompleteFileAfterCommit` | The repair does not discard complete files. Copy the files out, then retire the tape. |
+| The cut interrupted closeout after the session ended. | `TornTailInterruptedCloseout` | Copy the files out; the refusal names `rem tape restore --scan` on a drive outside a library. Closeout is due, so the tape cannot be retired. Keep it closed for writing. |
+| A saved block or filemark does not read. | `TornTailDamagedStretch` | Copy the files out, then retire the tape. If `supersede-tail` already ran on this cartridge since it was loaded, the refusal says to reload it and run the command again first. |
+| The check before writing could not read the filemark at C−1. | `TornTailDamagedFilemark` | Copy the files out, then retire the tape. |
+| C is so near the start that a repair could rewrite the tape label. | `TornTailNearBootstrap` | The refusal names the files there. Copy them out, then retire the tape. |
+| The first bytes at C do not belong there, or disagree with the file the log names. | `TornTailForeignHead` | The refusal says what it found. Keep the tape closed for writing, or copy the files out and retire it. |
+| A file of the tape's own structure, a parity map or an index file, starts at C. | `TornTailStructuralHead` | Copy the files out, then retire the tape. |
+| The library log contradicts the tape's log. | `TornTailContradicted` | The refusal says to restore the exact log or retire the tape. The exact log is the tape's log as the library log recorded it, not an older copy; see [Tape-I/O fences](guide-troubleshooting.md#tape-io-fences). |
+| You answer that the state was restored from an older copy, or a closed session names no files after C and no closeout is due. | `TornTailRestoredState`, or `TornTailIneligible: the session ended at LBA N naming no files after it, as happens after a restore from an older copy of the state` | Keep the tape closed for writing, retire it, or start the service from a newer copy of the state directory. |
+| The tape carries a fence of another cause. | At confirmation, `TornTailFenced` for a `session_suffix_contradiction` fence. Other causes refuse before the inspection with `release the unrelated tape I/O fence before superseding`, or on a standalone drive `session blocked by active tape-I/O fence`. | The repair runs only while every fence on the tape refuses appends. See [Tape-I/O fences](guide-troubleshooting.md#tape-io-fences) for the other fence. If it cannot be released, keep the tape closed for writing, or copy the files out and retire it. |
+| A drive answer is inconclusive. | `TornTailUnclassified`, with the command, the block and the answer | The inspection writes nothing, so you can run it again. If the answer repeats, keep the tape closed for writing, or copy the files out and retire it. |
 
-For a whole end, the command prints `Tail to discard: <findings>` on
-standard error. If the list is empty and the end at C is proved, the prompt
-is `Type "SUPERSEDE <LABEL>" to discard this tail:`. Confirmation releases
-the eligible fences without writing to the tape. Through the daemon, the
-answer is `Tape <uuid> tail superseded; append is available.` On a standalone
-drive the result lists `discarded_object_ids`, which is empty in this case.
-If there is nothing to release or discard, the command can instead report
-`no foreign tail requires superseding`.
+### A whole end
+
+If the drive finds a proper end of data at C, nothing needs repairing. The
+command prints `Tail to discard:` on standard error, followed by what a
+confirmation would discard. After a power cut the list is empty, and only
+the fences remain to be released. If the list is not empty, it names data
+after C: account for it first, as the
+[troubleshooting guide](guide-troubleshooting.md#a-standalone-drive-is-missing-or-read-only)
+describes. The command then asks for the phrase.
+
+```text
+Type "SUPERSEDE <LABEL>" to discard this tail:
+```
+
+From a script, give `--confirm-supersede "SUPERSEDE <LABEL>"` instead.
+Confirming releases the fences without writing to the tape. Through the
+daemon the answer is `Tape <uuid> tail superseded; append is available.`
+On a standalone drive the result lists `discarded_object_ids`, which is
+empty in this case. If there is nothing to discard and no fence to
+release, the command stops with `no foreign tail requires superseding`.
 
 <!-- code-anchor: crates/remanence-cli/src/torn_tail_inspection.rs crates/remanence-cli/src/tape_supersede.rs crates/remanence-cli/src/standalone.rs crates/remanence-cli/src/standalone_writing.rs crates/remanence-cli/src/put.rs crates/remanence-api/src/standalone_write.rs crates/remanence-api/src/write_owner/tail_recovery.rs crates/remanence-api/src/write_owner/write_session.rs @ 1ddd1b55 -->
 ## Repair the tape
 
-If you stopped after inspection, run the same command again. Read the fresh
-preview. On either route the questions for a repair come in this order.
+When the preview offers a repair, the command asks three kinds of question
+on a terminal, in this order. If you stopped after an earlier preview, run
+the same command again and read the fresh preview first.
 
 ```text
 Type "SUPERSEDE <LABEL>" to confirm this repair.
@@ -244,35 +306,69 @@ Do you hold the original of object <id>? (yes/no)
 ```
 
 1. Type `SUPERSEDE <LABEL>` exactly as shown, without the quotation marks.
-   The prompt uses the UUID if the tape has no label.
+   The prompt uses the UUID if the tape has no label. This is your
+   confirmation of the repair. To stop here, press Enter: the command
+   exits with status 1 and prints
+   `error: inspection only: nothing was written; supply --confirm-supersede "SUPERSEDE <LABEL>"`.
 2. Answer `no` only if the state directory has not been restored from an
-   older copy since this tape was last written. Answering `yes` stops the
-   repair. If you are unsure, leave the tape closed for writing.
-3. For each object that needs your statement, answer `yes` only if you
-   hold the original. Otherwise leave the tape closed for writing.
+   older copy since this tape was last written. To check, list what the
+   state records on the tape (see
+   [If you need the files now](#if-you-need-the-files-now)) and look for
+   files you know finished writing to this tape before the cut. If some
+   are missing, or you cannot tell, answer `yes`. The repair then refuses
+   with `TornTailRestoredState`, and the tape stays closed for writing and
+   readable.
+3. The last question comes once for each object that the preview lists
+   with `a repair would need your statement about it`. It is about those
+   committed files, not about the object that was being written when the
+   power failed. Answer `yes` only if you hold that object's content
+   somewhere other than this tape: its original, or a copy you have read
+   off this tape with `rem get` and keep elsewhere. On a tape an
+   orchestrator wrote, check in the orchestrator that it still holds the
+   object. Any other answer stops the command with nothing written, and
+   the diagnostic names the `--original-held` statement it lacks.
 
-For a non-interactive run, add `--confirm-supersede "SUPERSEDE <LABEL>"`
-and `--restored-state no` only when those are your answers. Use
-`--original-held <object-id>` once for each requested object. Supply the
-object id alone, without the word `object`. The command still obtains a
-preview before it sends your answers.
+For a run without questions, add `--confirm-supersede "SUPERSEDE <LABEL>"`
+and `--restored-state no`, only when those are your answers. Give
+`--original-held <object-id>` once for each object that needs your
+statement, with the id alone, without the word `object`. The command still
+obtains a fresh preview before it sends your answers.
 
-If confirmation fails, follow the refusal.
+A script can take the preview first. Without `--confirm-supersede`, and
+with standard input not a terminal, the command prints the preview, exits
+with status 1, and gives the diagnostic
+`inspection only: nothing was written; supply --confirm-supersede "SUPERSEDE <LABEL>"`.
+The words `inspection only:` distinguish it from a failure. On a standalone
+drive, `--json` sends the preview to standard error and prints one JSON
+object whose `status` is `inspection_only`. The objects that need a
+statement are the entries of `result.inspection.stretch.files` whose
+`condition` is `statement_needed`; each `name` is `object` followed by the
+id. In a library there is no JSON form: read the ids from the preview's
+`object <id>:` lines whose condition asks for your statement.
 
-- For `TailPreviewStale`, run the preview again to check the current records.
-- For `TailPreviewPathChanged`, run the preview again and check the new path.
-- For `SupersedeRestoredStateRequired`, give `--restored-state no` or `--restored-state yes`.
-- For `TornTailOriginalNeeded`, copy the files elsewhere and retire the tape.
-- For `TornTailNotCovered`, copy the files elsewhere and retire the tape.
-- For `SupersedeStatementMismatch`, preview again and give only the requested ids.
+If the confirmation is refused, follow the refusal. None of these writes to
+the tape.
 
-After confirmation the command makes a second call to carry out the repair.
+- `TailPreviewStale`: the records changed after the preview. Run the
+  preview again.
+- `TailPreviewPathChanged`: the path changed. Run the preview again and
+  read the new path.
+- `SupersedeRestoredStateRequired`: give `--restored-state no` or
+  `--restored-state yes`.
+- `TornTailOriginalNeeded` or `TornTailNotCovered`: a listed file has no
+  protection the repair accepts. Copy the tape's files elsewhere, then
+  retire it.
+- `SupersedeStatementMismatch`: an `--original-held` id was not requested.
+  Run the preview again and give only the requested ids.
+
+After confirmation the command makes a second call, which carries out the
+repair in these steps.
 
 1. Remanence reads the stretch and checks the end again. It checks the
    records, the path, your answers and the fences on the tape.
-2. It sets its own write fence, of kind `repair`. The fence records C and
-   a checksum of the saved stretch. Remanence checks that it can record
-   the result and records your permission to discard the tail.
+2. It sets its own write fence, of kind `repair`, which records C and a
+   checksum of the saved stretch. Remanence checks that it can record the
+   result, then records your confirmation.
 3. It unloads and reloads the cartridge and checks its identity. In a
    library the cartridge stays in the drive.
 <!-- TO CONFIRM AFTER 4b-3: Check the approach, write, readback, records, release and progress lines on both routes. -->
@@ -289,84 +385,107 @@ After confirmation the command makes a second call to carry out the repair.
    releases the write fences, its own last.
 
 <!-- TO CONFIRM AFTER 4b-3: Check the success answer and exit status on both routes and the standalone JSON result. -->
-A successful repair reports that you can append to the tape again. Wait
-for that result before starting another write.
+A successful repair exits with status 0 and reports that you can append to
+the tape again. Wait for that answer before you start another write.
 
-Run `rem put` again. On a standalone drive, unchanged files already
-committed report `already_stored` and the command writes the rest. Through
-the daemon, submit the uncommitted objects again from their originals.
+Then write the interrupted object again. On a standalone drive, run
+`rem put` again: unchanged files already committed report `already_stored`,
+and the command writes the rest. Through the daemon, whoever submitted the
+write submits it again: you with `rem put`, or the orchestrator from its
+original. The object need not wait for the repair. On a standalone drive
+you can load another tape that can take writes, and in a library the pool
+picks one.
 
 <!-- code-anchor: crates/remanence-cli/src/torn_tail_inspection.rs crates/remanence-chaos/src/model.rs crates/remanence-library/src/transport.rs crates/remanence-api/src/write_owner/tail_recovery.rs @ 1ddd1b55 -->
 ## How long it takes
 
-Allow about half an hour to an hour for a torn file, or 40 to 50 minutes
-if nothing reads at C, plus the reload. These estimates cover one preview
-and one confirmed call. The measurements come from one standalone LTO-6
-drive. The reload time is unmeasured. Other drives, including LTO-9 drives,
-may differ. Stopping and starting over adds another preview.
+<!-- TO CONFIRM AFTER 4b-3: Check the steps after the reload, the number of REWINDs and the totals against the finished repair. -->
+Allow several hours, and leave the command to finish: do not interrupt it,
+and do not give it a short time-out from a script. In a library the run
+keeps one drive busy throughout.
+
+The figures below were measured on one standalone LTO-6 drive. Other
+drives, including LTO-9 drives, may differ, and the reload has not been
+measured. On that drive, one preview and one confirmed repair of a torn
+file take about half an hour to an hour in all, or 40 to 50 minutes if
+nothing reads at C, plus the reload. Stopping and starting over adds
+another preview.
 
 - Each call rewinds, locates the start of the stretch and reads it. Near
-  the beginning of tape, a rewind takes 32 to 77 seconds on this drive.
-  A long LOCATE takes 32 to 48 seconds. The stretch takes about a minute.
-- At a torn file, the READ takes about six minutes and the search for the
-  filemark another four to sixteen minutes on each call. If nothing reads
-  at C, the READ alone takes about fifteen minutes and there is no search.
-- The repair also reloads, rewinds, locates the filemark and writes it,
-  then reads the stretch again and checks the end. The READ that finds the
-  new end takes about thirteen seconds. The final SPACE has its own limit.
+  the beginning of tape, a rewind took 32 to 77 seconds on this drive, a
+  long LOCATE 32 to 48 seconds, and the stretch about a minute.
+- At a torn file, the READ took about six minutes and the search for the
+  filemark another four to sixteen minutes, on each call. If nothing reads
+  at C, the READ alone took about fifteen minutes and there is no search.
+- The repair then reloads, rewinds, locates the filemark and writes it,
+  reads the stretch again and checks the end. The READ that found the new
+  end took about thirteen seconds.
 
-The limits apply to each drive command. READ, WRITE, WRITE FILEMARKS,
-LOCATE and SPACE can each take up to 3,600 seconds. REWIND allows 900
-seconds, LOAD and UNLOAD 600 seconds each, and a drive status check 60
-seconds. A READ and a SPACE can each use the full hour in a single
-inspection. A slow drive can take several hours in all. Leave the command
-to finish without interrupting it.
+The time limits apply to each drive command. READ, WRITE, WRITE FILEMARKS,
+LOCATE and SPACE may each take up to an hour; REWIND up to 15 minutes;
+LOAD and UNLOAD up to 10 minutes each; and a drive status check up to one
+minute. A READ and a SPACE at a torn tail can each use their full hour on
+each call, so a drive that answers slowly can take several hours in all.
+The preview's last three lines give the same limits in seconds; BOT there
+is the beginning of tape.
 
 <!-- code-anchor: crates/remanence-api/src/write_owner/tail_recovery.rs crates/remanence-cli/src/torn_tail_inspection.rs proto/layer5.proto @ 1ddd1b55 -->
 ## If the power fails again or the repair fails
 
 <!-- TO CONFIRM AFTER 4b-3: Check write and verification failure messages and the second fence's evidence. -->
-If the write fails or the check fails, the repair leaves its fence in
-place and adds a second fence of kind `repair-failure`. The evidence tells
-you which command failed or what the check found.
+If the write or the check after it fails, the repair leaves its fence in
+place and adds a second fence of kind `repair-failure`. The evidence says
+which command failed or what the check found.
 
-<!-- TO CONFIRM AFTER 4c: Check the rerun after each interruption, reuse of the fence and acknowledgement, and the fresh preview. -->
-If power fails at any point, the tape stays closed for writing and the
-fence still allows reads. Remanence cannot accept an unchecked repair as
-successful. After an interruption or failure, run `rem tape supersede-tail`
-again with the same tape and drive options. Read the new preview before
-confirming. If a repair fence is present, the command compares the stretch
-with the checksum in the fence. If they agree and the end is still torn,
-it can repeat the repair. It reuses any acknowledgement already on record.
+<!-- TO CONFIRM AFTER 4c: Check the rerun after each interruption, reuse of the fence and of the recorded confirmation, and the fresh preview. -->
+If power fails at any point, the tape stays closed for writing and its
+files stay readable. Remanence never accepts an unchecked repair as
+successful. After an interruption or a failure, run
+`rem tape supersede-tail` again with the same tape and drive options, and
+read the new preview before you confirm. If the repair's fence is present,
+the command compares the stretch with the checksum in the fence. If they
+agree and the end is still torn, it can repeat the repair. It reuses the
+record of your confirmation if one exists.
 
-<!-- TO CONFIRM AFTER 4c: Check the completion preview, its confirmation and the whole end without an acknowledgement. -->
-If the end is whole at C and the repair has your permission on record,
-the preview says `Path a repair would take: completion.` The command
-checks the tape again, finishes the records and releases the fences
-without rewriting the filemark. If the cut came before the permission
-went on record and the end is whole, the ordinary whole-end check applies.
+<!-- TO CONFIRM AFTER 4c: The completion line already renders; check that a rerun emits and accepts the completion path, and the whole end when no confirmation was recorded. -->
+If the end is whole at C and your confirmation is on record, the preview
+says `Path a repair would take: completion.` The command checks the tape
+again, finishes the records and releases the fences without writing the
+filemark again. If the cut came before Remanence recorded your
+confirmation, a whole end at C is handled as [A whole end](#a-whole-end)
+describes.
 
-<!-- TO CONFIRM AFTER 4c: Check the refusal name, text and action when the saved stretch differs. -->
-If the stretch differs from the earlier reading, the command refuses to
-continue. A second cut during the write can damage blocks in the last
-data set. This is why the repair checks for other copies or asks whether
-you hold the originals.
+<!-- TO CONFIRM AFTER 4c: Check the refusal name and text when the saved stretch reads but differs, and the TornTailDamagedStretch refusal on a rerun. -->
+A second cut during the write can damage the end of the last committed
+files, in the data set that holds C−1. The next run then refuses: with
+`TornTailDamagedStretch` if a saved block no longer reads, and by name if
+the blocks read but differ from the earlier reading. The tape stays closed
+for writing and readable. Only the files the preview listed in the stretch
+can be affected. Each of them was parity data, had a copy on the other tape
+the preview named, or had an original you said you hold, so read any of
+them that you need from that copy or original. Copy the tape's other files
+elsewhere, then retire it.
 
 <!-- code-anchor: crates/remanence-cli/src/torn_tail_inspection.rs crates/remanence-cli/src/tape_supersede.rs crates/remanence-library/src/transport.rs @ 1ddd1b55 -->
 ## A tape written through an orchestrator
 
-An orchestrator does not run this repair. A single search after C can take
-an hour, longer than an orchestrator usually allows for a call. Remanence
-also has no receipt from the orchestrator for the files to be discarded.
+An orchestrator does not run this repair. A single READ or SPACE after C
+can take an hour, longer than an orchestrator usually allows for a call.
+Remanence also has no record from the orchestrator that it still holds the
+files the repair would discard or put at risk.
 
-Run `rem tape supersede-tail` yourself through the daemon. Answer the
-questions after checking the preview, which includes this line.
+Run `rem tape supersede-tail` yourself through the daemon, check the
+preview, and answer the questions. On such a tape the repair runs on your
+statement, as the preview says.
 
 ```text
 If an orchestrator wrote this tape, the repair runs on your statement only.
 ```
 
-After repair the orchestrator writes the interrupted object from its original.
+Before you answer the question about each listed object, check in the
+orchestrator that it still holds that object. The orchestrator writes the
+interrupted object again from its original, and the pool can take it on
+another tape before the repair.
 
 <!-- code-anchor: crates/remanence-api/src/append_admission.rs crates/remanence-api/src/write_owner/tail_recovery.rs crates/remanence-library/src/outcome/mod.rs crates/remanence-state/src/library_runtime.rs @ 1ddd1b55 -->
 ## What the repair does not cover
@@ -375,13 +494,14 @@ The repair refuses complete files between C and the tear
 (`CompleteFileAfterCommit`), a cut closeout after the session ends
 (`TornTailInterruptedCloseout`), damage to saved blocks or filemarks
 (`TornTailDamagedStretch` or `TornTailDamagedFilemark`) and a boundary too
-near the label (`TornTailNearBootstrap`). The write fence still permits
-reads. A damaged block itself may be unreadable.
+near the label (`TornTailNearBootstrap`). In each case the tape stays
+closed for writing and its files stay readable, apart from a damaged block
+itself.
 
 Remanence recognizes a torn end from a failed READ only if the drive
 reports sense key 3, a medium error. With another sense key the inspection
-can refuse with `TornTailUnclassified`. Other fences can
-also prevent reads. See [Tape-I/O fences](guide-troubleshooting.md#tape-io-fences).
+can refuse with `TornTailUnclassified`. Other fences can also prevent
+reads; see [Tape-I/O fences](guide-troubleshooting.md#tape-io-fences).
 
 <!-- TO CONFIRM AT RELEASE: Check which physical drives have run the command and which measurements cover the write alone. -->
 The filemark write has been measured on one standalone LTO-6 drive. Tests
@@ -394,7 +514,7 @@ prevents this interruption.
 ## In plain terms
 
 The drive loses power before it can mark where the recording ends. The
-committed files are still there. With your permission, Remanence goes back
+committed files are still there. With your confirmation, Remanence goes back
 to the last file it saved and writes its closing marker again. It checks
 that the saved data still matches and the drive can find the end of the
 recording before it lets another write begin.

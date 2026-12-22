@@ -33,8 +33,8 @@ to understand why.
   takes.
 - [Damaged tapes](guide-damaged-tapes.md): what an operator sees when a tape's
   index or bootstrap is damaged, and what each refusal means.
-- [After a power cut during a write](guide-power-loss-repair.md) explains how
-  to read committed files, inspect a torn tail and repair the tape.
+- [After a power cut during a write](guide-power-loss-repair.md): how to read
+  committed files, inspect a torn tail and repair the tape.
 - [Importing and recovering Remanence tapes](importing-and-recovering-remanence-tapes.md):
   rebuild the identity of a Remanence tape this host does not know, before
   inventory and catalog recovery.

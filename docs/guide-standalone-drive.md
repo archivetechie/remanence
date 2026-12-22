@@ -64,7 +64,8 @@ Remanence makes its records durable with fsync, as a database does; it cannot te
 whether a disk keeps what it confirms. **Torn-tail READ refusal.** A power cut during
 a tape write can leave a torn tail. If `rem put` prints a sentence beginning `If the
 drive lost power during a write,`, run the inspection command it names. Its diagnostic
-begins `append suffix at LBA` or `tape identity invalidated`. `rem tape supersede-tail`
+can begin `append suffix at LBA`, `tape identity invalidated` or `the drive did not answer
+the READ at LBA N within its time limit;`. `rem tape supersede-tail`
 can [repair a torn tail](guide-power-loss-repair.md) with your confirmation. Earlier checks
 can refuse before inspection. A newer state directory does not repair this READ
 failure; another write that meets it refuses again. The tail refusal itself leaves
@@ -587,7 +588,7 @@ The command lists what it discards and asks for `SUPERSEDE HOME01`. For a
 non-interactive run, add `--confirm-supersede "SUPERSEDE HOME01"`. This is an
 audited destructive decision, not a routine retry step.
 
-For a marked write-open refusal from a torn-tail READ, `put` adds the sentence
+For a marked write-open refusal at a torn tail, `put` adds the sentence
 beginning `If the drive lost power during a write,`. `rem tape supersede-tail`
 can [repair a torn tail](guide-power-loss-repair.md) with your confirmation.
 Earlier checks can refuse before inspection. See the [standalone reference](reference-cli.md#rem-tape-supersede-tail-standalone)
