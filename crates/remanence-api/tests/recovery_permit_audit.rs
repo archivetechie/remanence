@@ -41,12 +41,27 @@ fn production_code(source: &str) -> String {
                 ('/', Some('*'), _, false) => {
                     chars.next();
                     comment += 1;
+                    line.push(' ');
                 }
                 ('*', Some('/'), 1.., _) => {
                     chars.next();
                     comment -= 1;
                 }
                 (_, _, 1.., _) => (),
+                ('\'', _, 0, false) => {
+                    // A lifetime has no closing quote here; a char has one scalar or escape.
+                    let mut probe = chars.clone();
+                    let first = probe.next();
+                    if first == Some('\\') {
+                        probe.next();
+                    }
+                    if first.is_some() && probe.next() == Some('\'') {
+                        chars = probe;
+                        line.push(' ');
+                    } else {
+                        line.push(c);
+                    }
+                }
                 ('"', _, _, _) => quoted = !quoted,
                 ('\\', _, _, true) => {
                     chars.next();
@@ -79,37 +94,107 @@ fn production_code(source: &str) -> String {
     code.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Count every whole identifier and validate its role, retaining useful source context.
+fn permit_occurrences(files: &[(String, String)]) -> Result<(), String> {
+    let mut found = std::collections::BTreeMap::new();
+    for (path, code) in files {
+        let mut tokens = Vec::new();
+        let mut iter = code.char_indices().peekable();
+        while let Some((start, ch)) = iter.next() {
+            if ch.is_whitespace() {
+                continue;
+            }
+            let mut end = start + ch.len_utf8();
+            if ch.is_alphanumeric() || ch == '_' {
+                while let Some(&(i, c)) = iter.peek() {
+                    if !(c.is_alphanumeric() || c == '_') {
+                        break;
+                    }
+                    iter.next();
+                    end = i + c.len_utf8();
+                }
+            }
+            tokens.push((&code[start..end], start));
+        }
+        let words = tokens.iter().map(|t| t.0).collect::<Vec<_>>();
+        for (i, &(word, start)) in tokens.iter().enumerate() {
+            if !matches!(word, "RecoveryWriteProof" | "install_recovery_permit") {
+                continue;
+            }
+            let before = &words[..i];
+            let after = &words[i + 1..];
+            let role = if after.first() == Some(&"as") {
+                None
+            } else if word == "install_recovery_permit" {
+                if before.ends_with(&["pub", "fn"]) && after.first() == Some(&"(") {
+                    Some("installer")
+                } else if before.ends_with(&["."]) && after.first() == Some(&"(") {
+                    Some("call")
+                } else {
+                    None
+                }
+            } else if before.ends_with(&["pub", "unsafe", "trait"]) && after.first() == Some(&"{") {
+                Some("trait")
+            } else if before.ends_with(&["proof", ":", "impl"])
+                && after.first() == Some(&",")
+                && before
+                    .windows(4)
+                    .rposition(|w| w == ["pub", "fn", "install_recovery_permit", "("])
+                    .is_some_and(|open| {
+                        !before[open + 4..]
+                            .iter()
+                            .any(|w| matches!(*w, "{" | "}" | ";" | ")"))
+                    })
+            {
+                Some("bound")
+            } else if before.ends_with(&["unsafe", "impl", "remanence_library", ":", ":"])
+                && after.starts_with(&["for", "RepairProof", "{"])
+            {
+                Some("impl")
+            } else if before.iter().rposition(|w| *w == "{").is_some_and(|open| {
+                before[..open].ends_with(&["pub", "use", "handle", ":", ":", "tape_io", ":", ":"])
+                    && !before[open..].contains(&"}")
+                    && !before[open..].contains(&";")
+            }) && before.last() == Some(&",")
+                && after.first() == Some(&",")
+            {
+                Some("export")
+            } else {
+                None
+            };
+            let expected = [
+                ("remanence-library/src/handle/tape_io/mod.rs", "trait"),
+                ("remanence-library/src/handle/tape_io/mod.rs", "installer"),
+                ("remanence-library/src/handle/tape_io/mod.rs", "bound"),
+                ("remanence-library/src/lib.rs", "export"),
+                ("remanence-api/src/write_owner/tail_recovery.rs", "impl"),
+                ("remanence-api/src/write_owner/tail_recovery.rs", "call"),
+            ];
+            let allowed = expected
+                .iter()
+                .find(|(file, r)| path.ends_with(file) && Some(*r) == role);
+            let Some(&(file, role)) = allowed else {
+                return Err(format!("{path}: {}", &code[start..]));
+            };
+            let count = found.entry((file, role)).or_insert(0);
+            *count += 1;
+            if *count > 1 {
+                return Err(format!("{path}: duplicate {role}: {}", &code[start..]));
+            }
+        }
+    }
+    if found.len() != 6 {
+        return Err(format!("missing permit roles: {found:?}"));
+    }
+    Ok(())
+}
+
 #[test]
 fn recovery_permit_has_one_proof_and_installer() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = vec![];
     sources(&root, &mut files);
-    let mut proofs = vec![];
-    let mut installs = vec![];
-    for (path, code) in &files {
-        for item in code.split("unsafe impl ").skip(1) {
-            if item
-                .split('{')
-                .next()
-                .unwrap()
-                .contains("RecoveryWriteProof")
-            {
-                proofs.push(path);
-            }
-        }
-        for (i, _) in code.match_indices("install_recovery_permit") {
-            if !code[..i].ends_with("fn ")
-                && code[i + "install_recovery_permit".len()..]
-                    .trim_start()
-                    .starts_with('(')
-            {
-                installs.push(path);
-            }
-        }
-    }
-    assert_eq!(proofs.len(), 1, "production recovery proofs {proofs:?}");
-    assert!(proofs[0].ends_with("remanence-api/src/write_owner/tail_recovery.rs"));
-    assert_eq!(installs, proofs, "production recovery permit calls");
+    assert_eq!(permit_occurrences(&files), Ok(()));
 
     let io = root.join("remanence-library/src/handle/tape_io");
     let gate = fs::read_to_string(io.join("media_gate.rs")).unwrap();
@@ -138,5 +223,46 @@ fn recovery_permit_has_one_proof_and_installer() {
     assert_ne!(
         remanence_scsi::write_filemarks::build_cdb_6_immediate(1),
         remanence_scsi::write_filemarks::build_cdb_6(1)
+    );
+}
+
+/// Feed raw planted sources through the same stripping and census as production.
+#[test]
+fn plr2bw_3fr1_permit_negative_controls() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut real = vec![];
+    sources(&root, &mut real);
+    assert_eq!(permit_occurrences(&real), Ok(()));
+    for raw in [
+        "unsafe impl<T> remanence_library::RecoveryWriteProof for W<T> {}",
+        "use remanence_library::RecoveryWriteProof as P; unsafe impl P for X {}",
+        "let f = DriveHandle::install_recovery_permit; f(drive, proof);",
+        "drive.install_recovery_permit::<P>(proof)",
+        r#"const Q: char = '"'; unsafe impl remanence_library::RecoveryWriteProof for Y {}"#,
+    ] {
+        let mut files = real.clone();
+        files.push(("planted.rs".into(), production_code(raw)));
+        let error = permit_occurrences(&files).expect_err(raw);
+        assert!(error.contains("planted.rs"), "{error}");
+        assert!(
+            error.contains("RecoveryWriteProof") || error.contains("install_recovery_permit"),
+            "{error}"
+        );
+    }
+    let mut moved_bound = real.clone();
+    let (_, code) = moved_bound
+        .iter_mut()
+        .find(|(path, _)| path.ends_with("remanence-library/src/handle/tape_io/mod.rs"))
+        .unwrap();
+    *code = code.replace("proof: impl RecoveryWriteProof,", "proof: Other,");
+    code.push_str(" pub fn unrelated(proof: impl RecoveryWriteProof,) {}");
+    assert!(
+        permit_occurrences(&moved_bound).is_err(),
+        "bound moved out of installer"
+    );
+    assert_eq!(production_code("a/* comment */b"), "a b");
+    assert_eq!(
+        production_code(r#"const A: char = '\\'; const B: char = '\''; unsafe impl X {}"#),
+        "const A: char = ; const B: char = ; unsafe impl X {}"
     );
 }

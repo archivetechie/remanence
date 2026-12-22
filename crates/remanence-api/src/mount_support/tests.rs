@@ -7439,7 +7439,12 @@ fn plr2bw_b4_acknowledge_real_session() {
         let before = f.tags();
         let request = f.valid();
         let at = f.library.current_native_reference(UUID).unwrap().unwrap();
-        f.complete(request);
+        let start = f.commands.lock().unwrap().len();
+        let result = f
+            .actor
+            .supersede_tail(request.clone())
+            .map_err(|e| e.status);
+        let commands = f.commands.lock().unwrap()[start..].to_vec();
         // Look up by reference so an omitted session is observable as such.
         let attempted = f.library.supersede_at(at.clone()).unwrap();
         assert_eq!(
@@ -7452,6 +7457,12 @@ fn plr2bw_b4_acknowledge_real_session() {
         assert_eq!(ack.tail_file_count, 0);
         assert_eq!(ack.preview_digest, Some(Sha256::digest([]).into()));
         assert_eq!(ack.operation, None);
+        plr2bw_completed_commands(&commands, f.cursor);
+        plr2bw_repaired(
+            &result.unwrap(),
+            &request,
+            request.repair.as_ref().unwrap().shape(),
+        );
         assert_eq!(f.tags(), plr2bw_success_tags(before));
         f.actor.finish().unwrap();
     }
@@ -7515,6 +7526,7 @@ fn plr2bw_b5_mounted_transition_and_b8_keep_mount_hook() {
             plr2bw_assert_repair_stands(library, UUID);
         }
     });
+    let prior_generation = store.last_generation();
     f.complete(valid);
     assert!(matches!(
         plr2bw_stages(&f.library).first(),
@@ -7524,7 +7536,16 @@ fn plr2bw_b5_mounted_transition_and_b8_keep_mount_hook() {
     plr2bw_reload_sequence(&commands[..commands.len() - 16], true, false);
     plr2bw_reload_records(&f.paths, library, false);
     assert!(plr2bw_take_installs(library).is_empty());
-    assert_eq!(store.row(UUID).write_epoch, mounted.write_epoch + 1);
+    assert_eq!(
+        store.row(UUID),
+        remanence_state::calibration::VolumeCalibrationRow {
+            write_epoch: mounted.write_epoch + 1,
+            state: remanence_state::calibration::VolumeCalibrationState::Uncalibrated,
+            calibration_generation: prior_generation + 1,
+            ..mounted
+        }
+    );
+    assert_eq!(store.last_generation(), prior_generation + 1);
     assert_eq!(f.tags(), plr2bw_success_tags(before));
     assert!(f.library.active_tape_fences(UUID).is_empty());
     f.actor.finish().unwrap();
@@ -9262,4 +9283,116 @@ async fn plr2bw_c1_refuse_failed_final_approach() {
             f.finish();
         }
     }
+}
+
+/// Prove H16 committed even when only its projection is rejected, before checking diagnostics.
+async fn plr2bw_3fr1_unconfirmed_raise(daemon: bool, mark: bool) {
+    use remanence_chaos::model::RewriteFault;
+    let fixture = if mark {
+        plr2a2a_fixture("open")
+    } else {
+        plr2i_with_copy("committed", 2)
+    };
+    let f = RepairRoute::new(fixture, daemon);
+    let req = f.preview(mark).await;
+    let c = f.c;
+    let id = f.id.clone();
+    if !mark {
+        f.world
+            .lock()
+            .unwrap()
+            .drive_states
+            .get_mut(&BAY)
+            .unwrap()
+            .rewrite_fault = Some(RewriteFault::GoodButBlockChanged { back: 1 });
+    }
+    let model = f.world.clone();
+    plr2bw_watch(&f.rt, false, move |_, index, event| {
+        if matches!(event, RepairStage::Write(1, _)) {
+            if mark {
+                model.lock().unwrap().tapes.get_mut("HAND").unwrap().records[c as usize - 1] =
+                    remanence_chaos::model::Record::Block(vec![0; BLOCK as usize]);
+            }
+            rusqlite::Connection::open(index.path()).unwrap().execute_batch(
+                "CREATE TRIGGER plr2bw_fail_f BEFORE INSERT ON tape_io_fences BEGIN SELECT RAISE(ABORT, 'FR1 failure fence projection'); END;"
+            ).unwrap();
+        }
+    });
+    let result = f.call(req).await;
+    let stages = plr2bw_stages(&f.rt);
+    f.connection()
+        .execute_batch("DROP TRIGGER plr2bw_fail_f")
+        .unwrap();
+    f.rt.catch_up().unwrap();
+    let active = f.rt.active_tape_fences(UUID);
+    assert!(active
+        .iter()
+        .any(|(_, r)| plr2bw_text(r, "kind") == "repair"));
+    let (_, failed) = active
+        .iter()
+        .find(|(_, r)| plr2bw_text(r, "kind") == "repair-failure")
+        .expect("F must have committed before projection failed");
+    let answer = plr2bw_text(failed, "answer");
+    assert_eq!(active.len(), 2);
+    let status = result.unwrap_err();
+    let code = status.code();
+    let message = status.message().to_owned();
+    let write = stages
+        .iter()
+        .position(|s| matches!(s, RepairStage::Write(1, _)))
+        .unwrap();
+    assert!(
+        !stages[write + 1..].iter().any(|s| matches!(
+            s,
+            RepairStage::Fenced | RepairStage::Diagnostic | RepairStage::Sample { .. }
+        )),
+        "{stages:?}"
+    );
+    if let RepairOwner::Mounted(mut mounted) = f.owner {
+        let finish = mounted.actor.finish();
+        if message.contains("; additionally failed to settle session audit:") {
+            assert!(finish.is_err(), "audit error must be latched");
+        } else {
+            finish.unwrap();
+        }
+    }
+    assert_eq!(code, tonic::Code::Unavailable);
+    let prefix =
+        format!("TornTailRepairFailed: {answer}. Cannot confirm durable repair-failure fence (");
+    assert!(message.starts_with(&prefix), "{message}");
+    assert!(
+        message.contains("FR1 failure fence projection"),
+        "{message}"
+    );
+    let position = c - if mark { 1 } else { 2 };
+    let condition = if mark {
+        "no data file"
+    } else {
+        "condition unknown (repair-failure fence not confirmed)"
+    };
+    let ending = format!(" LBA {position}, object {id}, a different block of {BLOCK} bytes, {condition}. The tape stays closed for writing and readable. This build cannot resume the repair.");
+    let main = message
+        .split("; additionally failed to settle session audit:")
+        .next()
+        .unwrap();
+    assert_eq!(main, format!("TornTailRepairFailed: {answer}. Cannot confirm durable repair-failure fence (index project TapeIoFenceRaised audit record: FR1 failure fence projection).{ending}"), "missing difference sentence: {message}");
+}
+
+#[tokio::test]
+async fn plr2bw_3fr1_unconfirmed_raise_mounted() {
+    plr2bw_3fr1_unconfirmed_raise(false, false).await;
+}
+
+#[tokio::test]
+async fn plr2bw_3fr1_unconfirmed_raise_daemon() {
+    plr2bw_3fr1_unconfirmed_raise(true, false).await;
+}
+
+#[tokio::test]
+async fn plr2bw_3fr1_unconfirmed_raise_mark_mounted() {
+    plr2bw_3fr1_unconfirmed_raise(false, true).await;
+}
+#[tokio::test]
+async fn plr2bw_3fr1_unconfirmed_raise_mark_daemon() {
+    plr2bw_3fr1_unconfirmed_raise(true, true).await;
 }

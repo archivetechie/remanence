@@ -464,8 +464,33 @@ fn condition_changed(reason: impl std::fmt::Display) -> tonic::Status {
     tonic::Status::failed_precondition(format!("TornTailConditionChanged: {reason}. Nothing was written. The tape stays closed for writing and readable. This build cannot resume the repair."))
 }
 
+/// Keep the winning category so decision stages preserve their existing order.
+#[derive(Debug, PartialEq, Eq)]
+enum ProtectedDifference {
+    Mapping(String, String),
+    Outcome(String, String, String),
+}
+
+impl ProtectedDifference {
+    fn refusal(self) -> tonic::Status {
+        condition_changed(match self {
+            Self::Mapping(before, after) => {
+                format!("protected placement changed from {before} to {after}")
+            }
+            Self::Outcome(name, before, after) => {
+                format!("{name} changed from {before} to {after}")
+            }
+        })
+    }
+}
+
 impl InspectionStretch {
-    fn check_mapping(&self, current: &Self) -> Result<(), tonic::Status> {
+    /// Walk protected files in physical order; placement wins only within its index.
+    fn first_difference(
+        &self,
+        current: &Self,
+        outcomes: Option<(&StretchSample, &StretchSample)>,
+    ) -> Result<Option<ProtectedDifference>, tonic::Status> {
         let placed = self.placement.as_deref().expect("confirmed placement");
         let actual = current.placement.as_deref().map_err(condition_changed)?;
         let mut before = Self::protected_files(self.first, placed);
@@ -485,18 +510,37 @@ impl InspectionStretch {
                 },
             )
         };
+        let mut index = 0;
         loop {
             let pair = (before.next(), after.next());
             if pair == (None, None) {
-                return Ok(());
+                return Ok(None);
             }
             if pair.0 != pair.1 {
-                return Err(condition_changed(format!(
-                    "protected placement changed from {} to {}",
+                return Ok(Some(ProtectedDifference::Mapping(
                     describe(pair.0),
-                    describe(pair.1)
+                    describe(pair.1),
                 )));
             }
+            if let Some((prior, sample)) = outcomes {
+                let (a, old) = &prior.outcomes[index];
+                let (b, new) = &sample.outcomes[index];
+                if a.condition != b.condition || old != new {
+                    let fact = |file: &pb::TornTailStretchFile, uuid: &Option<lib::Id>| {
+                        let name = file.condition().as_str_name();
+                        uuid.map_or_else(
+                            || name.to_owned(),
+                            |id| format!("{name} on {}", uuid::Uuid::from_bytes(id)),
+                        )
+                    };
+                    return Ok(Some(ProtectedDifference::Outcome(
+                        inspection_line(&a.name),
+                        fact(a, old),
+                        fact(b, new),
+                    )));
+                }
+            }
+            index += 1;
         }
     }
 
@@ -523,7 +567,11 @@ impl InspectionStretch {
                 super::tests::plr2bw_stage(library, index, super::tests::RepairStage::CatchUp);
             }
             let (reading, sample) = Self::sample(index, library, tape, c, size, None);
-            self.check_mapping(&reading)?;
+            let difference =
+                self.first_difference(&reading, previous.as_ref().zip(sample.as_ref().ok()))?;
+            if matches!(difference, Some(ProtectedDifference::Mapping(..))) {
+                return Err(difference.unwrap().refusal());
+            }
             let sample =
                 sample.map_err(|e| condition_changed(format!("catalogue reading failed ({e})")))?;
             #[cfg(test)]
@@ -537,24 +585,10 @@ impl InspectionStretch {
                     outcomes: sample.outcomes.clone(),
                 },
             );
+            if let Some(difference) = difference {
+                return Err(difference.refusal());
+            }
             if let Some(prior) = previous {
-                for ((a, old), (b, new)) in prior.outcomes.iter().zip(&sample.outcomes) {
-                    if a.condition != b.condition || old != new {
-                        let fact = |file: &pb::TornTailStretchFile, uuid: &Option<lib::Id>| {
-                            let name = file.condition().as_str_name();
-                            uuid.map_or_else(
-                                || name.to_owned(),
-                                |id| format!("{name} on {}", uuid::Uuid::from_bytes(id)),
-                            )
-                        };
-                        return Err(condition_changed(format!(
-                            "{} changed from {} to {}",
-                            inspection_line(&a.name),
-                            fact(a, old),
-                            fact(b, new)
-                        )));
-                    }
-                }
                 if prior.settled() && sample.settled() && prior.stamp == sample.stamp {
                     // Statements bound at H18 still stand if a copy appeared.
                     return check_repair_conditions(repair, self, &self.wire(sample), false);
@@ -825,6 +859,38 @@ fn record_repair_failure(
     let tape = at.tape.uuid;
     let files = stretch.placement.as_deref().expect("confirmed placement");
     let file_at = |lba: u64| files.iter().find(|f| f.start <= lba && lba <= f.mark);
+    // Render retained position evidence identically for confirmed and unconfirmed raises.
+    let sentences = |assessment: &Result<
+        std::collections::BTreeMap<u64, pb::TornTailStretchFile>,
+        String,
+    >| {
+        let mut text = String::new();
+        for &(lba, ref answer) in &failure.differences {
+            let file = file_at(lba);
+            let name = file.map_or_else(|| "filemark".into(), |f| inspection_line(&f.name));
+            let condition = match file.filter(|f| {
+                lba < f.mark && f.base_condition() == pb::TornTailCondition::StatementNeeded
+            }) {
+                None => "no data file".into(),
+                Some(f) => match assessment {
+                    Err(reason) => format!("condition unknown ({reason})"),
+                    Ok(rows) => match rows.get(&f.number).and_then(|row| row.copy_tape.as_ref()) {
+                        Some(copy) => format!("copy recorded on {}", inspection_line(copy)),
+                        None if f
+                            .object_id
+                            .as_ref()
+                            .is_some_and(|id| repair.originals_held.contains(id)) =>
+                        {
+                            "original held (statement)".into()
+                        }
+                        None => "no copy stands now".into(),
+                    },
+                },
+            };
+            text.push_str(&format!(" LBA {lba}, {name}, {answer}, {condition}."));
+        }
+        text
+    };
     let mut detail = crate::append_admission::tape_fence_detail(barcode, None);
     detail.0.extend([
         Entry(
@@ -874,7 +940,8 @@ fn record_repair_failure(
         Some(at),
         detail,
     ) {
-        return tonic::Status::unavailable(format!("TornTailRepairFailed: {}. Cannot confirm durable repair-failure fence ({e}). The tape stays closed for writing and readable. This build cannot resume the repair.",failure.answer));
+        let differences = sentences(&Err("repair-failure fence not confirmed".into()));
+        return tonic::Status::unavailable(format!("TornTailRepairFailed: {}. Cannot confirm durable repair-failure fence ({e}).{differences} The tape stays closed for writing and readable. This build cannot resume the repair.",failure.answer));
     }
     #[cfg(test)]
     super::tests::plr2bw_stage(library, index, super::tests::RepairStage::Fenced);
@@ -901,30 +968,7 @@ fn record_repair_failure(
                     .map(|(file, (shown, _))| (file.number, shown))
                     .collect::<std::collections::BTreeMap<_, _>>())
             });
-        for (lba, answer) in failure.differences {
-            let file = file_at(lba);
-            let name = file.map_or_else(|| "filemark".into(), |f| inspection_line(&f.name));
-            let condition = match file.filter(|f| {
-                lba < f.mark && f.base_condition() == pb::TornTailCondition::StatementNeeded
-            }) {
-                None => "no data file".into(),
-                Some(f) => match &assessment {
-                    Err(reason) => format!("condition unknown ({reason})"),
-                    Ok(rows) => match rows.get(&f.number).and_then(|row| row.copy_tape.as_ref()) {
-                        Some(copy) => format!("copy recorded on {}", inspection_line(copy)),
-                        None if f
-                            .object_id
-                            .as_ref()
-                            .is_some_and(|id| repair.originals_held.contains(id)) =>
-                        {
-                            "original held (statement)".into()
-                        }
-                        None => "no copy stands now".into(),
-                    },
-                },
-            };
-            text.push_str(&format!(" LBA {lba}, {name}, {answer}, {condition}."));
-        }
+        text.push_str(&sentences(&assessment));
     }
     tonic::Status::failed_precondition(format!("{text} The tape stays closed for writing and readable. This build cannot resume the repair."))
 }
@@ -2755,6 +2799,101 @@ pub(super) fn check_failure_lists() {
     assert_eq!(
         failure_list(&vec!["x".into(); 65]),
         format!("{}, +1", ["x"; 64].join(", "))
+    );
+}
+
+/// Exercise mixed differences without relying on the route fixture's single data file.
+#[cfg(test)]
+pub(super) fn check_first_difference() {
+    let placement = |rename: Option<usize>, count: usize| InspectionStretch {
+        count: 2,
+        first: Some(1),
+        placement: Ok((0..count)
+            .map(|i| PlacedFile {
+                start: 1 + i as u64 * 3,
+                mark: 3 + i as u64 * 3,
+                number: i as u64 + 1,
+                name: if rename == Some(i) {
+                    "changed".into()
+                } else {
+                    format!("object {}", i + 1)
+                },
+                kind: "data".into(),
+                object_id: Some(format!("{}", i + 1)),
+            })
+            .collect()),
+    };
+    let sample = |changed: Option<usize>| StretchSample {
+        outcomes: (0..2)
+            .map(|i| {
+                (
+                    pb::TornTailStretchFile {
+                        name: format!("object {}", i + 1),
+                        condition: if changed == Some(i) {
+                            pb::TornTailCondition::CopyElsewhere as i32
+                        } else {
+                            pb::TornTailCondition::StatementNeeded as i32
+                        },
+                        ..Default::default()
+                    },
+                    None,
+                )
+            })
+            .collect(),
+        stamp: None,
+        pending: None,
+        projection_unsettled: false,
+    };
+    let confirmed = placement(None, 2);
+    let prior = sample(None);
+    let outcome = |i| {
+        ProtectedDifference::Outcome(
+            format!("object {}", i + 1),
+            "TORN_TAIL_CONDITION_STATEMENT_NEEDED".into(),
+            "TORN_TAIL_CONDITION_COPY_ELSEWHERE".into(),
+        )
+    };
+    let mapping = |i, after: &str| {
+        ProtectedDifference::Mapping(
+            format!(
+                "file {} object {} (data) at {} through mark {}",
+                i + 1,
+                i + 1,
+                1 + i * 3,
+                3 + i * 3
+            ),
+            after.into(),
+        )
+    };
+    assert_eq!(
+        confirmed
+            .first_difference(&placement(Some(1), 2), Some((&prior, &sample(Some(0)))))
+            .unwrap(),
+        Some(outcome(0))
+    );
+    assert_eq!(
+        confirmed
+            .first_difference(&placement(Some(0), 2), Some((&prior, &sample(Some(1)))))
+            .unwrap(),
+        Some(mapping(0, "file 1 changed (data) at 1 through mark 3"))
+    );
+    assert_eq!(
+        confirmed
+            .first_difference(&placement(Some(0), 2), Some((&prior, &sample(Some(0)))))
+            .unwrap(),
+        Some(mapping(0, "file 1 changed (data) at 1 through mark 3"))
+    );
+    assert_eq!(
+        confirmed
+            .first_difference(&placement(None, 1), Some((&prior, &sample(None))))
+            .unwrap(),
+        Some(mapping(1, "no file"))
+    );
+    assert_eq!(
+        confirmed
+            .first_difference(&placement(None, 2), Some((&prior, &sample(None))))
+            .unwrap(),
+        None
     );
 }
 

@@ -22070,6 +22070,7 @@ async fn plr2bw_b5_daemon_transition() {
             plr2bw_assert_repair_stands(rt, PLR2BW_B);
         }
     });
+    let prior_generation = f.calibration_store.last_generation();
     let result = f.call(valid.clone()).await;
     assert!(matches!(
         plr2bw_stages(&runtime).first(),
@@ -22082,7 +22083,7 @@ async fn plr2bw_b5_daemon_transition() {
         f.state.library_runtime().manifest().library_uuid(),
         false,
     );
-    plr2bw_epoch(&f.calibration_store, prior);
+    plr2bw_epoch(&f.calibration_store, prior, prior_generation);
     f.assert_repaired(before, start, result.unwrap(), &valid);
 }
 
@@ -22224,18 +22225,20 @@ async fn plr2bw_b8_seated_retry_replaces_previous_volume() {
     let observed = Arc::new(Mutex::new(None));
     let saved = observed.clone();
     let captured = f.calibration_store.clone();
+    let prepared_rows = harvested.clone();
     plr2bw_watch(&runtime, false, move |rt, _, event| {
         if matches!(event, RepairStage::Prepared) {
             let installs = plr2bw_take_installs(library);
             assert_eq!(installs.len(), 1, "expected B install after reload");
             let (tape, store, at) = &installs[0];
             assert_eq!(*tape, PLR2BW_B);
-            assert_eq!(captured.rows(), harvested);
-            assert_eq!(store.rows(), harvested);
+            assert_eq!(captured.rows(), prepared_rows);
+            assert_eq!(store.rows(), prepared_rows);
             plr2bw_assert_repair_stands(rt, PLR2BW_B);
             *saved.lock().unwrap() = Some((store.clone(), *at));
         }
     });
+    let prior_generation = f.calibration_store.last_generation();
     let result = f.call(valid.clone()).await;
     assert!(matches!(
         plr2bw_stages(&runtime).first(),
@@ -22252,9 +22255,20 @@ async fn plr2bw_b8_seated_retry_replaces_previous_volume() {
         [1, 0x92, 0x34, 8, 1, 5, 0x1a, 0x15, 5, 0x1a]
     );
     drop(world);
-    plr2bw_epoch(&f.calibration_store, prior);
+    plr2bw_epoch(&f.calibration_store, prior, prior_generation);
     assert_eq!(f.calibration_store.row(PLR2BW_A), unchanged);
-    assert_eq!(f.calibration_store.rows(), store.rows());
+    let mut expected = harvested;
+    *expected
+        .iter_mut()
+        .find(|row| row.tape_uuid == PLR2BW_B)
+        .unwrap() = VolumeCalibrationRow {
+        write_epoch: prior.write_epoch + 1,
+        state: VolumeCalibrationState::Uncalibrated,
+        calibration_generation: prior_generation + 1,
+        ..prior
+    };
+    assert_eq!(f.calibration_store.rows(), expected);
+    assert_eq!(store.rows(), expected);
     f.assert_repaired(before, start, result.unwrap(), &valid);
     // An independent open would have the same snapshot but miss this change.
     f.calibration_store.record_map_evicted(PLR2BW_B).unwrap();
@@ -22451,11 +22465,22 @@ pub(crate) fn plr2bw_one_mark(commands: &[Vec<u8>]) {
     assert_eq!(writes, [[0x10, 0, 0, 0, 1, 0]], "one synchronous filemark");
 }
 
-fn plr2bw_epoch(store: &CalibrationControlStore, prior: VolumeCalibrationRow) {
-    let after = store.row(PLR2BW_B);
-    assert_eq!(after.write_epoch, prior.write_epoch + 1, "B write epoch");
-    assert_eq!(after.state, VolumeCalibrationState::Uncalibrated);
-    assert!(after.calibration_generation > prior.calibration_generation);
+/// Check the one durable media-write transition, including store-wide allocation.
+fn plr2bw_epoch(
+    store: &CalibrationControlStore,
+    prior: VolumeCalibrationRow,
+    prior_generation: u64,
+) {
+    assert_eq!(
+        store.row(PLR2BW_B),
+        VolumeCalibrationRow {
+            write_epoch: prior.write_epoch + 1,
+            state: VolumeCalibrationState::Uncalibrated,
+            calibration_generation: prior_generation + 1,
+            ..prior
+        }
+    );
+    assert_eq!(store.last_generation(), prior_generation + 1);
 }
 
 #[test]
@@ -22481,8 +22506,19 @@ async fn plr2bw_c8_seated_without_load_harvest() {
     let req = f.valid().await;
     assert_eq!(f.calibration_store.row(PLR2BW_B), prior);
     let start = f.commands.borrow().len();
+    let runtime = f.state.library_runtime();
+    plr2bw_watch(&runtime, false, |rt, _, event| {
+        if matches!(event, RepairStage::Prepared) {
+            plr2bw_assert_repair_stands(rt, PLR2BW_B);
+        }
+    });
+    let prior_generation = f.calibration_store.last_generation();
     let result = f.call(req.clone()).await;
-    plr2bw_epoch(&f.calibration_store, prior);
+    assert!(matches!(
+        plr2bw_stages(&runtime).first(),
+        Some(RepairStage::Prepared)
+    ));
+    plr2bw_epoch(&f.calibration_store, prior, prior_generation);
     f.assert_repaired(before, start, result.unwrap(), &req);
 }
 
@@ -22587,4 +22623,9 @@ fn plr2bw_c6_direct_settlement() {
             .unwrap()
             .is_none());
     }
+}
+
+#[test]
+fn plr2bw_3fr1_first_difference() {
+    super::tail_recovery::check_first_difference();
 }

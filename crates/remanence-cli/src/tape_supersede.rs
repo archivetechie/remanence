@@ -225,6 +225,7 @@ mod tests {
     struct TestCatalog {
         requests: std::sync::Arc<std::sync::Mutex<Vec<pb::SupersedeTailRequest>>>,
         preview: pb::SupersedeTailResponse,
+        second: Option<pb::SupersedeTailResponse>,
     }
 
     #[tonic::async_trait]
@@ -236,6 +237,11 @@ mod tests {
             let mut requests = self.requests.lock().unwrap();
             requests.push(request.into_inner());
             let mut reply = self.preview.clone();
+            if requests.len() == 2 {
+                if let Some(reply) = &self.second {
+                    return Ok(tonic::Response::new(reply.clone()));
+                }
+            }
             if requests.len() == 2 && requests[1].repair.is_some() {
                 return Err(Status::failed_precondition(
                     "TornTailRepairFailed: the test server refuses the repair.",
@@ -417,6 +423,16 @@ mod tests {
         restored: Option<&str>,
         originals: &[&str],
     ) -> (ExitCode, String, String, Vec<pb::SupersedeTailRequest>) {
+        catalog_with_reply(preview, confirmation, restored, originals, None)
+    }
+
+    fn catalog_with_reply(
+        preview: pb::SupersedeTailResponse,
+        confirmation: Option<&str>,
+        restored: Option<&str>,
+        originals: &[&str],
+        second: Option<pb::SupersedeTailResponse>,
+    ) -> (ExitCode, String, String, Vec<pb::SupersedeTailRequest>) {
         let runtime = crate::daemon_runtime().unwrap();
         let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (channel, task) = runtime.block_on(async {
@@ -426,6 +442,7 @@ mod tests {
                     .add_service(pb::catalog_server::CatalogServer::new(TestCatalog {
                         requests: requests.clone(),
                         preview,
+                        second,
                     }))
                     .serve_with_incoming(tokio_stream::iter([Ok::<_, std::io::Error>(server)])),
             );
@@ -878,6 +895,55 @@ The final SPACE to end of data can take up to 3,600 s.\nerror: "),"{err}");
                 assert!(
                     !rendered.contains("part of a block") && !rendered.contains("After that block")
                 );
+            }
+        }
+    }
+    /// A valid A7 confirmation must expose the completed response's exact shape and errors.
+    #[test]
+    fn plr2bw_3fr1_completed_repair() {
+        use pb::supersede_native_reference::SupersedePreviewBinding;
+        use pb::{SupersedePath, TornTailShape as Shape};
+        let mut preview = inspection_preview();
+        preview.required_confirmation = "SUPERSEDE LABEL".into();
+        let i = preview.inspection.as_mut().unwrap();
+        i.site = "inspection".into();
+        i.shape = Shape::TornFile as i32;
+        i.path = SupersedePath::Repair as i32;
+        i.native_reference = Some(pb::SupersedeNativeReference {
+            sequence: Some(41),
+            record_digest: Some(vec![0xab; 32]),
+            binding: Some(SupersedePreviewBinding {
+                session_id: Some(vec![0xcd; 16]),
+                cursor_partition: Some(2),
+                cursor_lba: Some(100),
+            }),
+        });
+        i.stretch = Some(pb::TornTailStretch::default());
+        let tape = uuid::Uuid::from_bytes([7; 16]).to_string();
+        let rendered = crate::torn_tail_inspection::render(
+            &tape,
+            &crate::torn_tail_inspection::inspection_json(i),
+        );
+        for (shape, suffix) in [
+            (Some(Shape::TornFile), "Tape tail repaired. Append is available."),
+            (Some(Shape::NothingReadable), "Tape tail repaired. Append is available. The shape changed from a torn file to nothing readable at the boundary."),
+            (None, ""),
+        ] {
+            let mut completed = preview.clone();
+            completed.completed = true;
+            if let Some(shape) = shape { completed.inspection.as_mut().unwrap().shape = shape as i32; }
+            else { completed.inspection = None; }
+            let (code, out, err, requests) = catalog_with_reply(preview.clone(), Some("SUPERSEDE LABEL"), Some("no"), &[], Some(completed));
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1].repair.is_some());
+            if shape.is_some() {
+                assert_eq!(code, ExitCode::SUCCESS, "{err}");
+                assert_eq!(out, format!("{rendered}Tape {tape}. {suffix}\n"));
+                assert!(!err.contains("error:"), "{err}");
+            } else {
+                assert_eq!(code, ExitCode::FAILURE);
+                assert_eq!(out, rendered);
+                assert!(err.ends_with("error: daemon did not return the repair inspection\n"), "{err}");
             }
         }
     }
