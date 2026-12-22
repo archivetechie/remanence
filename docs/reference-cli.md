@@ -2471,13 +2471,28 @@ rem archive build [OPTIONS]
   seconds shared across all members in this build. The default of 0 disables waiting.
   For transient errors opening, checking or reading a payload, the build waits
   1, 2, 4 and then 5 seconds between attempts, up to the remaining allowance.
-  A retry must start before time runs out, so 1 second permits no retry.
-  Time spent recovering counts until the next positive read. A blocking system call
-  can run past the allowance. Planning, extended attributes and output are excluded.
-  The build reopens the source and checks size, inode and modification time against
-  the first successful descriptor check before continuing from the bytes already
-  queued or delivered. The writer verifies the delivered bytes against the map's
-  SHA-256. A new invocation starts from the beginning.
+  Recovery time counts from the first transient failure through the next positive
+  read. Planning, extended attributes and output do not spend this allowance.
+- `--source-wait-until <T>` adds an absolute recovery deadline. Use RFC3339 with
+  an explicit offset such as `Z` or `+05:30`. A missing offset, malformed or repeated
+  end, or use without `--map` is a usage error (exit 2). With a map, omitting
+  `--source-wait-secs` or setting it to zero with an end fails the build (exit 1).
+  Without an end, only the seconds allowance limits recovery.
+  The build uses the least of the unspent allowance, time left by the UTC clock
+  and time left at invocation minus monotonic elapsed time, including planning
+  and healthy reads. Moving the clock back cannot extend the original window.
+  Recovery must finish strictly before time runs out, so 1 second permits no
+  retry. Blocking calls can overrun. Late successes are discarded and exhaustion
+  reports the last transient error without publishing the object. Healthy reads
+  and tape writes can continue past the end.
+
+  Each retry reopens the planned path and checks for a regular file. Before
+  the first successful descriptor check, it verifies the planned size and
+  starts at zero. Thereafter size and nanosecond modification time must match
+  that first check. The inode may change. Reading resumes after all bytes
+  already queued or delivered. The writer verifies the entire delivered payload
+  against the map's SHA-256. This proves neither a pathname snapshot nor
+  attribute freshness. A new invocation starts from the beginning.
   After recovery, the success report includes a `source_waits` array with one entry
   per outage. Each gives the zero-based `member_index`, byte `offset`, last eligible
   `errno`, elapsed `seconds` including fractions and `outcome` of `"resumed"`.

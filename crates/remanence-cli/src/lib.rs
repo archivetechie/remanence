@@ -3085,6 +3085,11 @@ fn parse_source_wait_secs(value: &str) -> Result<u64, String> {
     value.parse::<u64>().map_err(|error| error.to_string())
 }
 
+fn parse_source_wait_until(value: &str) -> Result<OffsetDateTime, String> {
+    OffsetDateTime::parse(value, &Rfc3339)
+        .map_err(|error| format!("expected RFC3339 with an explicit offset: {error}"))
+}
+
 /// Arguments for `rem archive build`.
 #[derive(Args, Debug)]
 struct RemArchiveBuildArgs {
@@ -3119,6 +3124,13 @@ struct RemArchiveBuildArgs {
         value_parser = parse_source_wait_secs
     )]
     source_wait_secs: u64,
+
+    /// Limit recovery to before T (RFC3339 with explicit offset, including Z).
+    /// Requires --map and positive --source-wait-secs. Blocking calls can overrun.
+    /// Healthy reads continue. SHA-256 verifies the delivered bytes only.
+    /// The path and attributes may have changed.
+    #[arg(long, value_name = "T", requires = "map", value_parser = parse_source_wait_until)]
+    source_wait_until: Option<OffsetDateTime>,
 
     /// Expected SHA-256 of the source-map TSV.
     #[arg(long = "map-sha256", value_name = "HEX", requires = "map")]
@@ -3528,6 +3540,7 @@ impl From<RemArchiveBuildArgs> for ArchiveBuildArgs {
             source_root: value.source_root,
             map_sha256: value.map_sha256,
             source_wait_secs: value.source_wait_secs,
+            source_wait_until: value.source_wait_until,
             out: value.out,
             rules: value.rules,
 
@@ -3852,6 +3865,13 @@ struct ArchiveBuildArgs {
         value_parser = parse_source_wait_secs
     )]
     source_wait_secs: u64,
+
+    /// Limit recovery to before T (RFC3339 with explicit offset, including Z).
+    /// Requires --map and positive --source-wait-secs. Blocking calls can overrun.
+    /// Healthy reads continue. SHA-256 verifies the delivered bytes only.
+    /// The path and attributes may have changed.
+    #[arg(long, value_name = "T", requires = "map", value_parser = parse_source_wait_until)]
+    source_wait_until: Option<OffsetDateTime>,
 
     /// Expected SHA-256 of the source-map TSV.
     #[arg(long = "map-sha256", value_name = "HEX", requires = "map")]
@@ -14327,6 +14347,15 @@ impl<S: remanence_library::BlockSink> remanence_library::BlockSink for ArchiveBu
 }
 
 fn build_archive_object_file(args: &ArchiveBuildArgs) -> Result<Value, String> {
+    let budget = archive_prefetch::WaitBudget::start(args.source_wait_secs, args.source_wait_until);
+    if args.source_wait_until.is_some() {
+        if args.map.is_none() {
+            return Err("--source-wait-until requires --map".to_string());
+        }
+        if args.source_wait_secs == 0 {
+            return Err("--source-wait-until requires positive --source-wait-secs".to_string());
+        }
+    }
     if args.map.is_some() {
         if args.scan_only {
             return Err("--map cannot be combined with --scan-only".to_string());
@@ -14475,11 +14504,8 @@ fn build_archive_object_file(args: &ArchiveBuildArgs) -> Result<Value, String> {
             .map_err(|error| format!("create {}: {error}", temp_path.display()))?;
         if !args.recipients.is_empty() {
             let recipients = read_recipient_public_key_files(&args.recipients)?;
-            let (report, waits) = archive_build_readers(
-                &inputs,
-                args.source_wait_secs,
-                "write encrypted REM-OBJECT",
-                |readers| {
+            let (report, waits) =
+                archive_build_readers(&inputs, budget, "write encrypted REM-OBJECT", |readers| {
                     let mut streams = archive_build_streams(&inputs, readers);
                     remanence_format::write_encrypted_rem_object_from_readers(
                         &mut sink,
@@ -14487,8 +14513,7 @@ fn build_archive_object_file(args: &ArchiveBuildArgs) -> Result<Value, String> {
                         &mut streams,
                         &recipients,
                     )
-                },
-            )?;
+                })?;
             sink.sync_all()
                 .map_err(|error| format!("sync {}: {error}", temp_path.display()))?;
             Ok((
@@ -14507,17 +14532,13 @@ fn build_archive_object_file(args: &ArchiveBuildArgs) -> Result<Value, String> {
             ))
         } else {
             let mut sink = ArchiveBuildHashingSink::new(sink);
-            let (layout, waits) = archive_build_readers(
-                &inputs,
-                args.source_wait_secs,
-                "write plaintext REM-OBJECT",
-                |readers| {
+            let (layout, waits) =
+                archive_build_readers(&inputs, budget, "write plaintext REM-OBJECT", |readers| {
                     let mut streams = archive_build_streams(&inputs, readers);
                     #[cfg(test)]
                     let mut sink = archive_prefetch::test_support::Sink::new(&mut sink);
                     write_rem_tar_object_from_readers(&mut sink, &options, &mut streams)
-                },
-            )?;
+                })?;
             sink.sync_all()
                 .map_err(|error| format!("sync {}: {error}", temp_path.display()))?;
             #[cfg(test)]
@@ -16319,11 +16340,11 @@ fn archive_build_streams<'a>(
 /// Keep the producer lifetime around the format writer in both build branches.
 fn archive_build_readers<T>(
     inputs: &[ArchiveBuildInputFile],
-    source_wait_secs: u64,
+    budget: archive_prefetch::WaitBudget,
     context: &str,
     write: impl FnOnce(&mut [ArchiveBuildReader]) -> Result<T, FormatError>,
 ) -> Result<(T, Vec<archive_prefetch::SourceWait>), String> {
-    archive_prefetch::run(inputs, source_wait_secs, context, write)
+    archive_prefetch::run(inputs, budget, context, write)
 }
 
 fn hash_archive_build_file(path: &Path) -> Result<(u64, [u8; 32]), String> {
@@ -26083,6 +26104,7 @@ tape_catalog_dir = "{0}/cache/tapes"
             source_root,
             map_sha256: None,
             source_wait_secs: 0,
+            source_wait_until: None,
             out: Some(out),
             rules: None,
 
@@ -27402,14 +27424,19 @@ tape_catalog_dir = "{0}/cache/tapes"
             path.display()
         );
         let result = with_hooks(&hooks, || {
-            archive_build_readers(&[input], 0, "test writer", |readers| {
-                let reader = &mut readers[0];
-                let error = reader.read(&mut [0u8; 8]).unwrap_err();
-                assert_eq!(error.to_string(), expected);
-                assert_eq!(reader.diagnostic.as_deref(), Some(expected.as_str()));
-                assert_eq!(hooks.state.lock().unwrap().open, 0);
-                Ok(())
-            })
+            archive_build_readers(
+                &[input],
+                archive_prefetch::WaitBudget::start(0, None),
+                "test writer",
+                |readers| {
+                    let reader = &mut readers[0];
+                    let error = reader.read(&mut [0u8; 8]).unwrap_err();
+                    assert_eq!(error.to_string(), expected);
+                    assert_eq!(reader.diagnostic.as_deref(), Some(expected.as_str()));
+                    assert_eq!(hooks.state.lock().unwrap().open, 0);
+                    Ok(())
+                },
+            )
         });
         assert_eq!(result.unwrap_err(), expected);
         hooks.assert_finished();
@@ -28244,8 +28271,36 @@ tape_catalog_dir = "{0}/cache/tapes"
             debug: bool,
             wait: Option<u64>,
         ) -> Result<Value, String> {
-            let args = argv(f, debug, wait);
-            let (code, out, err) = with_hooks(h, || {
+            invoke_until(f, h, debug, wait, None)
+        }
+
+        fn invoke_until(
+            f: &Fixture,
+            h: &Arc<Hooks>,
+            debug: bool,
+            wait: Option<u64>,
+            end: Option<&str>,
+        ) -> Result<Value, String> {
+            let mut args = argv(f, debug, wait);
+            if let Some(end) = end {
+                args = until(args, end);
+            }
+            let (code, out, err) = run_args(h, debug, args);
+            h.assert_finished();
+            if code == ExitCode::SUCCESS {
+                assert!(err.is_empty(), "{err}");
+                Ok(serde_json::from_str(&out).unwrap())
+            } else {
+                assert_eq!(code, ExitCode::from(1));
+                assert!(out.is_empty());
+                assert_archive_build_unpublished(f);
+                assert_eq!(err.lines().count(), 1);
+                Err(err.strip_prefix("error: ").unwrap().trim_end().to_string())
+            }
+        }
+
+        fn run_args(h: &Arc<Hooks>, debug: bool, args: Vec<String>) -> (ExitCode, String, String) {
+            with_hooks(h, || {
                 if debug {
                     let mut out = Vec::new();
                     let mut err = Vec::new();
@@ -28263,18 +28318,7 @@ tape_catalog_dir = "{0}/cache/tapes"
                 } else {
                     invoke_without_discovery(&args.iter().map(String::as_str).collect::<Vec<_>>())
                 }
-            });
-            h.assert_finished();
-            if code == ExitCode::SUCCESS {
-                assert!(err.is_empty(), "{err}");
-                Ok(serde_json::from_str(&out).unwrap())
-            } else {
-                assert_eq!(code, ExitCode::from(1));
-                assert!(out.is_empty());
-                assert_archive_build_unpublished(f);
-                assert_eq!(err.lines().count(), 1);
-                Err(err.strip_prefix("error: ").unwrap().trim_end().to_string())
-            }
+            })
         }
 
         fn record(member: usize, offset: u64, errno: i32, seconds: f64) -> Value {
@@ -28365,6 +28409,299 @@ tape_catalog_dir = "{0}/cache/tapes"
                 DebugCli::try_parse_from(args).map(drop)
             } else {
                 Cli::try_parse_from(args).map(drop)
+            }
+        }
+
+        const END: &str = "1970-01-01T00:00:10Z";
+        const FAR: &str = "9999-12-31T23:59:59Z";
+
+        fn until(mut args: Vec<String>, end: &str) -> Vec<String> {
+            args.extend(["--source-wait-until".into(), end.into()]);
+            args
+        }
+
+        #[test]
+        fn window_parsers() {
+            let f = small();
+            let public = parse(false, &until(argv(&f, false, Some(12)), END));
+            let debug = parse(true, &until(argv(&f, true, Some(12)), END));
+            assert!(
+                public.is_ok() && debug.is_ok(),
+                "public {public:?}, debug {debug:?}"
+            );
+            for debug in [false, true] {
+                let base = argv(&f, debug, Some(1));
+                let reject = |args: Vec<String>| {
+                    assert_eq!(parse(debug, &args).unwrap_err().exit_code(), 2, "{args:?}");
+                };
+                for bad in [
+                    "",
+                    "never",
+                    "1970-01-01",
+                    "1970-01-01T00:00:10",
+                    "1970-01-01T00:00:10+25:00",
+                ] {
+                    reject(until(base.clone(), bad));
+                }
+                reject(until(until(base.clone(), END), FAR));
+                let mut inputs = base[..3].to_vec();
+                inputs.extend(["--inputs", "missing", "--out", "missing.rem"].map(str::to_owned));
+                parse(debug, &inputs).unwrap();
+                reject(until(inputs, END));
+                let mut help = base[..3].to_vec();
+                help.push("--help".into());
+                let text = parse(debug, &help).unwrap_err().to_string();
+                for term in [
+                    "--source-wait-until <T>",
+                    "RFC3339",
+                    "offset",
+                    "SHA-256",
+                    "Healthy",
+                    "Blocking",
+                ] {
+                    assert!(text.contains(term), "{text}");
+                }
+            }
+        }
+
+        #[test]
+        fn window_validation() {
+            const ZERO: &str = "--source-wait-until requires positive --source-wait-secs";
+            let mut f = small();
+            f.args.source_wait_until = Some(parse_source_wait_until(END).unwrap());
+            assert_eq!(build_archive_object_file(&f.args).unwrap_err(), ZERO);
+            assert_archive_build_unpublished(&f);
+            // Even a missing map must not be opened before these checks.
+            fs::remove_file(f.args.map.as_ref().unwrap()).unwrap();
+            assert_eq!(build_archive_object_file(&f.args).unwrap_err(), ZERO);
+            f.args.map = None;
+            f.args.source_wait_secs = 1;
+            assert_eq!(
+                build_archive_object_file(&f.args).unwrap_err(),
+                "--source-wait-until requires --map"
+            );
+            assert_archive_build_unpublished(&f);
+
+            for debug in [false, true] {
+                for n in [None, Some(0)] {
+                    let f = small();
+                    let h = Hooks::script([]);
+                    let args = until(argv(&f, debug, n), END);
+                    parse(debug, &args).unwrap();
+                    let (code, out, err) = run_args(&h, debug, args);
+                    assert_eq!(code, ExitCode::from(1));
+                    assert!(out.is_empty());
+                    assert_eq!(err, format!("error: {ZERO}\n"));
+                    assert_archive_build_unpublished(&f);
+                    let s = h.state.lock().unwrap();
+                    assert!(s.trace.is_empty() && !s.joined && !s.exited);
+                }
+                for end in [
+                    END,
+                    "1970-01-01T05:30:10+05:30",
+                    "1969-12-31T19:00:10-05:00",
+                ] {
+                    let mut f = small();
+                    let key = encryption(&mut f, debug);
+                    let h = Hooks::script([(Read, 0, 0, Fail(112))]);
+                    let report = invoke_until(&f, &h, debug, Some(12), Some(end)).unwrap();
+                    let epoch = OffsetDateTime::UNIX_EPOCH;
+                    assert_eq!(
+                        h.state.lock().unwrap().invocation,
+                        Some((Duration::ZERO, epoch, Some(epoch + Duration::from_secs(10))))
+                    );
+                    verify(&f, &h, &report, &[record(0, 0, 112, 1.)], key.as_ref());
+                }
+            }
+        }
+
+        #[test]
+        fn window_range() {
+            let f = small();
+            let h = Hooks::script([(Read, 0, 0, Fail(112))]);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                invoke_until(&f, &h, false, Some(u64::MAX), Some(FAR))
+            }));
+            assert!(result.is_ok(), "invocation panicked");
+            let report = result.unwrap().unwrap();
+            assert_eq!(h.state.lock().unwrap().allowance, u64::MAX);
+            verify(&f, &h, &report, &[record(0, 0, 112, 1.)], None);
+        }
+
+        fn elapsed_prefix(utc_change: i64) {
+            let f = small();
+            let h = Hooks::script([
+                (Read, 0, 0, Timed(8000, 8000, Box::new(Short(17)))),
+                (Read, 0, 17, Fail(112)),
+                (Read, 0, 17, Timed(0, utc_change, Box::new(Fail(5)))),
+            ]);
+            let err = invoke_until(&f, &h, false, Some(60), Some(END)).unwrap_err();
+            assert_eq!(err, io_error(0, raw(5)));
+            assert_eq!(calls(&h, Read), [(0, 0, 0), (0, 17, 8000), (0, 17, 9000)]);
+            let s = h.state.lock().unwrap();
+            assert_eq!(s.elapsed, Duration::from_secs(10));
+            assert_eq!(s.sleeps, [Duration::from_secs(1); 2]);
+            assert_eq!(s.ranges, [(0, 0, 17)]);
+        }
+
+        #[test]
+        fn window_elapsed() {
+            elapsed_prefix(0);
+        }
+
+        #[test]
+        fn window_rollback() {
+            elapsed_prefix(-5000);
+        }
+
+        #[test]
+        fn window_expired_and_healthy() {
+            let expired = "1969-12-31T23:59:59Z";
+            for end in [END, expired] {
+                let f = small();
+                let h = Hooks::script([(Read, 0, 0, Delay(11000, None))]);
+                let report = invoke_until(&f, &h, false, Some(60), Some(end)).unwrap();
+                verify(&f, &h, &report, &[], None);
+            }
+            for (end, utc) in [(expired, 0), (END, 11000)] {
+                let f = small();
+                let h = Hooks::script([(Read, 0, 0, Timed(0, utc, Box::new(Fail(112))))]);
+                assert_eq!(
+                    invoke_until(&f, &h, false, Some(60), Some(end)).unwrap_err(),
+                    io_error(0, raw(112))
+                );
+                assert!(h.state.lock().unwrap().sleeps.is_empty());
+                assert_eq!(calls(&h, Open), [(0, 0, 0)]);
+            }
+            // A successful first recovery does not reset the window. Jump UTC
+            // forward during the next healthy read, leaving a fractional slice.
+            let f = small();
+            let h = Hooks::script([
+                (Read, 0, 0, Fail(112)),
+                (Read, 0, 0, Short(17)),
+                (Read, 0, 17, Timed(0, 8750, Box::new(Fail(5)))),
+            ]);
+            assert_eq!(
+                invoke_until(&f, &h, true, Some(60), Some(END)).unwrap_err(),
+                io_error(0, raw(5))
+            );
+            let s = h.state.lock().unwrap();
+            assert_eq!(
+                s.sleeps,
+                [Duration::from_secs(1), Duration::from_millis(250)]
+            );
+            assert_eq!(s.ranges, [(0, 0, 17)]);
+        }
+
+        fn late_recovery(
+            op: Op,
+            result: fn() -> archive_prefetch::test_support::Effect,
+            expected: i32,
+        ) {
+            // With a two-second delay only the allowance binds. With an end,
+            // separately exhaust live UTC and the original monotonic interval.
+            for (n, end, mono, utc) in [
+                (3, None, 2000, 2000),
+                (60, Some(END), 2000, 9000),
+                (60, Some(END), 9000, 2000),
+            ] {
+                for extra in [0, 125] {
+                    let f = small();
+                    let h = Hooks::script([
+                        (Read, 0, 0, Fail(112)),
+                        (
+                            op,
+                            0,
+                            0,
+                            Timed(mono + extra, utc + extra as i64, Box::new(result())),
+                        ),
+                    ]);
+                    let p = path(&f, 0);
+                    h.on_edit(move || fs::write(p, b"x").unwrap());
+                    let err = invoke_until(&f, &h, false, Some(n), end).unwrap_err();
+                    assert_eq!(err, io_error(0, raw(expected)));
+                    let s = h.state.lock().unwrap();
+                    assert!(s.script.is_empty());
+                    assert_eq!(s.trace.last(), Some(&(op, 0, 0, 1000)));
+                    assert_eq!(s.sleeps, [Duration::from_secs(1)]);
+                    assert!(s.ranges.is_empty());
+                    assert_eq!((s.enqueues, s.delivered), (0, 0));
+                }
+            }
+        }
+
+        #[test]
+        fn late_recovery_positive() {
+            late_recovery(Read, || Pass, 112);
+        }
+
+        #[test]
+        fn late_recovery_stat() {
+            late_recovery(Stat, || Edit, 112);
+        }
+
+        #[test]
+        fn late_recovery_zero() {
+            late_recovery(Read, || Eof, 112);
+        }
+
+        #[test]
+        fn late_recovery_error() {
+            late_recovery(Read, || Fail(13), 13);
+            late_recovery(Read, || Fail(5), 5);
+        }
+
+        #[test]
+        fn late_recovery_operations() {
+            for op in [Open, Stat, Op::Seek] {
+                late_recovery(op, || Pass, 112);
+            }
+            // An intervening eligible stat failure replaces both the errno
+            // and the diagnostic used if the next successful read is late.
+            let f = small();
+            let h = Hooks::script([
+                (Read, 0, 0, Fail(112)),
+                (Stat, 0, 0, Fail(5)),
+                (Read, 0, 0, Delay(1000, None)),
+            ]);
+            refuse(
+                &f,
+                &h,
+                4,
+                &format!("stat input {}: {}", path(&f, 0).display(), raw(5)),
+            );
+            assert!(h.state.lock().unwrap().ranges.is_empty());
+        }
+
+        #[test]
+        fn late_recovery_timely_controls() {
+            for (op, effect) in [(Stat, Edit), (Read, Eof), (Read, Pass)] {
+                let f = small();
+                let p = path(&f, 0);
+                let changed = matches!(effect, Edit);
+                let eof = matches!(effect, Eof);
+                let h = Hooks::script([
+                    (Read, 0, 0, Fail(112)),
+                    (op, 0, 0, Timed(1999, 1999, Box::new(effect))),
+                ]);
+                h.on_edit(move || fs::write(p, b"x").unwrap());
+                if changed {
+                    refuse(
+                        &f,
+                        &h,
+                        3,
+                        "source map line 2 changed during the share wait: size",
+                    );
+                } else if eof {
+                    refuse(
+                        &f,
+                        &h,
+                        3,
+                        &invalid("stream for m000.bin ended before 64 bytes were read"),
+                    );
+                } else {
+                    success(&f, &h, 3, &[record(0, 0, 112, 2.999)]);
+                }
             }
         }
 
@@ -28584,28 +28921,98 @@ tape_catalog_dir = "{0}/cache/tapes"
             }
         }
 
+        fn encryption(
+            f: &mut Fixture,
+            encrypted: bool,
+        ) -> Option<remanence_aead::RecipientPrivateKey> {
+            encrypted.then(|| {
+                let (key, a, b, _) = write_test_recipient_files(f.temp.path(), "identity", 0x41);
+                f.args.recipients = vec![a, b];
+                key
+            })
+        }
+
+        #[test]
+        fn identical_replacement() {
+            use std::os::unix::fs::MetadataExt;
+            for encrypted in [false, true] {
+                for offset in [0, 17] {
+                    let mut f = Fixture::with_sizes(65536, &[0, 64]);
+                    let key = encryption(&mut f, encrypted);
+                    let p = path(&f, 1);
+                    set_time(&p, 0);
+                    let mut steps = Vec::new();
+                    if offset != 0 {
+                        steps.push((Read, 1, 0, Short(17)));
+                    }
+                    steps.extend([(Read, 1, offset, Fail(112)), (Open, 1, offset, Edit)]);
+                    let h = Hooks::script(steps);
+                    h.on_edit(move || {
+                        let first = fs::metadata(&p).unwrap();
+                        let other = p.with_extension("other");
+                        fs::copy(&p, &other).unwrap();
+                        set_time(&other, 0);
+                        let next = fs::metadata(&other).unwrap();
+                        assert_ne!(first.ino(), next.ino());
+                        assert_eq!(first.len(), next.len());
+                        assert_eq!(first.modified().unwrap(), next.modified().unwrap());
+                        assert_eq!(fs::read(&p).unwrap(), fs::read(&other).unwrap());
+                        fs::rename(other, p).unwrap();
+                    });
+                    let report = invoke(&f, &h, false, Some(3)).unwrap();
+                    assert_eq!(calls(&h, Op::Seek), [(1, offset, 1000)]);
+                    verify(&f, &h, &report, &[record(1, offset, 112, 1.)], key.as_ref());
+                }
+            }
+        }
+
+        fn directory_replacement(op: Op) {
+            for encrypted in [false, true] {
+                let mut f = Fixture::with_sizes(65536, &[0, 63]);
+                let _key = encryption(&mut f, encrypted);
+                let p = path(&f, 1);
+                let h = Hooks::script([(op, 1, 0, Fail(112)), (Open, 1, 0, Edit)]);
+                h.on_edit(move || {
+                    fs::remove_file(&p).unwrap();
+                    fs::create_dir(&p).unwrap();
+                    assert_ne!(fs::metadata(p).unwrap().len(), 63);
+                });
+                refuse(
+                    &f,
+                    &h,
+                    3,
+                    "source map line 3 changed during the share wait: file type",
+                );
+                assert_eq!(calls(&h, Open), [(1, 0, 0), (1, 0, 1000)]);
+                assert_eq!(calls(&h, Stat).last(), Some(&(1, 0, 1000)));
+                assert!(calls(&h, Op::Seek).is_empty());
+                assert_eq!(calls(&h, Read).len(), usize::from(op == Read));
+            }
+        }
+
+        #[test]
+        fn directory_before_baseline() {
+            directory_replacement(Open);
+            directory_replacement(Stat);
+        }
+
+        #[test]
+        fn directory_after_baseline() {
+            directory_replacement(Read);
+        }
+
         #[test]
         fn u8_27_r_t6_identity() {
             for encrypted in [false, true] {
-                for field in ["size", "inode", "seconds", "nanos"] {
+                for field in ["size", "seconds", "nanos"] {
                     let mut f = Fixture::with_sizes(65536, &[0, 64]);
-                    if encrypted {
-                        let (_, a, b, _) =
-                            write_test_recipient_files(f.temp.path(), "identity", 0x41);
-                        f.args.recipients = vec![a, b];
-                    }
+                    let _key = encryption(&mut f, encrypted);
                     let p = path(&f, 1);
                     set_time(&p, 0);
                     let h = Hooks::script([(Read, 1, 0, Fail(112)), (Open, 1, 0, Edit)]);
                     h.on_edit(move || {
-                        match field {
-                            "size" => fs::write(&p, b"x").unwrap(),
-                            "inode" => {
-                                let other = p.with_extension("other");
-                                fs::copy(&p, &other).unwrap();
-                                fs::rename(other, &p).unwrap();
-                            }
-                            _ => {}
+                        if field == "size" {
+                            fs::write(&p, b"x").unwrap();
                         }
                         set_time(
                             &p,
@@ -28709,51 +29116,66 @@ tape_catalog_dir = "{0}/cache/tapes"
 
         #[test]
         fn u8_27_r_t9_digest() {
-            for change in ["suffix", "prefix", "sent", "append", "eof"] {
-                let f = small();
-                let p = path(&f, 0);
-                set_time(&p, 0);
-                let mut steps = vec![(Read, 0, 0, Short(17)), (Read, 0, 17, Fail(112))];
-                if change == "eof" {
-                    steps.push((Read, 0, 17, Eof));
-                } else {
-                    steps.push((Open, 0, 17, Edit));
-                }
-                let h = Hooks::script(steps);
-                h.on_edit(move || {
-                    let mut file = fs::OpenOptions::new().write(true).open(&p).unwrap();
-                    file.seek(SeekFrom::Start(match change {
-                        "suffix" => 31,
-                        "append" => 64,
-                        _ => 0,
-                    }))
-                    .unwrap();
-                    file.write_all(&[255]).unwrap();
-                    set_time(&p, if change == "prefix" { 1_000_000_000 } else { 0 });
-                });
-                match change {
-                    "suffix" => refuse(
-                        &f,
-                        &h,
-                        4,
-                        &invalid("streamed data hash for m000.bin does not match spec"),
-                    ),
-                    "sent" => success(&f, &h, 4, &[record(0, 17, 112, 1.)]),
-                    "eof" => refuse(
-                        &f,
-                        &h,
-                        4,
-                        &invalid("stream for m000.bin ended before 64 bytes were read"),
-                    ),
-                    _ => {
-                        let field = if change == "append" { "size" } else { "mtime" };
-                        refuse(
+            for encrypted in [false, true] {
+                for change in ["suffix", "prefix", "sent", "append", "eof"] {
+                    let mut f = small();
+                    let key = encryption(&mut f, encrypted);
+                    let writer_error = |text| {
+                        if encrypted {
+                            format!("write encrypted REM-OBJECT: {}", FormatError::invalid(text))
+                        } else {
+                            invalid(text)
+                        }
+                    };
+                    let p = path(&f, 0);
+                    set_time(&p, 0);
+                    let mut steps = vec![(Read, 0, 0, Short(17)), (Read, 0, 17, Fail(112))];
+                    if change == "eof" {
+                        steps.push((Read, 0, 17, Eof));
+                    } else {
+                        steps.push((Open, 0, 17, Edit));
+                    }
+                    let h = Hooks::script(steps);
+                    h.on_edit(move || {
+                        let mut file = fs::OpenOptions::new().write(true).open(&p).unwrap();
+                        file.seek(SeekFrom::Start(match change {
+                            "suffix" => 31,
+                            "append" => 64,
+                            _ => 0,
+                        }))
+                        .unwrap();
+                        file.write_all(&[255]).unwrap();
+                        set_time(&p, if change == "prefix" { 1_000_000_000 } else { 0 });
+                    });
+                    match change {
+                        "suffix" => refuse(
                             &f,
                             &h,
                             4,
-                            &format!("source map line 2 changed during the share wait: {field}"),
-                        );
-                        assert_eq!(calls(&h, Read).len(), 2);
+                            &writer_error("streamed data hash for m000.bin does not match spec"),
+                        ),
+                        "sent" => {
+                            let report = invoke(&f, &h, false, Some(4)).unwrap();
+                            verify(&f, &h, &report, &[record(0, 17, 112, 1.)], key.as_ref());
+                        }
+                        "eof" => refuse(
+                            &f,
+                            &h,
+                            4,
+                            &writer_error("stream for m000.bin ended before 64 bytes were read"),
+                        ),
+                        _ => {
+                            let field = if change == "append" { "size" } else { "mtime" };
+                            refuse(
+                                &f,
+                                &h,
+                                4,
+                                &format!(
+                                    "source map line 2 changed during the share wait: {field}"
+                                ),
+                            );
+                            assert_eq!(calls(&h, Read).len(), 2);
+                        }
                     }
                 }
             }
