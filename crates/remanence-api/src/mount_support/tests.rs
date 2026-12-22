@@ -9348,13 +9348,15 @@ async fn plr2bw_3fr1_unconfirmed_raise(daemon: bool, mark: bool) {
         )),
         "{stages:?}"
     );
+    let cause = "index project TapeIoFenceRaised audit record: FR1 failure fence projection";
     if let RepairOwner::Mounted(mut mounted) = f.owner {
         let finish = mounted.actor.finish();
-        if message.contains("; additionally failed to settle session audit:") {
-            assert!(finish.is_err(), "audit error must be latched");
-        } else {
-            finish.unwrap();
-        }
+        let error = finish.expect_err("audit error must be latched");
+        assert_eq!(error.status.code(), tonic::Code::Internal);
+        assert_eq!(
+            error.status.message(),
+            format!("drive audit failed: {}", tonic::Status::internal(cause))
+        );
     }
     assert_eq!(code, tonic::Code::Unavailable);
     let prefix =
@@ -9371,11 +9373,13 @@ async fn plr2bw_3fr1_unconfirmed_raise(daemon: bool, mark: bool) {
         "condition unknown (repair-failure fence not confirmed)"
     };
     let ending = format!(" LBA {position}, object {id}, a different block of {BLOCK} bytes, {condition}. The tape stays closed for writing and readable. This build cannot resume the repair.");
-    let main = message
-        .split("; additionally failed to settle session audit:")
-        .next()
-        .unwrap();
-    assert_eq!(main, format!("TornTailRepairFailed: {answer}. Cannot confirm durable repair-failure fence (index project TapeIoFenceRaised audit record: FR1 failure fence projection).{ending}"), "missing difference sentence: {message}");
+    let main = format!("TornTailRepairFailed: {answer}. Cannot confirm durable repair-failure fence ({cause}).{ending}");
+    let expected = if daemon {
+        main
+    } else {
+        format!("{main}; additionally failed to settle session audit: {cause}")
+    };
+    assert_eq!(message, expected, "missing difference sentence: {message}");
 }
 
 #[tokio::test]
@@ -9395,4 +9399,226 @@ async fn plr2bw_3fr1_unconfirmed_raise_mark_mounted() {
 #[tokio::test]
 async fn plr2bw_3fr1_unconfirmed_raise_mark_daemon() {
     plr2bw_3fr1_unconfirmed_raise(true, true).await;
+}
+
+/// Queue a verdict on O and an alarm inheriting O's historical label after transfer to B.
+fn plr2bw_3fr2_label_fixture() -> (Plr2a2aFixture, recovery_log::DecisionRef) {
+    use remanence_state::authority::TapeAuthorityView;
+    let mut fixture = plr2bw_native_copy();
+    plr2i_provision(&mut fixture, PLR2BW_OTHER, "OTHER");
+    let paths = fixture.state.paths();
+    {
+        let authority = remanence_state::TapeAuthority::open(
+            paths.journal_dir.join("tapes"),
+            PLR2BW_OTHER,
+            &paths.sqlite_path,
+        )
+        .unwrap();
+        let mut writer = authority.acquire_exclusive().unwrap();
+        writer
+            .publish_initialized(
+                BLOCK,
+                None,
+                remanence_parity::CommitCursor {
+                    partition: 0,
+                    lba: 2,
+                },
+            )
+            .unwrap();
+        let rt = fixture.state.library_runtime();
+        rt.refresh_native(&writer.freeze().unwrap()).unwrap();
+        rt.catch_up().unwrap();
+    }
+    let view = recovery_log::native_view::NativeTapeView::probe(
+        &paths.journal_dir.join("tapes"),
+        &paths.sqlite_path,
+    )
+    .unwrap();
+    let copy = tempfile::tempdir().unwrap();
+    let mut copied = 0;
+    for entry in std::fs::read_dir(&paths.audit_dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().extension().is_some_and(|ext| ext == "remlib") {
+            std::fs::copy(entry.path(), copy.path().join(entry.file_name())).unwrap();
+            copied += 1;
+        }
+    }
+    assert!(copied > 0);
+    let mut references = Vec::new();
+    let replay = recovery_log::store::replay_observed_with_received(
+        copy.path(),
+        fixture.state.library_runtime().manifest().library_uuid(),
+        &view,
+        &mut |_| Ok(()),
+        &mut |record, receipt| {
+            if let Some(value) = record.reprovision() {
+                if value.tape.uuid == PLR2BW_OTHER {
+                    assert_eq!(value.tape.uuid, PLR2BW_OTHER);
+                    assert_eq!(
+                        value.label.as_ref().map(|label| label.0.as_str()),
+                        Some("OTHER")
+                    );
+                    assert!(value.predecessor.is_none());
+                    references.push(recovery_log::DecisionRef {
+                        sequence: receipt.sequence,
+                        record_uuid: receipt.record_uuid,
+                    });
+                }
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(replay.refusal.is_none(), "{:?}", replay.refusal);
+    assert_eq!(references.len(), 1);
+    fixture
+        .state
+        .rebind_tape_label(PLR2I_COPY, "OTHER", PLR2BW_OTHER)
+        .unwrap();
+    plr2bw_3fr2_labels(&fixture.state.library_runtime());
+    (fixture, references.pop().unwrap())
+}
+
+/// The pending records name O; only the alarm's historical label overlaps live B.
+fn plr2bw_3fr2_labels(rt: &RepairRuntime) {
+    assert_eq!(rt.tape_state(PLR2BW_OTHER).unwrap().label, None);
+    assert_eq!(
+        rt.tape_state(PLR2I_COPY)
+            .unwrap()
+            .label
+            .as_ref()
+            .map(|label| label.0.as_str()),
+        Some("OTHER")
+    );
+    assert_eq!(
+        rt.tape_state(UUID)
+            .unwrap()
+            .label
+            .as_ref()
+            .map(|label| label.0.as_str()),
+        Some("HAND")
+    );
+}
+
+fn plr2bw_3fr2_label_queue(rt: &RepairRuntime, reference: recovery_log::DecisionRef) {
+    use recovery_log::{self as lib, fold::Scope};
+    let at = rt.current_native_reference(PLR2BW_OTHER).unwrap().unwrap();
+    let operation = [0x69; 16];
+    let verdict = rt
+        .append(|a, v| {
+            a.verification_verdict(
+                lib::VerificationVerdict {
+                    tape: at.tape,
+                    at: Some(at.clone()),
+                    outcome: lib::VerificationOutcome::VerifiedComplete,
+                    operation,
+                    damaged: lib::Bounded(vec![]),
+                    unprotected: None,
+                    modes: 1,
+                    edition_digest: None,
+                    progress: None,
+                },
+                AuditActor::System,
+                SourceLayer::Layer4,
+                v,
+            )
+        })
+        .unwrap();
+    let alarm = rt
+        .append(|a, v| {
+            a.alarm_changed(
+                lib::AlarmChanged {
+                    condition_key: "plr2bw-fr2-label".into(),
+                    change: lib::GenerationChange {
+                        expected: 0,
+                        next: 1,
+                    },
+                    action: lib::AlarmAction::Raise(lib::AlarmRaise {
+                        kind: lib::AlarmKind::SnapshotPersistFailing,
+                        severity: lib::Severity::Warning,
+                        reason: "FR2 label overlap".into(),
+                    }),
+                    cause: Some(reference),
+                },
+                0,
+                AuditActor::System,
+                SourceLayer::Layer4,
+                v,
+            )
+        })
+        .unwrap();
+    let queue = rt.fixture_hold_pending(at.clone());
+    assert_eq!(queue.len(), 2, "{queue:?}");
+    assert_eq!(queue[0].tag, lib::Tag::VerificationVerdict);
+    assert_eq!(queue[0].sequence, verdict.sequence);
+    assert_eq!(queue[0].key, Some(at));
+    assert_eq!(
+        queue[0].scope,
+        [Scope::Tape(PLR2BW_OTHER), Scope::Operation(operation)].into()
+    );
+    assert_eq!(queue[1].tag, lib::Tag::AlarmChanged);
+    assert_eq!(queue[1].sequence, alarm.sequence);
+    assert_eq!(queue[1].key, None);
+    assert_eq!(
+        queue[1].scope,
+        [
+            Scope::Alarm("plr2bw-fr2-label".into()),
+            Scope::Tape(PLR2BW_OTHER),
+            Scope::Label("OTHER".into())
+        ]
+        .into()
+    );
+    plr2bw_3fr2_labels(rt);
+}
+
+async fn plr2bw_3fr2_label_pending(daemon: bool) {
+    let (fixture, reference) = plr2bw_3fr2_label_fixture();
+    let f = RepairRoute::new(fixture, daemon);
+    let req = f.preview(false).await;
+    let before = f.tags();
+    plr2bw_watch(&f.rt, false, move |rt, _, event| {
+        if matches!(event, RepairStage::Before(1)) {
+            plr2bw_3fr2_label_queue(rt, reference);
+        }
+    });
+    let result = f.call(req).await;
+    let stages = plr2bw_stages(&f.rt);
+    let pending = stages
+        .iter()
+        .find_map(|s| {
+            if let RepairStage::Sample { pending, .. } = s {
+                Some(*pending)
+            } else {
+                None
+            }
+        })
+        .expect("first Sample");
+    assert_eq!(pending, Some(PLR2I_COPY), "{stages:?}");
+    let readings = plr2bw_readings(&stages, 5);
+    assert!(
+        readings.iter().all(|r| r.selected == Some(PLR2I_COPY)
+            && r.pending == Some(PLR2I_COPY)
+            && r.condition == crate::pb::TornTailCondition::CopyElsewhere
+            && !r.unsettled),
+        "{readings:?}"
+    );
+    f.assert_decision_refusal(&stages, before, 0);
+    plr2bw_changed(
+        &result.unwrap_err(),
+        &format!(
+            "a pending library record names tape {}",
+            uuid::Uuid::from_bytes(PLR2I_COPY)
+        ),
+    );
+    f.finish();
+}
+
+#[tokio::test]
+async fn plr2bw_3fr2_label_pending_mounted() {
+    plr2bw_3fr2_label_pending(false).await;
+}
+
+#[tokio::test]
+async fn plr2bw_3fr2_label_pending_daemon() {
+    plr2bw_3fr2_label_pending(true).await;
 }

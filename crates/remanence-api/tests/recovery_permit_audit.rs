@@ -2,7 +2,7 @@
 use std::fs;
 use std::path::Path;
 
-fn sources(dir: &Path, production: &mut Vec<(String, String)>) {
+fn sources(root: &Path, dir: &Path, production: &mut Vec<(String, String)>) {
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_str().unwrap();
@@ -10,7 +10,7 @@ fn sources(dir: &Path, production: &mut Vec<(String, String)>) {
             continue;
         }
         if path.is_dir() {
-            sources(&path, production);
+            sources(root, &path, production);
         } else if path.extension().is_some_and(|ext| ext == "rs") {
             let text = fs::read_to_string(&path).unwrap();
             if !text.contains("RecoveryWriteProof") && !text.contains("install_recovery_permit") {
@@ -18,7 +18,14 @@ fn sources(dir: &Path, production: &mut Vec<(String, String)>) {
             }
             let code = production_code(&text);
             if code.contains("RecoveryWriteProof") || code.contains("install_recovery_permit") {
-                production.push((path.to_string_lossy().into_owned(), code));
+                production.push((
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_str()
+                        .expect("source path must be losslessly UTF-8")
+                        .to_owned(),
+                    code,
+                ));
             }
         }
     }
@@ -172,11 +179,11 @@ fn permit_occurrences(files: &[(String, String)]) -> Result<(), String> {
             ];
             let allowed = expected
                 .iter()
-                .find(|(file, r)| path.ends_with(file) && Some(*r) == role);
-            let Some(&(file, role)) = allowed else {
+                .find(|(file, r)| path == file && Some(*r) == role);
+            let Some(&(_, role)) = allowed else {
                 return Err(format!("{path}: {}", &code[start..]));
             };
-            let count = found.entry((file, role)).or_insert(0);
+            let count = found.entry((path.as_str(), role)).or_insert(0);
             *count += 1;
             if *count > 1 {
                 return Err(format!("{path}: duplicate {role}: {}", &code[start..]));
@@ -193,7 +200,7 @@ fn permit_occurrences(files: &[(String, String)]) -> Result<(), String> {
 fn recovery_permit_has_one_proof_and_installer() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = vec![];
-    sources(&root, &mut files);
+    sources(&root, &root, &mut files);
     assert_eq!(permit_occurrences(&files), Ok(()));
 
     let io = root.join("remanence-library/src/handle/tape_io");
@@ -231,7 +238,7 @@ fn recovery_permit_has_one_proof_and_installer() {
 fn plr2bw_3fr1_permit_negative_controls() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut real = vec![];
-    sources(&root, &mut real);
+    sources(&root, &root, &mut real);
     assert_eq!(permit_occurrences(&real), Ok(()));
     for raw in [
         "unsafe impl<T> remanence_library::RecoveryWriteProof for W<T> {}",
@@ -252,7 +259,7 @@ fn plr2bw_3fr1_permit_negative_controls() {
     let mut moved_bound = real.clone();
     let (_, code) = moved_bound
         .iter_mut()
-        .find(|(path, _)| path.ends_with("remanence-library/src/handle/tape_io/mod.rs"))
+        .find(|(path, _)| path == "remanence-library/src/handle/tape_io/mod.rs")
         .unwrap();
     *code = code.replace("proof: impl RecoveryWriteProof,", "proof: Other,");
     code.push_str(" pub fn unrelated(proof: impl RecoveryWriteProof,) {}");
@@ -265,4 +272,28 @@ fn plr2bw_3fr1_permit_negative_controls() {
         production_code(r#"const A: char = '\\'; const B: char = '\''; unsafe impl X {}"#),
         "const A: char = ; const B: char = ; unsafe impl X {}"
     );
+}
+
+/// Substituting a same-suffix file must not preserve the six-role census.
+#[test]
+fn plr2bw_3fr2_permit_wrong_file() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut real = vec![];
+    sources(&root, &root, &mut real);
+    assert_eq!(permit_occurrences(&real), Ok(()));
+    let mut files = real.clone();
+    let (_, code) = files
+        .iter_mut()
+        .find(|(path, _)| path == "remanence-api/src/write_owner/tail_recovery.rs")
+        .unwrap();
+    assert_eq!(code.matches(".install_recovery_permit(proof)").count(), 1);
+    *code = code.replacen(".install_recovery_permit(proof)", "", 1);
+    let wrong = "other-remanence-api/src/write_owner/tail_recovery.rs";
+    files.push((
+        wrong.into(),
+        production_code("drive.install_recovery_permit(proof)"),
+    ));
+    let error = permit_occurrences(&files).expect_err("wrong file must be rejected");
+    assert!(error.contains(wrong), "{error}");
+    assert!(error.contains("install_recovery_permit"), "{error}");
 }
