@@ -520,6 +520,13 @@ fences released by acknowledgement with
 `rem tape quarantine release library:<n> --device PATH --allow-device <serial> --ack TEXT`.
 Releasing a standalone drive hold leaves the tape fences active.
 
+### torn tail
+
+A torn tail is the unfinished end of a recording beyond the last committed
+file. If the drive loses power during a write, it can leave part of a file
+without its closing filemark or leave nothing readable at the boundary.
+See [After a power cut during a write](guide-power-loss-repair.md).
+
 ### tape-I/O fence
 
 A fence (quarantine id beginning `library:`) recording a partial batch,
