@@ -34,6 +34,68 @@ fn first_pool_rule_write_fence(fold: &lib::LibraryFold, uuid: lib::Id) -> Option
         .map(|(sequence, _)| sequence)
 }
 
+/// Live authority facts for one tape in a whole-stretch copy sample.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyStanding {
+    /// The fold knows the tape and it has not been retired.
+    pub live: bool,
+    /// An active fence of any kind targets this tape incarnation.
+    pub fenced: bool,
+    /// A native reference contradicts the library history.
+    pub contradicted: bool,
+    /// Projection of this tape's native log lags.
+    pub lagging: bool,
+    /// A catalogue writer marked this tape for catch-up.
+    pub dirty_tape: bool,
+    /// The shared library projection needs catch-up.
+    pub projection_dirty: bool,
+    /// A pending record names this tape, its live label or the changer.
+    pub pending: bool,
+}
+
+/// Share the exact tape-incarnation selector with recovery admission.
+fn current_tape_fences<'a>(
+    fold: &'a lib::LibraryFold,
+    tape: &'a lib::Id,
+) -> impl Iterator<Item = (u64, &'a lib::FenceRaised)> + 'a {
+    let identity = fold.tapes.get(tape).map(|state| state.tape);
+    fold.active_tape_fences(tape).filter(move |(_, raise)| {
+        identity.is_some_and(|id| raise.scope == lib::FenceScope::Tape(id))
+    })
+}
+
+fn tape_contradicted(fold: &lib::LibraryFold, uuid: lib::Id) -> bool {
+    fold.contradicted(lib::TapeRef {
+        uuid,
+        incarnation: 1,
+    })
+}
+
+/// Capture potential matches now. Only the repaired tape and the selected
+/// copies count once the catalogue and authority facts have been combined.
+fn pending_for_tape(fold: &lib::LibraryFold, tape: lib::Id) -> bool {
+    use lib::fold::Scope;
+    let label = fold
+        .tapes
+        .get(&tape)
+        .filter(|state| !state.retired)
+        .and_then(|state| state.label.as_ref());
+    fold.pending.iter().any(|record| {
+        record.key.as_ref().is_some_and(|at| at.tape.uuid == tape)
+            || record.scope.iter().any(|scope| match scope {
+                Scope::Tape(id) => *id == tape,
+                Scope::Label(name) => Some(name) == label,
+                Scope::Library(_) => true,
+                Scope::Drive(_)
+                | Scope::Endpoint(_)
+                | Scope::Operation(_)
+                | Scope::Alarm(_)
+                | Scope::Config
+                | Scope::CleaningRun(_) => false,
+            })
+    })
+}
+
 /// The operation a set of active tape-I/O fences may permit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TapeIoPass {
@@ -1746,12 +1808,9 @@ impl LibraryRuntime {
     /// Serialize admission against authority updates; callers hold no dispatch lease.
     pub fn contradicted(&self, tape: lib::Id) -> bool {
         let _dispatch = self.0.dispatch.lock().unwrap_or_else(|e| e.into_inner());
-        self.0.authority.with_fold(|fold| {
-            fold.contradicted(lib::TapeRef {
-                uuid: tape,
-                incarnation: 1,
-            })
-        })
+        self.0
+            .authority
+            .with_fold(|fold| tape_contradicted(fold, tape))
     }
 
     /// Permit a nonempty set only when every row names a live write fence for
@@ -1793,14 +1852,55 @@ impl LibraryRuntime {
     /// The catalogue can lag a committed raise. Include all causes and fence kinds.
     pub fn active_tape_fences(&self, tape: lib::Id) -> Vec<(u64, lib::FenceRaised)> {
         self.0.authority.with_fold(|fold| {
-            let Some(identity) = fold.tapes.get(&tape) else {
-                return Vec::new();
-            };
-            fold.active_tape_fences(&tape)
-                .filter(|(_, raise)| raise.scope == lib::FenceScope::Tape(identity.tape))
+            current_tape_fences(fold, &tape)
                 .map(|(sequence, raise)| (sequence, raise.clone()))
                 .collect()
         })
+    }
+
+    /// Sample the repaired tape and every candidate under one dispatch
+    /// acquisition. Call only after releasing the catalogue core. Neither
+    /// projection leaf overlaps the fold lock or the other leaf.
+    pub fn copy_standing(&self, tapes: &[lib::Id]) -> BTreeMap<lib::Id, CopyStanding> {
+        let _dispatch = self.0.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+        let mut standing = self.0.authority.with_fold(|fold| {
+            tapes
+                .iter()
+                .map(|&tape| {
+                    let facts = CopyStanding {
+                        live: fold.tapes.get(&tape).is_some_and(|state| !state.retired),
+                        fenced: current_tape_fences(fold, &tape).next().is_some(),
+                        contradicted: tape_contradicted(fold, tape),
+                        pending: pending_for_tape(fold, tape),
+                        lagging: false,
+                        dirty_tape: false,
+                        projection_dirty: false,
+                    };
+                    (tape, facts)
+                })
+                .collect::<BTreeMap<_, _>>()
+        });
+        {
+            let lag = self
+                .0
+                .projection_lag
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (tape, facts) in &mut standing {
+                facts.lagging = lag.contains_key(tape);
+            }
+        }
+        {
+            let dirty = self.0.dirty_tapes.lock().unwrap_or_else(|e| e.into_inner());
+            for (tape, facts) in &mut standing {
+                facts.dirty_tape = dirty.contains(tape);
+            }
+        }
+        let projection_dirty = self.0.projection_dirty.load(Ordering::Acquire);
+        for facts in standing.values_mut() {
+            facts.projection_dirty = projection_dirty;
+        }
+        standing
     }
 
     /// Exact source identity and cause of active tape raises.

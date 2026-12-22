@@ -43,7 +43,7 @@ pub(crate) fn install_standalone_calibration_fence(
     store.record_map_evicted(tape_uuid)?;
     Ok(())
 }
-fn install_volume_fence(
+pub(crate) fn install_volume_fence(
     drive: &mut DriveHandle,
     store: &CalibrationControlStore,
     tape_uuid: TapeUuid,

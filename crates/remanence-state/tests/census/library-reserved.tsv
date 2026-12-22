@@ -25,6 +25,7 @@ crates/remanence-cli/src/standalone.rs::dispatch::library_log	1
 # L1 trial rung R2b (af4b6546)
 crates/remanence-state/src/state.rs::record_rule_tape_pool_assignment::library_log	1
 # W-DRV-1 (5daf3614)
+crates/remanence-state/src/tape_log/authority.rs::preflight_repair::library_log	1
 crates/remanence-state/src/tape_log/authority.rs::prepare_report::library_log	2
 crates/remanence-state/src/tape_log/session.rs::<module>::library_log	1
 # C0b-1b (313cf638)
@@ -51,7 +52,7 @@ crates/remanence-api/src/write_owner/terminal_finalize.rs::<module>::library_log
 # B4b-3, the paused cutover tree salvaged for L1 (3733589c)
 crates/remanence-api/src/api_state.rs::accept_owner_request::library_log	1
 crates/remanence-api/src/api_state.rs::record_operation_failed::library_log	1
-crates/remanence-api/src/append_admission.rs::daemon_admission_error::library_log	1
+crates/remanence-api/src/append_admission.rs::<module>::library_log	1
 crates/remanence-api/src/audit_projection.rs::ensure_manual_finalize_finished_authority::library_log	1
 crates/remanence-api/src/closeout_progress.rs::for_owner::library_log	1
 crates/remanence-api/src/closeout_progress.rs::record::library_log	1

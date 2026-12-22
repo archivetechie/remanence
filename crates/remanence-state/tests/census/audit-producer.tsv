@@ -202,14 +202,14 @@ crates/remanence-state/src/tape_log/authority.rs::seal::audit-append	1
 crates/remanence-state/src/tape_log/authority.rs::terminal::audit-append	1
 crates/remanence-state/src/tape_log/store.rs::stage_inner::audit-append	1
 crates/remanence-stream/src/recovery.rs::new::audit-append	1
-crates/remanence-api/src/append_admission.rs::daemon_admission_error::audit-append	1
+crates/remanence-api/src/append_admission.rs::raise_append_fence::audit-append	1
 crates/remanence-api/src/audit_projection.rs::ensure_manual_finalize_finished_authority::audit-hub	1
 crates/remanence-api/src/tape_verification.rs::record_started::audit-append	1
 crates/remanence-api/src/write_owner/cleaning_source.rs::fence::audit-append	1
 crates/remanence-api/src/write_owner/cleaning_source.rs::release::audit-append	1
 crates/remanence-api/src/write_owner/mounted_commands.rs::event::AuditEvent::SessionOpened	1
 crates/remanence-api/src/write_owner/tail_recovery.rs::release_recovery_fences::audit-append	1
-crates/remanence-api/src/write_owner/tail_recovery.rs::supersede_mounted_tail::audit-append	1
+crates/remanence-api/src/write_owner/tail_recovery.rs::supersede_mounted_tail::audit-append	2
 crates/remanence-api/src/write_owner/write_session.rs::raise_tape_io_fence::audit-append	1
 crates/remanence-state/src/library_log/store.rs::record_lost_fence::audit-append	1
 crates/remanence-state/src/library_runtime/motion.rs::confirm_inventory::audit-append	2

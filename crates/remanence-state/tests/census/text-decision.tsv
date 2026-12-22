@@ -126,8 +126,8 @@ crates/remanence-api/src/write_owner/tail_recovery.rs::path_changed::text-trim_s
 crates/remanence-api/src/write_owner/tail_recovery.rs::refusal_kind::text-equality	1
 crates/remanence-api/src/write_owner/tail_recovery.rs::refusal_kind::text-match	3
 crates/remanence-api/src/write_owner/tail_recovery.rs::refuse_damaged_filemark::text-equality	1
-crates/remanence-api/src/write_owner/tail_recovery.rs::stretch_file::text-equality	1
-crates/remanence-api/src/write_owner/tail_recovery.rs::stretch_file::text-match	2
+crates/remanence-api/src/write_owner/tail_recovery.rs::copy_condition::text-equality	1
+crates/remanence-api/src/write_owner/tail_recovery.rs::base_condition::text-match	2
 crates/remanence-api/src/write_owner/tail_recovery.rs::supersede_mounted_tail::text-equality	5
 crates/remanence-api/src/write_owner/tail_recovery.rs::supersede_mounted_tail::text-matches	1
 crates/remanence-api/src/write_owner/terminal_finalize.rs::preflight_manual_finalize_cancellable::text-matches	1

@@ -1410,26 +1410,6 @@ pub(crate) fn daemon_admission_error(
     }
 }
 
-/// Thread-scoped admission-boundary injection for production-caller persistence regressions.
-#[cfg(test)]
-pub(crate) mod b3b_caller_injection {
-    use super::AdmissionError;
-    thread_local! {
-        static FAILURE: std::cell::RefCell<Option<Box<dyn FnOnce() -> AdmissionError>>> = Default::default();
-    }
-    pub(crate) fn set(make: impl FnOnce() -> AdmissionError + 'static) {
-        FAILURE.with(|slot| assert!(slot.borrow_mut().replace(Box::new(make)).is_none()));
-    }
-    pub(super) fn take() -> Option<AdmissionError> {
-        FAILURE
-            .with(|slot| slot.borrow_mut().take())
-            .map(|make| make())
-    }
-    pub(crate) fn pending() -> bool {
-        FAILURE.with(|slot| slot.borrow().is_some())
-    }
-}
-
 /// The sole append-refusal producer. Neither an admission refusal nor a
 /// repair is a drive fault, even on a standalone endpoint.
 pub(crate) fn raise_append_fence(
@@ -1452,4 +1432,24 @@ pub(crate) fn raise_append_fence(
     library.append(|authority, view| {
         authority.fence_raised(fence, actor, remanence_state::SourceLayer::Layer5, view)
     })
+}
+
+/// Thread-scoped admission-boundary injection for production-caller persistence regressions.
+#[cfg(test)]
+pub(crate) mod b3b_caller_injection {
+    use super::AdmissionError;
+    thread_local! {
+        static FAILURE: std::cell::RefCell<Option<Box<dyn FnOnce() -> AdmissionError>>> = Default::default();
+    }
+    pub(crate) fn set(make: impl FnOnce() -> AdmissionError + 'static) {
+        FAILURE.with(|slot| assert!(slot.borrow_mut().replace(Box::new(make)).is_none()));
+    }
+    pub(super) fn take() -> Option<AdmissionError> {
+        FAILURE
+            .with(|slot| slot.borrow_mut().take())
+            .map(|make| make())
+    }
+    pub(crate) fn pending() -> bool {
+        FAILURE.with(|slot| slot.borrow().is_some())
+    }
 }

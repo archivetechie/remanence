@@ -21102,13 +21102,18 @@ struct Plr2bwDaemon {
     world: Arc<Mutex<VirtualWorld>>,
     state: StateHandle,
     _typed: crate::tests::TypedRoot,
-    _calibration_store: CalibrationControlStore,
+    calibration_store: CalibrationControlStore,
+    commands: RecordingLog,
     sequence: u64,
     cursor: u64,
 }
 
 impl Plr2bwDaemon {
     async fn new(ordinary: bool, ended: bool) -> Self {
+        Self::setup(ordinary, ended, false).await
+    }
+
+    async fn setup(ordinary: bool, ended: bool, with_first_tape: bool) -> Self {
         const BLOCK: u32 = 262144;
         const TAPE: [u8; 16] = [0xd2; 16];
         const BARCODE: &str = "PLR002L9";
@@ -21126,7 +21131,11 @@ impl Plr2bwDaemon {
             block_size_bytes: u64::from(BLOCK),
             min_object_size_bytes: 0,
         };
-        let (_typed, state) = typed_pooled_actor_fixture(&[(TAPE, BARCODE, pool.clone())]);
+        let mut tapes = vec![(TAPE, BARCODE, pool.clone())];
+        if with_first_tape {
+            tapes.push((PLR2BW_A, "PLR001L9", pool.clone()));
+        }
+        let (_typed, state) = typed_pooled_actor_fixture(&tapes);
         let bootstrap = BootstrapPayload {
             scheme: None,
             no_parity_flag: true,
@@ -21149,7 +21158,20 @@ impl Plr2bwDaemon {
         let mut world = VirtualWorld::single_drive("PLR2A2A-LIB", 0x100, SERIAL, 0x400, 1);
         world.put_tape_in_drive(0x100, BARCODE, Some(0x400), tape);
         let world = Arc::new(Mutex::new(world));
-        let mut library = open_model_library(world.clone());
+        let commands = RecordingLog::new();
+        let log = commands.clone();
+        let model = world.clone();
+        let snapshot = model.lock().unwrap().library_snapshot();
+        let policy = remanence_library::StaticAllowlist::new([snapshot.serial.as_str()]);
+        let mut library = snapshot
+            .open_with(&policy, move |path| {
+                let role = model.lock().unwrap().role_for_path(path).unwrap();
+                Ok(Box::new(RecordingTransport::with_log(
+                    ModelTransport::new(model.clone(), role),
+                    log.clone(),
+                )))
+            })
+            .unwrap();
         let serial = library.library().serial.clone();
         let drive_uuid = state
             .write_handle()
@@ -21295,7 +21317,8 @@ impl Plr2bwDaemon {
             world,
             state,
             _typed,
-            _calibration_store: calibration_store,
+            calibration_store,
+            commands,
             sequence,
             cursor,
         }
@@ -21305,7 +21328,15 @@ impl Plr2bwDaemon {
         &self,
         request: pb::SupersedeTailRequest,
     ) -> Result<pb::SupersedeTailResponse, Status> {
-        plr2bw_send(&self.tx, &self.serial, "PLR002L9", "PLR2A2A-DRIVE", request).await
+        plr2bw_send(
+            &self.tx,
+            &self.serial,
+            "PLR002L9",
+            "PLR2A2A-DRIVE",
+            false,
+            request,
+        )
+        .await
     }
 }
 
@@ -21314,13 +21345,14 @@ async fn plr2bw_send(
     serial: &str,
     barcode: &str,
     drive_serial: &str,
+    needs_drive_load: bool,
     request: pb::SupersedeTailRequest,
 ) -> Result<pb::SupersedeTailResponse, Status> {
     let (reply, response) = oneshot::channel();
     tx.send(DriveCommand::SupersedeTail {
         request,
         actor: AuditActor::System,
-        needs_drive_load: false,
+        needs_drive_load,
         library_serial: serial.into(),
         barcode: Some(barcode.into()),
         source_slot: None,
@@ -21351,7 +21383,7 @@ pub(crate) async fn plr2bw_library_head(
     );
     let drive = library.open_drive(0x100, &cfg.policy).unwrap();
     let tx = spawn_drive_actor(0x100, drive, cfg);
-    plr2bw_send(&tx, &serial, barcode, drive_serial, request).await
+    plr2bw_send(&tx, &serial, barcode, drive_serial, false, request).await
 }
 
 /// Raise a typed write fence after mounting, so the log starts exactly at command entry.
@@ -21693,10 +21725,10 @@ pub(crate) fn plr2bw_invalid_echoes(
 }
 
 pub(crate) const PLR2BW_INTERIM: &str =
-    "SupersedeRepairInterim: this development build stops the repair after step 4.";
+    "SupersedeRepairInterim: this development build stops the repair after step 5.";
 
 #[tokio::test]
-async fn plr2bw_a6_daemon_binding_and_a8_interim() {
+async fn plr2bw_a6_daemon_binding_and_b6_interim() {
     let tape = [0xd2; 16];
     use remanence_state::library_log::Tag;
     // Each successful confirmation leaves a repair fence. Recreate the same
@@ -21744,7 +21776,7 @@ async fn plr2bw_a6_daemon_binding_and_a8_interim() {
                     media.missing_eod_sense = None;
                 }
             }
-            let status = f.call(valid).await.unwrap_err();
+            let status = f.call(valid.clone()).await.unwrap_err();
             if missing_mark {
                 assert!(status.message().starts_with(PLR2BW_INTERIM), "{status}");
                 assert!(
@@ -21766,9 +21798,21 @@ async fn plr2bw_a6_daemon_binding_and_a8_interim() {
                 assert_eq!(error.code(), tonic::Code::FailedPrecondition);
             }
             assert_eq!(plr2a2a_daemon_recovery_tags(&f.state), before);
-            let status = f.call(valid).await.unwrap_err();
+            let status = f.call(valid.clone()).await.unwrap_err();
             assert_eq!(status.message(), PLR2BW_INTERIM);
             expected_tags.extend([Tag::FenceRaised, Tag::SupersedeTail]);
+        }
+        if change != Some(false) {
+            let runtime = f.state.library_runtime();
+            let n = plr2bw_assert_repair_stands(&runtime, tape);
+            let mark = f.commands.borrow().len();
+            let reply = f.call(valid).await;
+            let ops = f.commands.borrow()[mark..]
+                .iter()
+                .map(|c| c[0])
+                .collect::<Vec<_>>();
+            plr2bw_assert_guard(reply, &plr2bw_incomplete_refusal(f.cursor, n), &ops);
+            assert_eq!(n, plr2bw_assert_repair_stands(&runtime, tape));
         }
         assert_eq!(plr2a2a_daemon_recovery_tags(&f.state), expected_tags);
         assert_eq!(
@@ -21779,4 +21823,405 @@ async fn plr2bw_a6_daemon_binding_and_a8_interim() {
             0
         );
     }
+}
+
+const PLR2BW_A: TapeUuid = [0xd1; 16];
+const PLR2BW_B: TapeUuid = [0xd2; 16];
+
+/// Read both durable authorities again after the stop, including the actual
+/// session key. Neither a release nor an additional failure fence is allowed.
+pub(crate) fn plr2bw_assert_repair_stands(
+    runtime: &library_runtime::LibraryRuntime,
+    tape: TapeUuid,
+) -> u64 {
+    let at = runtime.current_native_reference(tape).unwrap().unwrap();
+    let raises = runtime.active_tape_fences(tape);
+    assert_eq!(raises.len(), 1, "{raises:?}");
+    let (n, raised) = &raises[0];
+    assert_eq!(raised.at.as_ref(), Some(&at));
+    assert!(matches!(
+        super::tail_recovery::refusal_kind(raised),
+        Some(super::tail_recovery::RefusalKind::Repair)
+    ));
+    let ack = runtime
+        .supersede_for_session(at.tape, [0xc7; 16])
+        .unwrap()
+        .unwrap();
+    assert_eq!(ack.at, at);
+    *n
+}
+
+/// Verify the log order and the actual confirmation owner, including a
+/// rejected LOAD's separate intent when the drive reports a reset.
+pub(crate) fn plr2bw_reload_records(paths: &StatePaths, library: TapeUuid, reset: bool) {
+    use library_log::{
+        native_view::NativeTapeView, store, Confirmation, Motion, MotionResult, Tag,
+    };
+    let view = NativeTapeView::probe(&paths.journal_dir.join("tapes"), &paths.sqlite_path).unwrap();
+    let copy = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(&paths.audit_dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().extension().is_some_and(|ext| ext == "remlib") {
+            std::fs::copy(entry.path(), copy.path().join(entry.file_name())).unwrap();
+        }
+    }
+    let mut acknowledged = false;
+    let mut intents = vec![];
+    let mut outcomes = vec![];
+    let replay = store::replay_observed_with_received(
+        copy.path(),
+        library,
+        &view,
+        &mut |_| Ok(()),
+        &mut |record, receipt| {
+            if record.tag() == Tag::SupersedeTail {
+                assert!(!acknowledged);
+                acknowledged = true;
+            }
+            if let Some(intent) = record.motion_intent() {
+                assert!(acknowledged, "motion before repair acknowledgement");
+                assert_eq!(intents.len(), outcomes.len());
+                intents.push((
+                    receipt.sequence,
+                    intent.parent_operation.unwrap(),
+                    intent.motion.clone(),
+                ));
+            }
+            if let Some(outcome) = record.motion_outcome() {
+                assert_eq!(outcome.intent.sequence, intents[outcomes.len()].0);
+                if outcome.result == MotionResult::Done {
+                    assert!(matches!(
+                        outcome.confirmation,
+                        Some(Confirmation::Inventory(_))
+                    ));
+                }
+                outcomes.push(outcome.result);
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(replay.refusal.is_none(), "{:?}", replay.refusal);
+    let mut expected = vec![MotionResult::Done];
+    if reset {
+        expected.push(MotionResult::Failed);
+    }
+    expected.push(MotionResult::Done);
+    assert_eq!(outcomes, expected);
+    assert!(matches!(intents[0].2, Motion::Unload(_)));
+    assert_ne!(intents[0].1, [0; 16]);
+    for (attempt, (_, parent, motion)) in intents.iter().skip(1).enumerate() {
+        assert_eq!(*parent, intents[0].1);
+        assert!(matches!(motion,Motion::Load(load) if load.attempt as usize == attempt + 1));
+    }
+}
+
+/// Compare the entire suffix after the inspection SPACE. The leading mode
+/// read, set and readback are distinct from preparation's own mode commands.
+pub(crate) fn plr2bw_reload_sequence(commands: &[Vec<u8>], mounted: bool, reset: bool) {
+    let space = commands.iter().position(|c| c[0] == 0x11).unwrap();
+    let suffix = &commands[space + 1..];
+    let mut expected = if mounted {
+        vec![0x1e, 0x1b, 0, 0x34, 0x1b]
+    } else {
+        vec![0xb8, 0xb8, 0x1b, 0xb8, 0xb8, 0x1b, 0xb8, 0xb8, 0, 0]
+    };
+    if mounted {
+        if reset {
+            expected.push(0x1b);
+        }
+        // LOAD confirmation clears 06/28, then the wait probes readiness independently.
+        expected.extend([0, 0, 0x34, 0, 0x1e]);
+    }
+    expected.extend([
+        5, 0x1a, 0x15, 5, 0x1a, 1, 0x92, 0x34, 8, 1, 5, 0x1a, 0x15, 5, 0x1a,
+    ]);
+    let ops = suffix.iter().map(|c| c[0]).collect::<Vec<_>>();
+    assert_eq!(ops, expected, "reload and preparation sequence");
+    let motions = commands
+        .iter()
+        .filter(|c| matches!(c[0], 0x1b | 0x1e))
+        .map(Vec::as_slice)
+        .collect::<Vec<_>>();
+    let mut wanted = vec![];
+    if mounted {
+        wanted.push([0x1e, 0, 0, 0, 0, 0]);
+    }
+    wanted.extend([[0x1b, 0, 0, 0, 0, 0], [0x1b, 0, 0, 0, 1, 0]]);
+    if reset {
+        wanted.push([0x1b, 0, 0, 0, 1, 0]);
+    }
+    if mounted {
+        wanted.push([0x1e, 0, 0, 0, 1, 0]);
+    }
+    assert_eq!(motions, wanted);
+    assert!(!commands.iter().any(|c| matches!(c[0], 0x0a | 0x10 | 0x19)));
+}
+
+impl Plr2bwDaemon {
+    async fn valid(&self) -> pb::SupersedeTailRequest {
+        let id = self
+            .state
+            .catalog()
+            .list_tape_files(&PLR2BW_B)
+            .unwrap()
+            .into_iter()
+            .find_map(|file| file.object_id)
+            .unwrap();
+        let preview = self
+            .call(plr2bw_request(PLR2BW_B, self.sequence, "PLR002L9", false))
+            .await
+            .unwrap();
+        plr2bw_echo(PLR2BW_B, &preview, vec![id])
+    }
+
+    fn assert_stopped(&self, mut before: Vec<library_log::Tag>, start: usize) {
+        use library_log::Tag;
+        before.extend([Tag::FenceRaised, Tag::SupersedeTail]);
+        assert_eq!(plr2a2a_daemon_recovery_tags(&self.state), before);
+        plr2bw_assert_repair_stands(&self.state.library_runtime(), PLR2BW_B);
+        assert!(!self.commands.borrow()[start..]
+            .iter()
+            .any(|c| matches!(c[0], 0x0a | 0x10 | 0x19)));
+    }
+}
+
+#[tokio::test]
+async fn plr2bw_b5_daemon_transition() {
+    let f = Plr2bwDaemon::new(false, false).await;
+    let before = plr2a2a_daemon_recovery_tags(&f.state);
+    let valid = f.valid().await;
+    f.world
+        .lock()
+        .unwrap()
+        .drive_states
+        .get_mut(&0x100)
+        .unwrap()
+        .ready_transition_after_load = true;
+    let start = f.commands.borrow().len();
+    let result = f.call(valid).await;
+    let commands = f.commands.borrow()[start..].to_vec();
+    plr2bw_reload_sequence(&commands, false, false);
+    plr2bw_reload_records(
+        f.state.paths(),
+        f.state.library_runtime().manifest().library_uuid(),
+        false,
+    );
+    f.assert_stopped(before, start);
+    assert_eq!(result.unwrap_err().message(), PLR2BW_INTERIM);
+}
+
+#[tokio::test]
+async fn plr2bw_b7_daemon_load_failure() {
+    let f = Plr2bwDaemon::new(false, false).await;
+    let before = plr2a2a_daemon_recovery_tags(&f.state);
+    let valid = f.valid().await;
+    f.world
+        .lock()
+        .unwrap()
+        .drive_states
+        .get_mut(&0x100)
+        .unwrap()
+        .load_senses
+        .push_back((5, 0x24, 0));
+    let start = f.commands.borrow().len();
+    let result = f.call(valid).await;
+    assert_eq!(
+        f.commands.borrow().last().unwrap().as_slice(),
+        [0x1b, 0, 0, 0, 1, 0]
+    );
+    f.assert_stopped(before, start);
+    let error = result.unwrap_err();
+    assert!(error.message().starts_with("repair LOAD:"), "{error}");
+}
+
+/// Trace only the repair installer for the library under test. Retain the
+/// actual store handle so the test can prove that it shares the actor's rows.
+struct RepairInstalls {
+    world: Arc<Mutex<VirtualWorld>>,
+    calls: Vec<(TapeUuid, CalibrationControlStore, usize)>,
+}
+static PLR2BW_INSTALLS: std::sync::LazyLock<Mutex<HashMap<TapeUuid, RepairInstalls>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn plr2bw_watch_installs(library: TapeUuid, world: &Arc<Mutex<VirtualWorld>>) {
+    assert!(PLR2BW_INSTALLS
+        .lock()
+        .unwrap()
+        .insert(
+            library,
+            RepairInstalls {
+                world: world.clone(),
+                calls: vec![]
+            }
+        )
+        .is_none());
+}
+pub(crate) fn plr2bw_take_installs(
+    library: TapeUuid,
+) -> Vec<(TapeUuid, CalibrationControlStore, usize)> {
+    PLR2BW_INSTALLS
+        .lock()
+        .unwrap()
+        .remove(&library)
+        .unwrap()
+        .calls
+}
+pub(super) fn plr2bw_trace_install(
+    library: TapeUuid,
+    install: fn(&mut DriveHandle, &CalibrationControlStore, TapeUuid),
+) -> impl Fn(&mut DriveHandle, &CalibrationControlStore, TapeUuid) {
+    move |drive, store, tape| {
+        install(drive, store, tape);
+        if let Some(observed) = PLR2BW_INSTALLS.lock().unwrap().get_mut(&library) {
+            observed.calls.push((
+                tape,
+                store.clone(),
+                observed.world.lock().unwrap().command_log.len(),
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn plr2bw_b8_seated_retry_replaces_previous_volume() {
+    let f = Plr2bwDaemon::setup(false, false, true).await;
+    let library = f.state.library_runtime().manifest().library_uuid();
+    let mut first = VirtualTape::empty(64 * 1024 * 1024, 262144);
+    let mut block = vec![0; 262144];
+    let bootstrap = crate::build_tape_bootstrap(
+        PLR2BW_A,
+        262144,
+        ParityConfig::None,
+        "2026-11-23T00:00:00Z",
+        "test",
+    );
+    write_bootstrap_block(&bootstrap, &mut block).unwrap();
+    first.records = vec![Record::Block(block), Record::Filemark];
+    first.written_bytes = 262144;
+    f.world
+        .lock()
+        .unwrap()
+        .put_tape_in_drive(0x100, "PLR001L9", Some(0x400), first);
+    let a = f.calibration_store.row(PLR2BW_A);
+    let arrived = |tape, barcode| {
+        plr2bw_send(
+            &f.tx,
+            &f.serial,
+            barcode,
+            "PLR2A2A-DRIVE",
+            true,
+            plr2bw_request(tape, 0, barcode, false),
+        )
+    };
+    // A has no committed suffix. Its load harvest runs before inspection.
+    let answer = arrived(PLR2BW_A, "PLR001L9").await;
+    assert_ne!(
+        f.calibration_store.row(PLR2BW_A),
+        a,
+        "missing A harvest: {answer:?}"
+    );
+    let harvested = f.calibration_store.rows();
+    assert_ne!(harvested, f.state.calibration_control().rows());
+    {
+        let mut world = f.world.lock().unwrap();
+        world.drive_bays.insert(0x100, Some("PLR002L9".into()));
+        world.tapes.get_mut("PLR002L9").unwrap().write_protected = true;
+    }
+    plr2bw_watch_installs(library, &f.world);
+    let error = arrived(PLR2BW_B, "PLR002L9").await.unwrap_err();
+    assert_eq!(error.message(), "tape is write-protected");
+    assert_eq!(f.calibration_store.rows(), harvested);
+    f.world
+        .lock()
+        .unwrap()
+        .tapes
+        .get_mut("PLR002L9")
+        .unwrap()
+        .write_protected = false;
+    let before = plr2a2a_daemon_recovery_tags(&f.state);
+    let valid = f.valid().await;
+    let start = f.commands.borrow().len();
+    let result = f.call(valid).await;
+    let installs = plr2bw_take_installs(library);
+    assert_eq!(installs.len(), 1, "expected B install after reload");
+    let (tape, store, at) = &installs[0];
+    assert_eq!(*tape, PLR2BW_B);
+    let world = f.world.lock().unwrap();
+    assert_eq!(*at, world.command_log.len());
+    assert_eq!(
+        world.command_log[at - 10..]
+            .iter()
+            .map(|c| c.opcode)
+            .collect::<Vec<_>>(),
+        [1, 0x92, 0x34, 8, 1, 5, 0x1a, 0x15, 5, 0x1a]
+    );
+    drop(world);
+    assert_eq!(f.calibration_store.rows(), harvested);
+    assert_eq!(store.rows(), harvested);
+    f.assert_stopped(before, start);
+    assert_eq!(result.unwrap_err().message(), PLR2BW_INTERIM);
+    // An independent open would have the same snapshot but miss this change.
+    f.calibration_store.record_map_evicted(PLR2BW_B).unwrap();
+    assert_eq!(store.rows(), f.calibration_store.rows());
+}
+
+/// Record the inputs to copy selection after entry catch-up, without
+/// acquiring a catalogue or authority lock from the observer.
+struct CopyObservations {
+    copy: TapeUuid,
+    samples: Vec<(bool, usize, library_runtime::CopyStanding)>,
+}
+static PLR2BW_COPIES: std::sync::LazyLock<Mutex<HashMap<TapeUuid, CopyObservations>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn plr2bw_watch_copy(library: TapeUuid, copy: TapeUuid) {
+    assert!(PLR2BW_COPIES
+        .lock()
+        .unwrap()
+        .insert(
+            library,
+            CopyObservations {
+                copy,
+                samples: vec![]
+            }
+        )
+        .is_none());
+}
+pub(super) fn plr2bw_record_copy(
+    library: TapeUuid,
+    snapshot: &index::StretchSnapshot,
+    standing: &std::collections::BTreeMap<TapeUuid, library_runtime::CopyStanding>,
+) {
+    if let Some(watch) = PLR2BW_COPIES.lock().unwrap().get_mut(&library) {
+        watch.samples.push((
+            snapshot.stamp.is_some(),
+            snapshot.fences[&watch.copy].len(),
+            standing[&watch.copy].clone(),
+        ));
+    }
+}
+pub(crate) fn plr2bw_assert_copy_read(library: TapeUuid, projected: usize, typed: bool) {
+    let samples = PLR2BW_COPIES
+        .lock()
+        .unwrap()
+        .remove(&library)
+        .unwrap()
+        .samples;
+    assert_eq!(
+        samples,
+        [(
+            true,
+            projected,
+            library_runtime::CopyStanding {
+                live: true,
+                fenced: typed,
+                contradicted: false,
+                lagging: false,
+                dirty_tape: false,
+                projection_dirty: false,
+                pending: false,
+            }
+        )]
+    );
 }

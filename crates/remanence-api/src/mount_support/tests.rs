@@ -22,7 +22,10 @@ type PublicationBoundary = (
     bool,
     Arc<Mutex<bool>>,
 );
+/// Observe a rejected LOAD before the handle processes its reset attention.
+type LoadErrorHook = Box<dyn FnOnce(&ScsiError) + Send>;
 struct Transport {
+    on_load_error: Option<LoadErrorHook>,
     inner: ModelTransport,
     fault: Arc<Mutex<Option<u8>>>,
     audit_cut: Option<PathBuf>,
@@ -137,7 +140,13 @@ impl SgTransport for Transport {
         if matches!(cdb[0], 0x1e | 0x16 | 0x17) {
             return Ok(());
         }
-        self.inner.execute_none(cdb)
+        self.inner.execute_none(cdb).inspect_err(|error| {
+            if cdb[0] == 0x1b && cdb[4] == 1 {
+                if let Some(hook) = self.on_load_error.take() {
+                    hook(error);
+                }
+            }
+        })
     }
     fn set_timeout_for(&mut self, class: TimeoutClass) {
         self.inner.set_timeout_for(class);
@@ -271,18 +280,22 @@ fn backend<'a>(
     OperatorMount::with_transport_for_test(
         Path::new(DEVICE),
         &StaticAllowlist::new([SERIAL]),
-        Box::new(Transport {
-            inner: ModelTransport::new(Arc::clone(world), DeviceRole::Drive { bay: BAY }),
-            fault,
-            audit_cut: None,
-            hide_serial: false,
-            commands: None,
-            cut_after_prevent: false,
-            boundary: None,
-        }),
+        Box::new(model_transport(world, fault)),
         state,
         root,
     )
+}
+fn model_transport(world: &SharedVirtualWorld, fault: Arc<Mutex<Option<u8>>>) -> Transport {
+    Transport {
+        inner: ModelTransport::new(Arc::clone(world), DeviceRole::Drive { bay: BAY }),
+        fault,
+        audit_cut: None,
+        hide_serial: false,
+        commands: None,
+        cut_after_prevent: false,
+        boundary: None,
+        on_load_error: None,
+    }
 }
 /// Transfer the original state and proven mount into the production owned actor.
 macro_rules! own_mount {
@@ -844,6 +857,7 @@ fn position_overflow_refuses_without_motion_and_reservation_is_opt_in() {
         Path::new(DEVICE),
         &StaticAllowlist::new([SERIAL]),
         Box::new(Transport {
+            on_load_error: None,
             inner: ModelTransport::new(Arc::clone(&world), DeviceRole::Drive { bay: BAY }),
             fault: fault(),
             audit_cut: None,
@@ -969,6 +983,7 @@ fn combined_transport_and_audit_failure_latches_until_recovery_then_owes_no_fenc
         Path::new(DEVICE),
         &StaticAllowlist::new([SERIAL]),
         Box::new(Transport {
+            on_load_error: None,
             inner: ModelTransport::new(Arc::clone(&world), DeviceRole::Drive { bay: BAY }),
             fault: Arc::clone(&fault),
             audit_cut: Some(audit_path.clone()),
@@ -1127,6 +1142,7 @@ fn automatic_terminal_close_reproves_after_checkpoint_publication() {
             Path::new(DEVICE),
             &StaticAllowlist::new([SERIAL]),
             Box::new(Transport {
+                on_load_error: None,
                 inner: ModelTransport::new(Arc::clone(&world), DeviceRole::Drive { bay: BAY }),
                 fault: fault(),
                 audit_cut: None,
@@ -1288,6 +1304,7 @@ fn ephemeral_open_and_mount_leave_all_durable_authority_unchanged() {
         Path::new(DEVICE),
         &policy,
         Box::new(Transport {
+            on_load_error: None,
             inner: ModelTransport::new(Arc::clone(&world), DeviceRole::Drive { bay: BAY }),
             fault: fault(),
             audit_cut: None,
@@ -1660,6 +1677,7 @@ fn library_automatic_sealing_releases_owned_removal_guard() {
             .open_with(&policy, move |path| {
                 let role = shared.lock().unwrap().role_for_path(path).unwrap();
                 Ok(Box::new(Transport {
+                    on_load_error: None,
                     inner: ModelTransport::new(Arc::clone(&shared), role),
                     fault: fault(),
                     audit_cut: None,
@@ -1745,6 +1763,7 @@ fn mounted_positioning_reuses_only_current_bootstrap_evidence_and_releases_once(
         Path::new(DEVICE),
         &StaticAllowlist::new([SERIAL]),
         Box::new(Transport {
+            on_load_error: None,
             inner: ModelTransport::new(Arc::clone(&world), DeviceRole::Drive { bay: BAY }),
             fault: fault(),
             audit_cut: None,
@@ -1798,6 +1817,7 @@ fn release_context_does_not_run_write_owner_recovery() {
         Path::new(DEVICE),
         &StaticAllowlist::new([SERIAL]),
         Box::new(Transport {
+            on_load_error: None,
             inner: ModelTransport::new(Arc::clone(&world), DeviceRole::Drive { bay: BAY }),
             fault: fault(),
             audit_cut: None,
@@ -1854,6 +1874,7 @@ fn release_context_refuses_ephemeral_devices() {
         Path::new(DEVICE),
         &policy,
         Box::new(Transport {
+            on_load_error: None,
             inner: ModelTransport::new(world(), DeviceRole::Drive { bay: BAY }),
             fault: fault(),
             audit_cut: None,
@@ -2912,6 +2933,7 @@ fn b3b_pipeline_position_consumer(consumer: &str) {
         Path::new(DEVICE),
         &StaticAllowlist::new([SERIAL]),
         Box::new(Transport {
+            on_load_error: None,
             inner: ModelTransport::new(world.clone(), DeviceRole::Drive { bay: BAY }),
             fault: armed.clone(),
             audit_cut: None,
@@ -3472,6 +3494,7 @@ fn r3a_recovery_admits_mounted_write_after_durable_ending() {
         Path::new(DEVICE),
         &StaticAllowlist::new([SERIAL]),
         Box::new(Transport {
+            on_load_error: None,
             inner: ModelTransport::new(Arc::clone(&world), DeviceRole::Drive { bay: BAY }),
             fault: fault.clone(),
             audit_cut: Some(audit_path.clone()),
@@ -4348,6 +4371,7 @@ fn plr2a2a_call_with_fault(
     let mut drive = DriveHandle::open_standalone_with_transport(
         Path::new(DEVICE),
         Box::new(Transport {
+            on_load_error: None,
             inner: ModelTransport::new(f.world.clone(), DeviceRole::Drive { bay: BAY }),
             fault,
             audit_cut: None,
@@ -6130,6 +6154,7 @@ use crate::write_owner::tests::{
 struct Plr2bwMount {
     actor: crate::engine::drive_adapter::MountedDrive,
     world: SharedVirtualWorld,
+    commands: Arc<Mutex<Vec<Vec<u8>>>>,
     paths: remanence_state::StatePaths,
     library: remanence_state::library_runtime::LibraryRuntime,
     _root: tempfile::TempDir,
@@ -6140,7 +6165,11 @@ struct Plr2bwMount {
 
 impl Plr2bwMount {
     fn new(f: Plr2a2aFixture) -> Self {
+        Self::with_load_hook(f, None)
+    }
+    fn with_load_hook(f: Plr2a2aFixture, on_load_error: Option<LoadErrorHook>) -> Self {
         let Plr2a2aFixture {
+            commands,
             root,
             world,
             mut state,
@@ -6156,11 +6185,22 @@ impl Plr2bwMount {
             .unwrap()
             .into_iter()
             .find_map(|file| file.object_id);
-        let mut mount = backend(&mut state, &world, &root.path().join("locks"), fault()).unwrap();
+        let mut transport = model_transport(&world, fault());
+        transport.commands = Some(commands.clone());
+        transport.on_load_error = on_load_error;
+        let mut mount = OperatorMount::with_transport_for_test(
+            Path::new(DEVICE),
+            &StaticAllowlist::new([SERIAL]),
+            Box::new(transport),
+            &mut state,
+            &root.path().join("locks"),
+        )
+        .unwrap();
         let mounted = mount.mount(target()).unwrap();
         let (actor, _reopen) = own_mount!(mount, mounted, state);
         Self {
             actor,
+            commands,
             world,
             paths,
             library,
@@ -6689,7 +6729,7 @@ fn plr2bw_a5_contradiction_control() {
 }
 
 #[test]
-fn plr2bw_a6_mounted_binding_and_a8_interim() {
+fn plr2bw_a6_mounted_binding_and_b6_interim() {
     for case in ["open", "named"] {
         let mut f = Plr2bwMount::new(plr2a2a_fixture(case));
         let before = f.tags();
@@ -6698,10 +6738,14 @@ fn plr2bw_a6_mounted_binding_and_a8_interim() {
             f.refusal(request, field, expected);
         }
         assert_eq!(f.tags(), before);
-        let status = f.call(valid).0.unwrap_err();
+        let status = f.call(valid.clone()).0.unwrap_err();
         assert_eq!(status.code(), tonic::Code::FailedPrecondition);
         assert_eq!(status.message(), PLR2BW_INTERIM);
         assert_eq!(f.tags(), plr2bw_repair_tags(before));
+        let n = plr2bw_assert_repair_stands(&f.library, UUID);
+        let (rerun, ops) = f.call(valid);
+        plr2bw_assert_guard(rerun, &plr2bw_incomplete_refusal(f.cursor, n), &ops);
+        assert_eq!(n, plr2bw_assert_repair_stands(&f.library, UUID));
         f.actor.finish().unwrap();
     }
 }
@@ -7207,4 +7251,265 @@ fn plr2bw_b4_acknowledge_real_session() {
         assert_eq!(result.unwrap_err().message(), PLR2BW_INTERIM);
         f.actor.finish().unwrap();
     }
+}
+
+use crate::write_owner::tests::{
+    plr2bw_assert_repair_stands, plr2bw_reload_records, plr2bw_reload_sequence,
+    plr2bw_take_installs, plr2bw_watch_installs,
+};
+
+/// Change the mode only as the actual failed LOAD passes the transport.
+fn plr2bw_reset_mount(protect: bool) -> Plr2bwMount {
+    let fixture = plr2a2a_fixture("open");
+    let world = fixture.world.clone();
+    let hook = Box::new(move |error: &ScsiError| {
+        let ScsiError::CheckCondition { sense, .. } = error else {
+            panic!("{error:?}")
+        };
+        assert_eq!((sense[2], sense[12], sense[13]), (6, 0x29, 0));
+        let mut world = world.lock().unwrap();
+        let tape = world.tapes.get_mut("HAND").unwrap();
+        assert_eq!(tape.block_size, BLOCK);
+        tape.block_size = 0;
+        tape.write_protected = protect;
+    });
+    let f = Plr2bwMount::with_load_hook(fixture, Some(hook));
+    f.world
+        .lock()
+        .unwrap()
+        .drive_states
+        .get_mut(&BAY)
+        .unwrap()
+        .load_senses
+        .push_back((6, 0x29, 0));
+    f
+}
+
+#[test]
+fn plr2bw_b5_mounted_transition_and_b8_keep_mount_hook() {
+    let fixture = plr2a2a_fixture("open");
+    let store = fixture.state.calibration_control().clone();
+    let mut f = Plr2bwMount::new(fixture);
+    let library = f.library.manifest().library_uuid();
+    let mounted = store.row(UUID);
+    assert!(mounted.calibration_generation > 0);
+    plr2bw_watch_installs(library, &f.world);
+    let before = f.tags();
+    let valid = f.valid();
+    f.world
+        .lock()
+        .unwrap()
+        .drive_states
+        .get_mut(&BAY)
+        .unwrap()
+        .ready_transition_after_load = true;
+    let start = f.commands.lock().unwrap().len();
+    let result = f.call(valid).0;
+    let commands = f.commands.lock().unwrap()[start..].to_vec();
+    plr2bw_reload_sequence(&commands, true, false);
+    plr2bw_reload_records(&f.paths, library, false);
+    assert!(plr2bw_take_installs(library).is_empty());
+    assert_eq!(store.row(UUID), mounted);
+    assert_eq!(f.tags(), plr2bw_repair_tags(before));
+    plr2bw_assert_repair_stands(&f.library, UUID);
+    assert_eq!(result.unwrap_err().message(), PLR2BW_INTERIM);
+    f.actor.finish().unwrap();
+}
+
+#[test]
+fn plr2bw_b5_mounted_reset_on_load() {
+    let mut f = plr2bw_reset_mount(false);
+    let before = f.tags();
+    let valid = f.valid();
+    f.world
+        .lock()
+        .unwrap()
+        .drive_states
+        .get_mut(&BAY)
+        .unwrap()
+        .ready_transition_after_load = true;
+    let start = f.commands.lock().unwrap().len();
+    let result = f.call(valid).0;
+    // Without the initial set and readback, preparation must refuse variable mode.
+    assert_eq!(result.unwrap_err().message(), PLR2BW_INTERIM);
+    let commands = f.commands.lock().unwrap()[start..].to_vec();
+    plr2bw_reload_sequence(&commands, true, true);
+    plr2bw_reload_records(&f.paths, f.library.manifest().library_uuid(), true);
+    assert_eq!(f.world.lock().unwrap().tapes["HAND"].block_size, BLOCK);
+    assert_eq!(f.tags(), plr2bw_repair_tags(before));
+    plr2bw_assert_repair_stands(&f.library, UUID);
+    f.actor.finish().unwrap();
+}
+
+#[test]
+fn plr2bw_b5_recheck_policy_before_mode_select() {
+    let mut f = plr2bw_reset_mount(true);
+    let before = f.tags();
+    let valid = f.valid();
+    let (result, ops) = f.call(valid);
+    let last_load = ops
+        .iter()
+        .rposition(|&op| op == 0x1b)
+        .expect("missing LOAD");
+    assert_eq!(&ops[last_load + 1..], [0, 0x34, 0, 5, 0x1a]);
+    assert_eq!(result.unwrap_err().message(), "tape is write-protected");
+    assert_eq!(f.world.lock().unwrap().tapes["HAND"].block_size, 0);
+    assert_eq!(f.tags(), plr2bw_repair_tags(before));
+    plr2bw_assert_repair_stands(&f.library, UUID);
+    f.actor.finish().unwrap();
+}
+
+#[test]
+fn plr2bw_b7_mounted_load_failure() {
+    let mut f = Plr2bwMount::new(plr2a2a_fixture("open"));
+    let old = plr2bw_raise(&f.library, UUID, f.cursor, Some("torn-end"), false);
+    let before = f.tags();
+    let valid = f.valid();
+    f.world
+        .lock()
+        .unwrap()
+        .drive_states
+        .get_mut(&BAY)
+        .unwrap()
+        .load_senses
+        .push_back((5, 0x24, 0));
+    let result = f.call(valid).0;
+    assert_eq!(
+        f.commands.lock().unwrap().last().unwrap().as_slice(),
+        [0x1b, 0, 0, 0, 1, 0]
+    );
+    let fences = f.library.active_tape_fences(UUID);
+    assert_eq!(fences.len(), 2);
+    assert_eq!(fences[0].0, old);
+    assert!(fences[1]
+        .1
+        .detail
+        .0
+        .iter()
+        .any(|entry| entry.0.as_str() == "kind"
+            && entry.1 == remanence_state::library_log::DiagnosticValue::Text("repair".into())));
+    let at = f.library.current_native_reference(UUID).unwrap().unwrap();
+    assert!(f.library.supersede_at(at).unwrap().is_some());
+    assert_eq!(f.tags(), plr2bw_repair_tags(before));
+    let error = result.unwrap_err();
+    assert!(error.message().starts_with("repair LOAD:"), "{error}");
+    f.actor.finish().unwrap();
+}
+
+use crate::write_owner::tests::{plr2bw_assert_copy_read, plr2bw_watch_copy};
+
+/// Start with one independently qualifying copy. The legacy row has no
+/// corresponding typed raise, even when it resolves through the live barcode.
+fn plr2bw_catalogue_only(scope: TapeUuid, barcode: Option<&str>) {
+    let mut fixture = plr2i_with_copy("committed", 2);
+    plr2i_condition(
+        &plr2i_stretch_file(&mut fixture),
+        crate::pb::TornTailCondition::CopyElsewhere,
+        Some("COPY"),
+        Some(PLR2I_TIME),
+    );
+    let mut index = fixture.state.write_handle();
+    let row = index
+        .record_tape_io_fence(remanence_state::TapeIoFenceInput {
+            tape_uuid: scope,
+            barcode: barcode.map(str::to_owned),
+            reason: "transfer_error".into(),
+            evidence_json: None,
+        })
+        .unwrap();
+    assert!(row.quarantine_id.starts_with("tioq-"));
+    let mut f = Plr2bwMount::new(fixture);
+    let before = f.tags();
+    let library = f.library.manifest().library_uuid();
+    plr2bw_watch_copy(library, PLR2I_COPY);
+    let preview = f.preview();
+    plr2bw_assert_copy_read(library, 1, false);
+    assert_eq!(
+        index
+            .tape_io_matching_fences(Some(&PLR2I_COPY), None, None)
+            .unwrap(),
+        [row]
+    );
+    assert!(f.library.active_tape_fences(PLR2I_COPY).is_empty());
+    let stretch = preview.inspection.unwrap().stretch.unwrap();
+    assert_eq!(stretch.files.len(), 1);
+    plr2i_condition(
+        &stretch.files[0],
+        crate::pb::TornTailCondition::StatementNeeded,
+        None,
+        None,
+    );
+    assert_eq!(f.tags(), before);
+    f.actor.finish().unwrap();
+}
+
+#[test]
+fn plr2bw_b9_legacy_uuid() {
+    plr2bw_catalogue_only(PLR2I_COPY, None);
+}
+#[test]
+fn plr2bw_b9_barcode_twin() {
+    let other = [0x4c; 16];
+    assert_ne!(other, PLR2I_COPY);
+    plr2bw_catalogue_only(other, Some(" cOpY  "));
+}
+
+/// Delete only the projection after synchronous append. Check the split on
+/// both sides of the actual preview, including its entry catch-up.
+#[test]
+fn plr2bw_c12_preview_typed_only() {
+    let mut fixture = plr2i_with_copy("committed", 2);
+    plr2i_condition(
+        &plr2i_stretch_file(&mut fixture),
+        crate::pb::TornTailCondition::CopyElsewhere,
+        Some("COPY"),
+        Some(PLR2I_TIME),
+    );
+    plr2i_fence(&fixture);
+    let runtime = fixture.state.library_runtime();
+    let index = fixture.state.write_handle();
+    let raised = runtime.active_tape_fences(PLR2I_COPY);
+    assert_eq!(raised.len(), 1);
+    let row = format!("library:{}", raised[0].0);
+    assert_eq!(
+        index
+            .tape_io_matching_fences(Some(&PLR2I_COPY), None, None)
+            .unwrap()[0]
+            .quarantine_id,
+        row
+    );
+    let conn = rusqlite::Connection::open(index.path()).unwrap();
+    assert_eq!(
+        conn.execute("delete from tape_io_fences where quarantine_id=?1", [row])
+            .unwrap(),
+        1
+    );
+    drop(conn);
+    let mut f = Plr2bwMount::new(fixture);
+    let mismatch = || {
+        assert_eq!(runtime.active_tape_fences(PLR2I_COPY), raised);
+        assert!(index
+            .tape_io_matching_fences(Some(&PLR2I_COPY), None, None)
+            .unwrap()
+            .is_empty());
+        assert!(runtime.projection_lag(PLR2I_COPY).is_none());
+    };
+    runtime.catch_up().unwrap();
+    mismatch();
+    let before = f.tags();
+    let library = f.library.manifest().library_uuid();
+    plr2bw_watch_copy(library, PLR2I_COPY);
+    let preview = f.preview();
+    plr2bw_assert_copy_read(library, 0, true);
+    mismatch();
+    let stretch = preview.inspection.unwrap().stretch.unwrap();
+    assert_eq!(stretch.files.len(), 1);
+    plr2i_condition(
+        &stretch.files[0],
+        crate::pb::TornTailCondition::StatementNeeded,
+        None,
+        None,
+    );
+    assert_eq!(f.tags(), before);
+    f.actor.finish().unwrap();
 }

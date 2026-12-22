@@ -1042,6 +1042,16 @@ impl CatalogIndex {
     ) -> Result<Vec<Option<String>>, StateError> {
         self.with_core(|core| core.committed_instance_pool_snapshots(tape_uuid))
     }
+    /// Read one recovery stretch and its candidate copies. The selector
+    /// runs under the core and must only compute ids from the supplied rows
+    /// and retained placement, without re-entering the catalogue or runtime.
+    pub fn stretch_snapshot(
+        &self,
+        tape: &[u8; 16],
+        object_ids: impl FnOnce(&[TapeFileRecord]) -> std::collections::BTreeSet<String>,
+    ) -> Result<StretchSnapshot, StateError> {
+        self.with_core(|core| core.stretch_snapshot(tape, object_ids))
+    }
     /// List committed tape files for one tape.
     pub fn list_tape_files(&self, tape_uuid: &[u8]) -> Result<Vec<TapeFileRecord>, StateError> {
         self.with_core(|core| core.list_tape_files(tape_uuid))

@@ -25,7 +25,7 @@
 pub use super::CatalogIndex;
 use crate::authority::TapeAuthorityView as _;
 use remanence_parity::authority::{FilePublication, FilePurpose, StructuralState};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -1320,6 +1320,23 @@ pub struct TapeFileRecord {
     pub canonical_metadata_hash: Option<Vec<u8>>,
     /// Algorithm naming the canonical metadata digest when present.
     pub canonical_metadata_hash_algorithm: Option<String>,
+}
+
+/// Owned catalogue half of one torn-tail stretch reading. No SQLite
+/// transaction or core guard follows these rows into the authority read.
+#[derive(Debug)]
+pub struct StretchSnapshot {
+    /// Committed placement rows in file order on the tape being repaired.
+    pub files: Vec<TapeFileRecord>,
+    /// Native instances in catalogue order for each protected or retained id.
+    pub instances: BTreeMap<String, Vec<NativeObjectInstanceRecord>>,
+    /// Candidate UUIDs, including those without a projected tape row.
+    pub tapes: BTreeMap<[u8; 16], Option<TapeRecord>>,
+    /// All active matches, including legacy rows and resolved barcode twins.
+    pub fences: BTreeMap<[u8; 16], Vec<TapeIoFenceRecord>>,
+    /// Same-connection total changes and external data version. An absent
+    /// stamp means a counter failed or the readings disagreed.
+    pub stamp: Option<(u64, u64)>,
 }
 
 impl CatalogCore {
@@ -4750,6 +4767,62 @@ impl CatalogCore {
             pools.push(row_get(row, 0, "tapes.pool_id")?);
         }
         Ok(pools)
+    }
+
+    /// Sample both counters on this core even if one cannot be read.
+    fn stretch_stamp(&self) -> Option<(u64, u64)> {
+        let changes = self
+            .conn
+            .query_row("SELECT total_changes()", [], |row| row.get(0))
+            .ok();
+        let version = self
+            .conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .ok();
+        changes.zip(version)
+    }
+
+    /// Keep placement, the per-instance log joins and all candidate evidence
+    /// in one read transaction. Use the same connection for the bounds, just
+    /// outside the transaction so its read view cannot hide a concurrent commit.
+    pub(super) fn stretch_snapshot(
+        &self,
+        tape: &[u8; 16],
+        object_ids: impl FnOnce(&[TapeFileRecord]) -> BTreeSet<String>,
+    ) -> Result<StretchSnapshot, StateError> {
+        let before = self.stretch_stamp();
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| sqlite_error("begin stretch snapshot", e))?;
+        let files = self.list_tape_files(tape)?;
+        let mut instances = BTreeMap::new();
+        let mut tapes = BTreeMap::new();
+        let mut fences = BTreeMap::new();
+        for id in object_ids(&files) {
+            let rows = self.find_native_object_instances(&id)?;
+            for row in &rows {
+                let Ok(uuid) = <[u8; 16]>::try_from(row.tape_uuid.as_slice()) else {
+                    continue;
+                };
+                if uuid == *tape || tapes.contains_key(&uuid) {
+                    continue;
+                }
+                tapes.insert(uuid, self.get_tape(&uuid)?);
+                fences.insert(uuid, self.tape_io_matching_fences(Some(&uuid), None, None)?);
+            }
+            instances.insert(id, rows);
+        }
+        tx.commit()
+            .map_err(|e| sqlite_error("end stretch snapshot", e))?;
+        let after = self.stretch_stamp();
+        Ok(StretchSnapshot {
+            files,
+            instances,
+            tapes,
+            fences,
+            stamp: before.filter(|pair| Some(*pair) == after),
+        })
     }
 
     /// List committed tape files for one tape.
