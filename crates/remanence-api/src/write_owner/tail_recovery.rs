@@ -1194,6 +1194,9 @@ fn inspect_torn_end(
             });
             return Ok(BoundaryRead::EndOfData(Box::new(record), saved));
         }
+        Err(e) if rerun.is_some() && matches!(e.kind, TapeIoErrorKind::FilemarkEncountered) => {
+            return Ok(BoundaryRead::CrossedFilemark)
+        }
         _ if interrupted_closeout => {
             return Err(tonic::Status::failed_precondition(format!(
                 "TornTailInterruptedCloseout: the session ended at LBA {c} and its closeout sidecar was cut; this build cannot repair it. Copy the tape's files elsewhere with rem tape restore --scan (on a drive outside a library), or wait for a build that can repair it."

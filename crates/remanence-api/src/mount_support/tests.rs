@@ -9652,6 +9652,23 @@ async fn plr2bw_3fr2_label_pending_daemon() {
 
 /// Plant P-6 from independent model bytes. A blank barcode contributes no key.
 fn plr2br_plant(rt: &RepairRuntime, world: &SharedVirtualWorld, c: u64, case: &str) -> u64 {
+    plr2br_fr1_plant_session(
+        rt,
+        world,
+        c,
+        case,
+        [if case == "session" { 0xc8 } else { 0xc7 }; 16],
+    )
+}
+
+/// Bind the existing P-6 fixture to an actual parity session.
+fn plr2br_fr1_plant_session(
+    rt: &RepairRuntime,
+    world: &SharedVirtualWorld,
+    c: u64,
+    case: &str,
+    session: [u8; 16],
+) -> u64 {
     use recovery_log::{Blob, DiagnosticEntry as E, DiagnosticValue as V};
     use sha2::{Digest, Sha256};
     let digest = {
@@ -9683,10 +9700,7 @@ fn plr2br_plant(rt: &RepairRuntime, world: &SharedVirtualWorld, c: u64, case: &s
             V::Unsigned(u64::from(case == "partition")),
         ),
         E("kind".into(), V::Text("repair".into())),
-        E(
-            "session_id".into(),
-            V::Bytes(Blob(vec![if case == "session" { 0xc8 } else { 0xc7 }; 16])),
-        ),
+        E("session_id".into(), V::Bytes(Blob(session.to_vec()))),
         E("stretch_digest".into(), V::Bytes(Blob(digest.to_vec()))),
         E(
             "stretch_first_position".into(),
@@ -10086,6 +10100,15 @@ async fn plr2br_t4_receipts() {
 
 /// Compare all EOD wire fields to the native frame, model READ and catalogue.
 async fn plr2br_preview(f: &RepairRoute, path: RerunPath) -> crate::pb::SupersedeTailRequest {
+    plr2br_fr1_preview_session(f, path, [0xc7; 16]).await
+}
+
+/// Check the genuine EOD preview with the fixture's session binding.
+async fn plr2br_fr1_preview_session(
+    f: &RepairRoute,
+    path: RerunPath,
+    session: [u8; 16],
+) -> crate::pb::SupersedeTailRequest {
     use crate::pb;
     let before = f.tags();
     let preview = f
@@ -10133,7 +10156,7 @@ async fn plr2br_preview(f: &RepairRoute, path: RerunPath) -> crate::pb::Supersed
                     sequence: Some(f.seq),
                     record_digest: Some(at.record_digest.to_vec()),
                     binding: Some(pb::supersede_native_reference::SupersedePreviewBinding {
-                        session_id: Some(vec![0xc7; 16]),
+                        session_id: Some(session.to_vec()),
                         cursor_partition: Some(0),
                         cursor_lba: Some(f.c)
                     })
@@ -10229,6 +10252,21 @@ async fn plr2br_t5_binding() {
                 .as_mut()
                 .unwrap()
                 .record_digest = Some(vec![]);
+            plr2br_refuse(&f,stale,"TailPreviewStale: missing, malformed or changed record digest. Preview supersede-tail again.").await;
+            let mut stale = req.clone();
+            let digest = stale
+                .repair
+                .as_mut()
+                .unwrap()
+                .preview_reference
+                .as_mut()
+                .unwrap()
+                .record_digest
+                .as_mut()
+                .unwrap();
+            assert_eq!(digest.len(), 32);
+            digest[0] ^= 1;
+            assert_eq!(digest.len(), 32);
             plr2br_refuse(&f,stale,"TailPreviewStale: missing, malformed or changed record digest. Preview supersede-tail again.").await;
             let mut absent = req.clone();
             absent.repair = None;
@@ -10555,9 +10593,7 @@ fn plr2br_t8_mounted_client() {
                     "expected completed repair"
                 );
             }
-            if proceed {
-                assert!(called);
-            }
+            assert!(called);
         }
         f.actor.finish().unwrap();
     }
@@ -10670,4 +10706,122 @@ async fn plr2br_t10_pending() {
         }
         f.finish();
     }
+}
+
+/// Exercise the published parity ending while its original repair fence stands.
+async fn plr2br_fr1_closed(record: Record, filemark: bool) {
+    use remanence_state::authority::TapeAuthorityView;
+    let mut observations = Vec::new();
+    for daemon in [false, true] {
+        let mut fixture = plr2i_parity();
+        let snapshot = remanence_state::TapeAuthority::open(
+            fixture.state.paths().journal_dir.join("tapes"),
+            UUID,
+            &fixture.state.paths().sqlite_path,
+        )
+        .unwrap()
+        .freeze()
+        .unwrap();
+        let session = snapshot
+            .tape_summary()
+            .open_session
+            .as_ref()
+            .unwrap()
+            .session_id;
+        let rt = fixture.state.library_runtime();
+        let at = rt.native_reference(&snapshot).unwrap();
+        let tape = at.tape;
+        let n = plr2br_fr1_plant_session(&rt, &fixture.world, fixture.cursor, "matching", session);
+        let ack = plr2i_ack(&fixture);
+        let original = rt.supersede_for_session(tape, session).unwrap().unwrap();
+        assert_eq!(original.at, at);
+        plr2i_end(&mut fixture, None, true, Some(ack), false);
+        plr2i_whole_end(&fixture);
+        assert!(original.at.sequence < fixture.sequence);
+        let f = RepairRoute::new(fixture, daemon);
+        let before = f.tags();
+        let active = f.rt.active_tape_fences(UUID);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].0, n);
+        let native = std::fs::read(plr2br_native(&f)).unwrap();
+        let req = plr2br_fr1_preview_session(&f, RerunPath::Completion, session).await;
+        assert_eq!(
+            req.repair.as_ref().unwrap().restored_state,
+            crate::pb::RestoredStateAnswer::NotRestored as i32
+        );
+        assert_eq!(
+            req.repair.as_ref().unwrap().originals_held,
+            vec![f.id.clone()]
+        );
+        {
+            let mut w = f.world.lock().unwrap();
+            let records = &mut w.tapes.get_mut("HAND").unwrap().records;
+            assert_eq!(records.len(), f.c as usize);
+            records.push(record.clone());
+        }
+        let expected = if filemark {
+            format!("TornTailRepairMismatch: observed a filemark crossing at or after LBA {} under active repair fence {n}; the tape stays closed for writing and readable.", f.c)
+        } else {
+            format!("TornTailInterruptedCloseout: the session ended at LBA {} and its closeout sidecar was cut; this build cannot repair it. Copy the tape's files elsewhere with rem tape restore --scan (on a drive outside a library), or wait for a build that can repair it.", f.c)
+        };
+        for (confirmed, call) in [
+            (false, plr2bw_request(UUID, f.seq, "HAND", false)),
+            (true, req),
+        ] {
+            let error = f.call(call).await.expect_err("closed rerun must refuse");
+            plr2br_rules(&f, &[0x92, 0x34, 8, 8, 8]);
+            plr2br_no_write(&f);
+            assert_eq!(f.tags(), before);
+            assert_eq!(f.rt.active_tape_fences(UUID), active);
+            assert_eq!(std::fs::read(plr2br_native(&f)).unwrap(), native);
+            let snapshot = plr2br_snapshot(&f);
+            assert_eq!(snapshot.log_reference().0, f.seq);
+            let summary = snapshot.tape_summary();
+            assert!(summary.open_session.is_none() && summary.closeout_due());
+            let end = summary.last_session_end.as_ref().unwrap();
+            assert_eq!(end.session_id, session);
+            assert_eq!(
+                end.reason,
+                remanence_state::tape_log::SessionEndReason::CrashRecovered
+            );
+            assert_eq!(
+                (end.cursor.partition, end.cursor.lba, end.tail_file_count),
+                (0, f.c, 0)
+            );
+            assert_eq!(end.crash_ack_audit_sequence, Some(ack));
+            assert_eq!(end.proved_eod, None);
+            assert_eq!(
+                f.rt.supersede_for_session(tape, session).unwrap(),
+                Some(original.clone())
+            );
+            assert_eq!(plr2br_propose(&f, original.clone()), ack);
+            assert_eq!(f.tags(), before);
+            f.assert_readable(1);
+            eprintln!(
+                "FR1 daemon={daemon} confirmed={confirmed} code={:?} actual={} expected={expected}",
+                error.code(),
+                error.message()
+            );
+            observations.push((daemon, confirmed, error, expected.clone()));
+        }
+        f.finish();
+    }
+    for (daemon, confirmed, error, expected) in observations {
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            error.message(),
+            expected,
+            "daemon={daemon} confirmed={confirmed}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn plr2br_fr1_closed_filemark() {
+    plr2br_fr1_closed(Record::Filemark, true).await;
+}
+
+#[tokio::test]
+async fn plr2br_fr1_closed_whole_block() {
+    plr2br_fr1_closed(Record::Block(vec![0x42; BLOCK as usize]), false).await;
 }
