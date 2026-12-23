@@ -64,9 +64,9 @@ Remanence makes its records durable with fsync, as a database does; it cannot te
 whether a disk keeps what it confirms. **Torn-tail READ refusal.** A power cut during
 a tape write can leave a torn tail. If `rem put` prints a sentence beginning `If the
 drive lost power during a write,`, run the inspection command it names. Its diagnostic
-begins `append suffix at LBA` or `tape identity invalidated`. An initial
-`supersede-tail` inspection changes nothing on tape and exits 1; discarding this tail
-is not available in this release, including with `--confirm-supersede`. Earlier checks
+can begin `append suffix at LBA`, `tape identity invalidated` or `the drive did not answer
+the READ at LBA N within its time limit;`. `rem tape supersede-tail`
+can [repair a torn tail](guide-power-loss-repair.md) with your confirmation. Earlier checks
 can refuse before inspection. A newer state directory does not repair this READ
 failure; another write that meets it refuses again. The tail refusal itself leaves
 earlier files available for recovery. Try `rem tape restore --scan --out rescued` on a
@@ -588,11 +588,10 @@ The command lists what it discards and asks for `SUPERSEDE HOME01`. For a
 non-interactive run, add `--confirm-supersede "SUPERSEDE HOME01"`. This is an
 audited destructive decision, not a routine retry step.
 
-For a marked write-open refusal from a torn-tail READ, `put` adds the sentence
-beginning `If the drive lost power during a write,`. An initial eligible
-`supersede-tail` inspection changes nothing on the tape and exits 1, including
-with `--confirm-supersede`; earlier checks can refuse before inspection.
-Discarding this tail is not available in this release. See the [standalone reference](reference-cli.md#rem-tape-supersede-tail-standalone)
+For a marked write-open refusal at a torn tail, `put` adds the sentence
+beginning `If the drive lost power during a write,`. `rem tape supersede-tail`
+can [repair a torn tail](guide-power-loss-repair.md) with your confirmation.
+Earlier checks can refuse before inspection. See the [standalone reference](reference-cli.md#rem-tape-supersede-tail-standalone)
 for the output and the power-cut advice above for rescue and writing elsewhere.
 
 <!-- code-anchor: crates/remanence-api/src/catalogless_restore.rs crates/remanence-cli/src/standalone.rs crates/remanence-state/src/authority_manifest.rs crates/remanence-state/src/state.rs crates/remanence-state/src/projector/tape_log_projection.rs crates/remanence-state/src/state/authority_reset.rs crates/remanence-state/src/authority_layout.rs @ b00887a25e94ec016ace10ac726a3296346b0454 -->

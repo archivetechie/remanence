@@ -117,7 +117,8 @@ data (EOD) and reading back, and the footer of each replica supplies a layout:
 where the suffix's five tape files should be. Four things stop that from
 working:
 
-- the drive reports no end-of-data mark, which power loss while writing can cause;
+- the drive reports no end-of-data mark, which power loss while writing can cause.
+  If the drive lost power, see [After a power cut during a write](guide-power-loss-repair.md).
 - no replica's footer supplies a layout that a reader can use;
 - a layout is found, and every replica that it plans is invalid;
 - the tape's end of data lies beyond the end the layout planned, because
