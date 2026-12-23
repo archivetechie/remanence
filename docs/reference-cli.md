@@ -840,7 +840,7 @@ Files the tape log names after the boundary (from the log, not read from the tap
 Shape: a torn file at the boundary.
 Saved stretch before the boundary: <count> positions from block <first>, all read back.
 Files with data in the stretch:
-  object <id>: another copy on tape <label-or-uuid>, latest verification complete at <time>.
+  object "<id>": another copy on tape <label-or-uuid>, latest verification complete at <time>.
 Path a repair would take: repair.
 One SPACE probed for the closing filemark and crossed none.
 ```
@@ -883,9 +883,9 @@ closeout is due.
 
 For an eligible repair, confirm the exact `SUPERSEDE <LABEL>` phrase (UUID
 for an unlabelled tape), answer whether the state was restored from an older
-copy, and answer each requested original-held question. For scripts, supply
+copy, and supply the requested statements. For scripts, supply
 `--confirm-supersede "SUPERSEDE <LABEL>"`, `--restored-state no` and repeat
-`--original-held <object-id>` for each requested bare ID. A fresh preview is
+`--original-held <object-id>` for each requested object. A fresh preview is
 always obtained, even with these flags. If the fresh preview offers ordinary
 discard, the same phrase authorizes it. The CLI sends the new findings
 automatically. Repair answers, even `--restored-state yes`, do not prevent
@@ -893,10 +893,34 @@ discard. Confirm interactively to review the current findings before approval.
 
 For repair and completion, answer `yes` if the state was restored. The CLI
 asks for state before checking a nonempty phrase. A wrong phrase then gives
-`--confirm-supersede must match "SUPERSEDE <LABEL>" exactly`. If the phrase
-matches, it asks for any missing original-held statements even after `yes`.
-Missing state gives `supply --restored-state no or yes`. Missing statements
-also stop the command locally. With complete answers, `yes` gives
+`--confirm-supersede must match "SUPERSEDE <LABEL>" exactly`. Missing state
+gives `supply --restored-state no or yes`. On a terminal, once the phrase
+matches, the CLI asks about each required original still missing, even
+after a restored-state answer of `yes`. Answer `yes` only if you hold that
+object elsewhere. If statements remain missing, the CLI lists them in
+preview order and stops before sending confirmation. Human output can
+look like this.
+
+```text
+error: inspection only: nothing was written; supply --original-held "a\u{a}b" --original-held "a\\u{a}b" (pass raw ids, without display quoting or escapes)
+```
+
+The saved stretch, question and advice show each available object ID in
+double quotes, even a UUID. Read from left to right. `\"` means a quote,
+`\\` one backslash and `\u{hex}` one Unicode scalar. Other printable ASCII
+characters, including spaces, stay literal. Characters outside U+0020–U+007E
+use lowercase hexadecimal escapes. In the example above, the first ID
+contains a line feed. The second contains a backslash followed by the
+literal text `u{a}`.
+
+Pass the exact bare ID as one argument per requested object. When reading
+a saved-file line, omit the `object ` prefix, strip the surrounding quotes
+and decode the escapes. The CLI stops immediately if a required name lacks
+that prefix or the ID is empty. It also stops if the entire ID is `file `
+followed by a number that parses as an unsigned 64-bit integer. A flag
+cannot supply a statement in either case.
+
+With complete answers, `yes` to the restored-state question gives
 `TornTailRestoredState` before the server checks for extra IDs. With `no`,
 extra IDs can give `SupersedeStatementMismatch`.
 
@@ -921,7 +945,14 @@ answers but proves and finishes records without reload or writing. A bound
 `whole_end` rerun needs only the phrase and rechecks admission before release;
 it returns ordinary supersession. An ordinary whole end has no inspection.
 
-Standalone `--json` sends the preview to stderr. A declined inspection returns
+For an inspection with a confirmation path, standalone `--json` sends the
+preview and any questions to stderr. For missing statements it tries once
+to print the quoted advice there without `error: `. In the parsed JSON
+`error`, the IDs have no display quotes, controls and U+2028/U+2029 become
+`?` and the raw-ID reminder is absent. Use `result.inspection.stretch.files`
+entries with `condition` equal to `statement_needed`. After parsing JSON,
+remove exactly the leading `object ` from `name` for each available ID and
+use the rest unchanged. A declined inspection returns
 `ok: false`, `status: "inspection_only"`, the applicable `error` without the
 `error: ` prefix and a `result` containing
 `tape_uuid`, `tape_log_sequence`, `mark_measured` and `inspection`.
@@ -946,9 +977,10 @@ success. Only a whole block counts as one block read.
 - `stretch` holds `first_position`, `position_count` and `files`. Each file
   has `name`, `condition` (`parity`, `copy_elsewhere`, `statement_needed` or
   `not_covered`), `copy_tape` and `copy_verified_at`. Missing values are
-  `null`. JSON preserves the exact strings. Human output replaces control
-  characters and Unicode line and paragraph separators in these three text
-  fields with `?`.
+  `null`. The wire and standalone JSON preserve exact catalogue strings in
+  the stretch. The CLI quotes available object IDs in the stretch, questions
+  and missing-flag advice. It replaces control characters, U+2028 and U+2029
+  with `?` in fallback names, `copy_tape` and `copy_verified_at` on display.
 - `native_reference` holds sequence, record digest and a binding to the session
   and cursor partition/LBA. `rerun` is true on a repair rerun, false on a first
   bound repair preview, and null on a pathless inspection.
@@ -1971,30 +2003,56 @@ Authority, tape, fence, identity and media checks can refuse before inspection.
 The daemon uses the same saved-stretch readback, boundary READ, filemark check
 and refusal names as
 [`rem tape supersede-tail` (standalone)](#rem-tape-supersede-tail-standalone).
-The human CLI prints the same inspection lines, including the shape, the
-conditions for each saved file and the repair path. The mark report says the
-closing filemark is missing for a torn file or interrupted closeout sidecar.
+The library prints the same shape, saved-file lines and repair path as
+standalone. Every condition uses `object "<id>":` when the ID is available.
+The mark report says the closing filemark is missing for a torn file or
+interrupted closeout sidecar.
 If nothing is readable it says the mark was not measured. On the repair path
 the boundary warning, orchestrator notice and three timing lines follow, as in
 the [full preview](guide-power-loss-repair.md#inspect-the-tape). After repair
 confirmation the client repeats the estimate on stderr.
 
-Eligible repairs use the same exact phrase, restored-state answer and repeated
-`--original-held <object-id>` statements as the standalone route. Even with
-flags the CLI gets a fresh preview and sends its findings automatically on
-confirmation. The same phrase authorizes ordinary discard if the preview
-offers it. Repair answers, even `--restored-state yes`, do not prevent
+For repair and completion use the same exact phrase, restored-state answer
+and repeated `--original-held <object-id>` statements as on a standalone
+drive. In the human preview, decode the quoted ID in each `object "<id>":`
+line that asks for a statement. Even with flags the CLI gets a fresh preview
+and sends its findings automatically on confirmation. The same phrase
+authorizes ordinary discard if the preview offers it. Repair answers, even
+`--restored-state yes`, do not prevent
 discard. Confirm interactively to review the current findings first. To
 inspect only, omit the phrase with noninteractive input. For repair and
 completion, the command then exits 1, just as when you press Enter at the
 phrase prompt. It prints
 `error: inspection only: nothing was written; supply --confirm-supersede "SUPERSEDE <LABEL>"`.
 For repair and completion the CLI collects state before checking a nonempty
-phrase. If the phrase matches, the CLI asks for missing original-held
-statements even after `yes`. Missing state gives
-`supply --restored-state no or yes`. Missing statements stop the command
-locally. With complete answers, `yes` gives `TornTailRestoredState` before the
-server checks extra IDs.
+phrase. Missing state gives `supply --restored-state no or yes`. On a
+terminal, once the phrase matches, the CLI asks about each required original
+still missing, even after a restored-state answer of `yes`. Answer `yes`
+only if you hold that object elsewhere. If statements remain missing, the
+CLI lists them in preview order and stops before sending confirmation.
+Human output can look like this.
+
+```text
+error: inspection only: nothing was written; supply --original-held "a\u{a}b" --original-held "a\\u{a}b" (pass raw ids, without display quoting or escapes)
+```
+
+The saved stretch, question and advice show each available object ID in
+double quotes, even a UUID. Read from left to right. `\"` means a quote,
+`\\` one backslash and `\u{hex}` one Unicode scalar. Other printable ASCII
+characters, including spaces, stay literal. Characters outside U+0020–U+007E
+use lowercase hexadecimal escapes. In the example above, the first ID
+contains a line feed. The second contains a backslash followed by the
+literal text `u{a}`.
+
+Pass the exact bare ID as one argument per requested object. When reading
+a saved-file line, omit the `object ` prefix, strip the surrounding quotes
+and decode the escapes. The CLI stops immediately if a required name lacks
+that prefix or the ID is empty. It also stops if the entire ID is `file `
+followed by a number that parses as an unsigned 64-bit integer. A flag
+cannot supply a statement in either case.
+
+With complete answers, `yes` to the restored-state question gives
+`TornTailRestoredState` before the server checks extra IDs.
 Pathless inspection remains inspection only. Reruns take `repair`, `completion`
 or bound `whole_end` as described above: completion needs all answers, whole
 end only the phrase. Successful repair or completion exits 0 and prints

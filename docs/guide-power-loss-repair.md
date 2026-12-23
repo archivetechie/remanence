@@ -165,7 +165,7 @@ Files the tape log names after the boundary (from the log, not read from the tap
 Shape: a torn file at the boundary.
 Saved stretch before the boundary: <count> positions from block <first>, all read back.
 Files with data in the stretch:
-  object <id>: another copy on tape <label-or-uuid>, latest verification complete at <time>.
+  object "<id>": another copy on tape <label-or-uuid>, latest verification complete at <time>.
 Path a repair would take: repair.
 One SPACE probed for the closing filemark and crossed none.
 C is the committed boundary at block <lba>. The repair will record the end of data again after the filemark at C−1, discarding everything after C.
@@ -316,7 +316,7 @@ the same command again and read the fresh preview first.
 ```text
 Type "SUPERSEDE <LABEL>" to confirm this repair.
 Was the state restored from an older copy? (no/yes)
-Do you hold the original of object <id>? (yes/no)
+Do you hold the original of object "<id>"? (yes/no)
 ```
 
 1. Type `SUPERSEDE <LABEL>` exactly as shown, without the quotation marks.
@@ -335,21 +335,37 @@ Do you hold the original of object <id>? (yes/no)
    Missing statements stop the command locally. With complete answers, `yes`
    gives `TornTailRestoredState` before the server checks extra IDs. The tape
    stays closed for writing.
-3. The last question comes once for each object that the preview lists
-   with `a repair would need your statement about it`. It is about those
-   committed files, not about the object that was being written when the
-   power failed. Answer `yes` only if you hold that object's content
-   somewhere other than this tape: its original, or a copy you have read
-   off this tape with `rem get` and keep elsewhere. On a tape an
-   orchestrator wrote, check in the orchestrator that it still holds the
-   object. Any other answer stops the command with nothing written, and
-   the diagnostic names the `--original-held` statement it lacks.
+3. On a terminal the CLI asks about each required original still missing.
+   Look for `a repair would need your statement about it` beside a
+   committed file. Answer `yes` only if you hold that object's content
+   elsewhere, either the original or a copy you read off this tape with
+   `rem get`. If an orchestrator wrote the tape, check that it still holds
+   the object. If statements remain missing, the CLI lists them in preview
+   order and stops before sending confirmation. Both routes can print
+   this error in human output.
+
+   ```text
+   error: inspection only: nothing was written; supply --original-held "a\u{a}b" --original-held "a\\u{a}b" (pass raw ids, without display quoting or escapes)
+   ```
+
+   The saved stretch, question and advice show each available object ID in
+   double quotes, even a UUID. Read from left to right. `\"` means a
+   quote, `\\` one backslash and `\u{hex}` one Unicode scalar. Other
+   printable ASCII characters, including spaces, stay literal. Characters
+   outside U+0020–U+007E use lowercase hexadecimal escapes. In the example
+   above, the first ID contains a line feed. The second contains a
+   backslash followed by the literal text `u{a}`.
 
 For a run without questions, add `--confirm-supersede "SUPERSEDE <LABEL>"`
 and `--restored-state no`, only when those are your answers. Give
 `--original-held <object-id>` once for each object that needs your
-statement, with the id alone, without the word `object`. The command still
-obtains a fresh preview.
+statement. Pass the exact bare ID as one argument per requested object.
+When reading a saved-file line, omit the `object ` prefix, strip the
+surrounding quotes and decode the escapes. The CLI stops immediately if a
+required name lacks that prefix or the ID is empty. It also stops if the
+entire ID is `file ` followed by a number that parses as an unsigned
+64-bit integer. A flag cannot supply a statement in either case. The command
+still obtains a fresh preview.
 
 If that fresh preview offers ordinary discard, the same phrase authorizes that
 discard. The CLI sends the new findings automatically and ignores the repair
@@ -362,11 +378,12 @@ status 1 and gives the diagnostic
 `inspection only: nothing was written; supply --confirm-supersede "SUPERSEDE <LABEL>"`.
 The words `inspection only:` distinguish it from a failure. On a standalone
 drive, `--json` sends the preview to standard error and prints one JSON
-object whose `status` is `inspection_only`. The objects that need a
-statement are the entries of `result.inspection.stretch.files` whose
-`condition` is `statement_needed`; each `name` is `object` followed by the
-id. In a library there is no JSON form: read the ids from the preview's
-`object <id>:` lines whose condition asks for your statement.
+object whose `status` is `inspection_only`. After parsing JSON, select
+entries in `result.inspection.stretch.files` whose `condition` is
+`statement_needed`. For each available ID, remove exactly the leading
+`object ` from `name` and use the rest unchanged. The library has only
+human output. Decode the quoted ID in each `object "<id>":` line that asks
+for a statement.
 
 If the confirmation is refused, follow the refusal. None of these writes to
 the tape.
@@ -494,6 +511,14 @@ differences. An unissued write reports `repair WRITE FILEMARKS not issued`
 without raising the second fence. If Remanence cannot confirm that fence after
 a failure, `TornTailRepairFailed` gives the answer in place of the failure
 category, followed by `Cannot confirm durable repair-failure fence`.
+
+On a standalone drive, the command can report an error after it repairs the
+tape and releases the last repair fence, leaving a `transfer_error` tape
+fence and a separate drive hold. Stop the daemon, check the hardware,
+preserve the data and settle inventory, then
+[list the holds and release each `library:<n>` ID separately with `--ack`](reference-cli.md#rem-tape-quarantine-standalone)
+in the affected state (tape with `--after-settled-inventory` and no
+`--force` or `--device`, drive with `--device` and `--allow-device`).
 
 After an interruption or failure, run `rem tape supersede-tail` again with the
 same tape and drive options. Check the fences and read the fresh preview

@@ -183,9 +183,12 @@ filemarks, and lists only files with data blocks in that interval.
 Parity needs no copy. An object needs a statement unless it has an eligible
 copy elsewhere. Other kinds are uncovered. Only `COPY_ELSEWHERE` supplies
 `copy_tape` (3), a label or UUID, and only a complete latest verification
-can supply `copy_verified_at` (4). Both strings are optional. Clients preserve
-the strings in JSON and mask control characters and Unicode line and paragraph
-separators for human display. The inspection emits `REPAIR`, `COMPLETION` or `WHOLE_END` for `path` (14).
+can supply `copy_verified_at` (4). Both strings are optional. The wire and
+standalone JSON preserve exact catalogue strings in the stretch. The CLI
+quotes available object IDs in the stretch, questions and missing-flag advice.
+It replaces control characters, U+2028 and U+2029 with `?` in fallback names,
+`copy_tape` and `copy_verified_at` on display. The inspection emits `REPAIR`,
+`COMPLETION` or `WHOLE_END` for `path` (14).
 An ordinary whole-end preview leaves `inspection` absent; a bound rerun does not.
 
 While the ended session
