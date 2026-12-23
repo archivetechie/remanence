@@ -32,6 +32,7 @@
 //! non-skippable by construction.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -227,6 +228,99 @@ fn effective_batch_blocks_from_reserved(
     (reserved_bytes / block_size_bytes).clamp(1, requested_batch_blocks.max(1))
 }
 
+/// Drive identities fixed at discovery for one library. Only the diagnostic
+/// bits change, shared by every handle opened for the same daemon lifetime.
+pub struct DriveBaseline {
+    library_serial: String,
+    // Preserve discovery order, but always join observations by address.
+    bays: Vec<(u16, Option<String>, AtomicBool)>,
+}
+
+impl DriveBaseline {
+    /// Capture discovery independently of later inventory publication.
+    pub fn from_library(library: &Library) -> Arc<DriveBaseline> {
+        Arc::new(Self {
+            library_serial: library.serial.clone(),
+            bays: library
+                .drive_bays
+                .iter()
+                .map(|bay| {
+                    (
+                        bay.element_address,
+                        bay.installed.as_ref().map(|drive| drive.serial.clone()),
+                        AtomicBool::new(false),
+                    )
+                })
+                .collect(),
+        })
+    }
+
+    fn observe(&self, status: &remanence_scsi::ElementStatusData) {
+        for (addr, serial, warned) in &self.bays {
+            let Some(serial) = serial else { continue };
+            let Some(element) = status
+                .by_type(remanence_scsi::ElementType::DataTransfer)
+                .find(|element| element.address == *addr)
+            else {
+                continue;
+            };
+            let missing = element.drive_serial.is_none();
+            if !warned.swap(missing, Ordering::Relaxed) && missing {
+                tracing::warn!(
+                    library_serial = %self.library_serial, bay = *addr, baseline_serial = %serial,
+                    "drive serial missing from element status"
+                );
+            }
+        }
+    }
+
+    fn check(&self, found: &Library, addresses: &[u16]) -> Result<(), MoveError> {
+        for &addr in addresses {
+            let Some((_, expected, _)) = self.bays.iter().find(|(bay, ..)| *bay == addr) else {
+                continue;
+            };
+            // Reconciliation has already verified the full address set.
+            let bay = found
+                .drive_bays
+                .iter()
+                .find(|bay| bay.element_address == addr)
+                .expect("reconciled drive bay");
+            let actual = bay.installed.as_ref().map(|drive| drive.serial.as_str());
+            if actual != expected.as_deref() {
+                let describe = |serial: Option<&str>| match serial {
+                    Some(serial) => format!("{serial:?}"),
+                    None => "unresolved".to_owned(),
+                };
+                return Err(MoveError::new(crate::MoveErrorKind::InventoryChanged {
+                    addr,
+                    expected: format!("drive bay serial {}", describe(expected.as_deref())),
+                    found: format!("drive serial {}. Stop the tape service, check the drives, restart it and verify the serial", describe(actual)),
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    // Only after comparing the fresh serial. Preserve the last installed
+    // record, never reconstruct a discarded host binding from discovery.
+    fn retain_missing(&self, prior: &Library, found: &mut Library) {
+        for bay in &mut found.drive_bays {
+            if bay.installed.is_none()
+                && self
+                    .bays
+                    .iter()
+                    .any(|(addr, serial, _)| *addr == bay.element_address && serial.is_some())
+            {
+                bay.installed = prior
+                    .drive_bays
+                    .iter()
+                    .find(|old| old.element_address == bay.element_address)
+                    .and_then(|old| old.installed.clone());
+            }
+        }
+    }
+}
+
 /// The library's medium changer plus its inventory snapshot.
 ///
 /// This handle owns the changer transport and issues changer CDBs
@@ -235,6 +329,7 @@ fn effective_batch_blocks_from_reserved(
 /// dirty-state cell cloned into drive handles opened by the
 /// [`LibraryHandle`] facade.
 pub struct ChangerHandle {
+    baseline: Arc<DriveBaseline>,
     motion_context: crate::motion::MotionContext,
     pending_motion: Vec<crate::motion::PendingMotion>,
     /// Snapshot of the library at the time of `open()`. Re-validated
@@ -267,6 +362,7 @@ pub struct ChangerHandle {
 /// mid-session, the next CDB through this handle will fail (and the
 /// caller should re-discover).
 pub struct LibraryHandle {
+    baseline_fixed: AtomicBool,
     /// Pure-changer core: robot transport, inventory snapshot, audit,
     /// and dirty-state handling.
     changer: ChangerHandle,
@@ -431,9 +527,24 @@ impl ChangerHandle {
         }
     }
 
-    /// Read volume tags and refuse changes to the elements involved in a command.
+    /// Check drive identities, occupancy and volume tags before motion.
     pub fn check_elements(&mut self, addresses: &[u16]) -> Result<(), MoveError> {
-        let result = check_shared_elements(&self.shared, addresses);
+        self.observe_elements(addresses, true, None)
+    }
+
+    fn observe_elements(
+        &mut self,
+        addresses: &[u16],
+        check_identity: bool,
+        unload: Option<AuditOp>,
+    ) -> Result<(), MoveError> {
+        let result = check_shared_elements(
+            &self.shared,
+            &self.baseline,
+            addresses,
+            check_identity,
+            unload,
+        );
         self.adopt_observed_inventory();
         result
     }
@@ -523,8 +634,10 @@ impl ChangerHandle {
         self.refresh_transport_full = new_es
             .by_type(remanence_scsi::ElementType::MediumTransport)
             .any(|element| element.full);
+        self.baseline.observe(&new_es);
         match ops::reconcile(&self.library, new_es) {
-            Ok((new_lib, warnings)) => {
+            Ok((mut new_lib, warnings)) => {
+                self.baseline.retain_missing(&self.library, &mut new_lib);
                 self.library = new_lib;
                 lock_drive_shared(&self.shared).inventory = Some(self.library.clone());
                 self.clear_dirty();
@@ -688,8 +801,10 @@ impl ChangerHandle {
             }
         };
 
+        self.baseline.observe(&new_es);
         match ops::reconcile(&self.library, new_es) {
-            Ok((new_lib, warnings)) => {
+            Ok((mut new_lib, warnings)) => {
+                self.baseline.retain_missing(&self.library, &mut new_lib);
                 let duration = started.elapsed();
                 self.library = new_lib;
                 lock_drive_shared(&self.shared).inventory = Some(self.library.clone());
@@ -802,7 +917,20 @@ impl ChangerHandle {
         admit: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), MoveError> {
         // Snapshot-level preflight.
-        let plan = match ops::plan_move(&self.library, src, dst) {
+        let mut planned = ops::plan_move(&self.library, src, dst);
+        let unresolved = matches!(
+            &planned,
+            Err(MoveError {
+                kind: crate::MoveErrorKind::DriveBayUnresolved { .. },
+                ..
+            })
+        );
+        if unresolved {
+            planned = self
+                .check_elements(&[src, dst])
+                .and_then(|()| ops::plan_move(&self.library, src, dst));
+        }
+        let plan = match planned {
             Ok(p) => p,
             Err(e) => {
                 fire_refused(
@@ -836,18 +964,20 @@ impl ChangerHandle {
             }
         }
 
-        // Read both endpoints with volume tags before any motion. Re-plan
-        // after observation, including identity changes found by reconciliation.
-        if let Err(error) = self.check_elements(&[src, dst]) {
-            fire_refused(
-                &mut lock_drive_shared(&self.shared).audit_hook,
-                &self.library.serial,
-                op,
-                &error,
-            );
-            return Err(error);
-        }
-        let mut plan = ops::plan_move(&self.library, src, dst)?;
+        // The unresolved branch already observed and replanned before policy.
+        let mut plan = if unresolved {
+            plan
+        } else {
+            self.check_elements(&[src, dst]).inspect_err(|error| {
+                fire_refused(
+                    &mut lock_drive_shared(&self.shared).audit_hook,
+                    &self.library.serial,
+                    op,
+                    error,
+                );
+            })?;
+            ops::plan_move(&self.library, src, dst)?
+        };
         // A transient not-ready failure may be waited out and retried; see
         // `changer_ready`. The deadline runs from the first wait. A retry
         // requires both endpoints to match this pre-move observation, whatever
@@ -961,7 +1091,9 @@ impl ChangerHandle {
                     }
                     // Refresh after every failed move, including destination-full and
                     // not-ready sense. No automatic retry uses the old inventory.
-                    let refresh = self.check_elements(&[src, dst]);
+                    // This command already failed. Preserve its evidence and
+                    // the existing occupancy and sense precedence.
+                    let refresh = self.observe_elements(&[src, dst], false, None);
                     if let Some(sense) = e.completion_evidence().decoded.filter(|_| {
                         matches!(
                             &e.kind,
@@ -1262,10 +1394,35 @@ fn abandon_readiness_motion(
 }
 
 impl LibraryHandle {
+    /// Pin discovery from this daemon start on a fresh handle opened from
+    /// a possibly newer inventory. Call once before using the handle.
+    pub fn with_drive_baseline(mut self, baseline: Arc<DriveBaseline>) -> Result<Self, String> {
+        if *self.baseline_fixed.get_mut() {
+            return Err("drive baseline already installed or handle in use".into());
+        }
+        let current = &self.changer.baseline;
+        if baseline.library_serial != current.library_serial {
+            return Err("drive baseline belongs to a different library".into());
+        }
+        let addresses = |snapshot: &DriveBaseline| {
+            snapshot
+                .bays
+                .iter()
+                .map(|(addr, ..)| *addr)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        if addresses(&baseline) != addresses(current) {
+            return Err("drive baseline bay addresses differ from inventory".into());
+        }
+        self.changer.baseline = baseline;
+        *self.baseline_fixed.get_mut() = true;
+        Ok(self)
+    }
+
     /// Observe the complete changer after restart before permitting new motion.
     /// Resolving this scope never dispatches MOVE/LOAD/UNLOAD or an old outcome.
     pub fn reconcile_startup_motion(&mut self) -> Result<(), String> {
-        self.changer.reconcile_unowned_motion().map(|_| ())
+        self.changer_mut().reconcile_unowned_motion().map(|_| ())
     }
 
     /// Record Unknown for readiness LOADs handed off by a dropped drive handle in this bay.
@@ -1274,7 +1431,7 @@ impl LibraryHandle {
         &mut self,
         bay: u16,
     ) -> Result<(), crate::motion::MotionAuthorityError> {
-        let Some(authority) = lock_drive_shared(&self.changer.shared)
+        let Some(authority) = lock_drive_shared(&self.changer().shared)
             .motion_authority
             .clone()
         else {
@@ -1290,18 +1447,18 @@ impl LibraryHandle {
     }
     /// Install shared typed authority on the changer and all opened drive peers.
     pub fn set_motion_authority(&mut self, authority: Arc<dyn crate::motion::MotionAuthority>) {
-        self.changer.set_motion_authority(authority);
+        self.changer_mut().set_motion_authority(authority);
     }
     /// Identify the runtime already installed by this process owner.
     pub fn motion_authority_identity(&self) -> Option<crate::motion::MotionAuthorityIdentity> {
-        lock_drive_shared(&self.changer.shared)
+        lock_drive_shared(&self.changer().shared)
             .motion_authority
             .as_ref()
             .and_then(|a| a.identity())
     }
     /// Whether the process owner has installed typed motion authority.
     pub fn has_motion_authority(&self) -> bool {
-        lock_drive_shared(&self.changer.shared)
+        lock_drive_shared(&self.changer().shared)
             .motion_authority
             .is_some()
     }
@@ -1312,7 +1469,7 @@ impl LibraryHandle {
         context: crate::motion::MotionContext,
         run: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let previous = std::mem::replace(&mut self.changer.motion_context, context);
+        let previous = std::mem::replace(&mut self.changer_mut().motion_context, context);
         let result = run(self);
         self.changer.motion_context = previous;
         result
@@ -1320,11 +1477,13 @@ impl LibraryHandle {
 
     /// Borrow the pure-changer core behind this facade.
     pub fn changer(&self) -> &ChangerHandle {
+        self.baseline_fixed.store(true, Ordering::Relaxed);
         &self.changer
     }
 
     /// Mutably borrow the pure-changer core behind this facade.
     pub fn changer_mut(&mut self) -> &mut ChangerHandle {
+        *self.baseline_fixed.get_mut() = true;
         &mut self.changer
     }
 
@@ -1335,7 +1494,7 @@ impl LibraryHandle {
 
     /// Read-only access to the snapshot the handle was opened against.
     pub fn library(&self) -> &Library {
-        self.changer.library()
+        self.changer().library()
     }
 
     /// Install an audit hook. Replaces any previous hook.
@@ -1343,30 +1502,30 @@ impl LibraryHandle {
     where
         F: FnMut(&AuditEvent<'_>) + Send + 'static,
     {
-        self.changer.set_audit_hook(hook);
+        self.changer_mut().set_audit_hook(hook);
     }
 
     /// True iff the cached snapshot is no longer guaranteed to
     /// reflect the physical library.
     pub fn is_dirty(&self) -> bool {
-        self.changer.is_dirty()
+        self.changer().is_dirty()
     }
 
     /// Why the snapshot is currently dirty, if it is.
     pub fn dirty_cause(&self) -> Option<DirtyCause> {
-        self.changer.dirty_cause()
+        self.changer().dirty_cause()
     }
 
     /// Re-read the library's element state and reconcile the cached
     /// snapshot.
     pub fn refresh(&mut self) -> Result<(), ScsiError> {
-        self.changer.refresh()
+        self.changer_mut().refresh()
     }
 
     /// Initialize element status, then re-read and reconcile the
     /// cached snapshot.
     pub fn rescan(&mut self) -> Result<(), RescanError> {
-        self.changer.rescan()
+        self.changer_mut().rescan()
     }
 
     /// Issue a MOVE MEDIUM CDB to the changer.
@@ -1376,34 +1535,34 @@ impl LibraryHandle {
         dst: u16,
         policy: &dyn AccessPolicy,
     ) -> Result<(), MoveError> {
-        self.changer.move_medium(src, dst, policy)
+        self.changer_mut().move_medium(src, dst, policy)
     }
 
     /// Replace how every changer move of this handle, including the moves of
     /// composed load, unload, export and import, waits out a transient
     /// not-ready changer.
     pub fn set_changer_ready_wait(&mut self, wait: changer_ready::ChangerReadyWait) {
-        self.changer.set_ready_wait(wait);
+        self.changer_mut().set_ready_wait(wait);
     }
 
     /// Move from `slot` to the first available IE port.
     pub fn export(&mut self, slot: u16, policy: &dyn AccessPolicy) -> Result<(), MoveError> {
-        self.changer.export(slot, policy)
+        self.changer_mut().export(slot, policy)
     }
 
     /// Move from the first occupied IE port to `slot`.
     pub fn import(&mut self, slot: u16, policy: &dyn AccessPolicy) -> Result<(), MoveError> {
-        self.changer.import(slot, policy)
+        self.changer_mut().import(slot, policy)
     }
 
     /// Issue PREVENT MEDIUM REMOVAL and return a guard that releases it.
     pub fn lock_removal(&mut self) -> Result<RemovalLockGuard<'_>, ScsiError> {
-        self.changer.lock_removal()
+        self.changer_mut().lock_removal()
     }
 
     /// Issue ALLOW MEDIUM REMOVAL.
     pub fn allow_removal(&mut self) -> Result<(), ScsiError> {
-        self.changer.allow_removal()
+        self.changer_mut().allow_removal()
     }
 
     /// Open a drive handle for the bay at `bay_address`. Runs the
@@ -1454,6 +1613,7 @@ impl LibraryHandle {
         policy: &dyn AccessPolicy,
         tape_io: TapeIoRuntimeConfig,
     ) -> Result<DriveHandle, OpenError> {
+        *self.baseline_fixed.get_mut() = true;
         // -- 1. Library allowlist ------------------------------------
         // Refuse early — before consuming a fixture transport in
         // tests, before any I/O in production. A caller passing a
@@ -1552,6 +1712,7 @@ impl LibraryHandle {
             transport
         };
         Ok(DriveHandle {
+            baseline: Some(self.changer.baseline.clone()),
             motion_context: self.changer.motion_context.clone(),
             pending_motion: self
                 .handed_off_motion
@@ -1667,7 +1828,7 @@ impl LibraryHandle {
     ) -> Result<(), LoadError> {
         let op = AuditOp::Load { slot, bay };
         // Phase 1: changer MOVE
-        self.changer
+        self.changer_mut()
             .move_medium_as_with_admission(slot, bay, policy, op, move_admit)
             .map_err(LoadError::Move)?;
         // MOVE succeeded — snapshot patched (cartridge in bay). If
@@ -1798,6 +1959,7 @@ impl LibraryHandle {
         recover_removal: bool,
         admit: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), UnloadError> {
+        *self.baseline_fixed.get_mut() = true;
         // Resolve destination: explicit override → caller-supplied;
         // otherwise the bay's source_slot. The lookup is *split* so
         // an unknown bay address (caller typo) surfaces distinctly
@@ -1838,10 +2000,14 @@ impl LibraryHandle {
                 }
             }
         };
+        let op = AuditOp::Unload {
+            bay,
+            dst: Some(dst),
+        };
         // Read the bay and the destination before SSC UNLOAD: a cartridge is never
         // unthreaded for a move that its destination would refuse.
         self.changer
-            .check_elements(&[bay, dst])
+            .observe_elements(&[bay, dst], true, Some(op))
             .map_err(UnloadError::Move)?;
         if element_state(self.changer.library(), dst)
             .map_err(UnloadError::Move)?
@@ -1851,10 +2017,6 @@ impl LibraryHandle {
                 crate::MoveErrorKind::DestinationFull { addr: dst },
             )));
         }
-        let op = AuditOp::Unload {
-            bay,
-            dst: Some(dst),
-        };
 
         // Phase 1: drive open + SSC UNLOAD. Scope the DriveHandle so
         // it drops before phase 2 needs &mut self.
@@ -2191,6 +2353,7 @@ impl<'a> Drop for RemovalLockGuard<'a> {
 /// `LibraryHandle::load` operations (which will tag their CDBs with
 /// the composed op's variant once §7.7 lands).
 pub struct DriveHandle {
+    baseline: Option<Arc<DriveBaseline>>,
     motion_context: crate::motion::MotionContext,
     pending_motion: Vec<crate::motion::PendingMotion>,
     /// Persistent endpoint or explicitly permitted ephemeral read-only path.
@@ -2525,6 +2688,7 @@ impl DriveHandle {
             pending_pipeline_audits: Vec::new(),
             validated_fixed_block_size: None,
             mode_reverification_required: None,
+            baseline: None,
             shared: Arc::new(Mutex::new(DriveShared::default())),
         })
     }
@@ -2849,7 +3013,14 @@ impl DriveHandle {
         }
         if !load {
             if let MountEndpoint::Durable(DriveKey::Bay { bay, .. }) = &self.endpoint {
-                check_shared_elements(&self.shared, &[*bay]).map_err(|value| {
+                check_shared_elements(
+                    &self.shared,
+                    self.baseline.as_deref().expect("library drive"),
+                    &[*bay],
+                    true,
+                    Some(op),
+                )
+                .map_err(|value| {
                     crate::DriveOpError::new(crate::DriveOpErrorKind::Inventory(value))
                 })?;
                 if !element_state(
@@ -3012,9 +3183,15 @@ impl DriveHandle {
         let observation = match self.endpoint.durable_key().expect("durable motion") {
             DriveKey::Bay { bay, .. } => {
                 let bay = *bay;
-                check_shared_elements(&self.shared, &[bay])
-                    .map_err(|error| error.to_string())
-                    .map(|()| lock_drive_shared(&self.shared).inventory.clone())
+                check_shared_elements(
+                    &self.shared,
+                    self.baseline.as_deref().expect("library drive"),
+                    &[bay],
+                    true,
+                    None,
+                )
+                .map_err(|error| error.to_string())
+                .map(|()| lock_drive_shared(&self.shared).inventory.clone())
             }
             DriveKey::Standalone { .. } => {
                 let mut ready = self.test_unit_ready();
@@ -3227,7 +3404,7 @@ fn fire_audit(hook: &mut Option<AuditHook>, event: &AuditEvent<'_>) {
 }
 
 /// Fire one [`AuditEvent::Warning`] per `RescanWarning`, in order.
-/// Used by `rescan` and `refresh` to route reconciliation
+/// Used by element checks, `rescan` and `refresh` to route reconciliation
 /// observations to the audit log.
 fn fire_warnings(
     hook: &mut Option<AuditHook>,
@@ -3474,6 +3651,7 @@ impl Library {
             ..DriveShared::default()
         }));
         let changer = ChangerHandle {
+            baseline: DriveBaseline::from_library(self),
             motion_context: Default::default(),
             pending_motion: Vec::new(),
             library: self.clone(),
@@ -3484,6 +3662,7 @@ impl Library {
         };
 
         Ok(LibraryHandle {
+            baseline_fixed: AtomicBool::new(false),
             changer,
             transport_factory: Box::new(transport_for),
             handed_off_motion: std::collections::HashMap::new(),
@@ -3539,10 +3718,13 @@ impl DriveHandle {
     }
 }
 
-/// Compare occupancy and volume tags, retaining the fresh inventory on refusal.
+/// Compare identities before occupancy and tags. Adopt observations even on refusal.
 fn check_shared_elements(
     shared: &Arc<Mutex<DriveShared>>,
+    baseline: &DriveBaseline,
     addresses: &[u16],
+    check_identity: bool,
+    unload: Option<AuditOp>,
 ) -> Result<(), MoveError> {
     if addresses.is_empty() {
         return Ok(());
@@ -3570,7 +3752,8 @@ fn check_shared_elements(
             .dirty
             .mark(DirtyCause::CompletionUnknown)
     })?;
-    let (found, _) = ops::reconcile(&expected, data).map_err(|err| {
+    baseline.observe(&data);
+    let (mut found, warnings) = ops::reconcile(&expected, data).map_err(|err| {
         lock_drive_shared(shared)
             .dirty
             .mark(DirtyCause::CompletionUnknown);
@@ -3580,8 +3763,29 @@ fn check_shared_elements(
             found: err.to_string(),
         })
     })?;
+    let mut refusal = if check_identity {
+        baseline.check(&found, addresses).err()
+    } else {
+        None
+    };
+    baseline.retain_missing(&expected, &mut found);
     lock_drive_shared(shared).inventory = Some(found.clone());
-    let mut refusal = None;
+    if !warnings.is_empty() {
+        fire_warnings(
+            &mut lock_drive_shared(shared).audit_hook,
+            &expected.serial,
+            AuditOp::Rescan,
+            &warnings,
+        );
+    }
+    if let (Some(op), Some(error)) = (unload, &refusal) {
+        fire_refused(
+            &mut lock_drive_shared(shared).audit_hook,
+            &expected.serial,
+            op,
+            error,
+        );
+    }
     for &addr in addresses {
         let old = element_state(&expected, addr)?;
         let new = element_state(&found, addr)?;

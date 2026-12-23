@@ -358,14 +358,14 @@ pub enum MoveErrorKind {
     /// The owner refused new motion immediately before dispatch.
     #[error("motion admission refused: {0}")]
     Admission(String),
-    /// Live element status differs from the inventory used to plan the command.
+    /// Live element status differs from the drive baseline or planned inventory.
     #[error("element 0x{addr:04x} changes: expected {expected}, found {found}; command refused")]
     InventoryChanged {
         /// Element address.
         addr: u16,
-        /// Previously observed occupancy and barcode.
+        /// Drive identity at open, prior occupancy and barcode, or expected layout.
         expected: String,
-        /// Fresh occupancy and barcode.
+        /// Observed drive identity and operator action, occupancy and barcode, or layout detail.
         found: String,
     },
     /// The given element address isn't part of this library's snapshot.
@@ -655,12 +655,9 @@ pub enum RescanError {
     SnapshotMismatch(String),
 }
 
-/// Non-fatal observations produced by reconciliation. Both
-/// `LibraryHandle::rescan` and `LibraryHandle::refresh` route these
-/// through the audit hook as [`AuditEvent::Warning`] events. They do **not** flow back
-/// through the return value of either entry point — the operator-
-/// facing surface for both is plain `Result<…>`, and per-bay change
-/// detail lives in the audit log.
+/// Observations from reconciliation during element checks, refresh and rescan.
+/// These reach the audit hook as [`AuditEvent::Warning`] events even when
+/// a missing identity is retained or a separate baseline check refuses motion.
 ///
 /// The bay-level variants ([`Self::DriveReplaced`],
 /// [`Self::DriveAppeared`], [`Self::DriveVanished`]) come out of
@@ -728,17 +725,17 @@ pub enum RescanWarning {
 ///   Carries the [`AuditOutcome`].
 /// - [`AuditEvent::Refused`] — preflight refused at the *public op*
 ///   level. **No CDB issued** after it. Usually a single event for the
-///   whole public op, with no `Started` / `Finished`. The exception is a
-///   MOVE MEDIUM that waited out a not-ready changer: each issued attempt
+///   whole public op, with no `Started` / `Finished`. Read-only checks may
+///   first emit reconciliation warnings, including on drive mismatch. A
+///   MOVE MEDIUM may have waited out a not-ready changer. Each issued attempt
 ///   has its `Started` / `Finished(sense)` pair, and a refusal after the
 ///   wait (changed inventory, or [`crate::MoveErrorKind::NotReady`]) closes the op
 ///   with `Refused` and no further CDB, for example `Started`,
 ///   `Finished(02/3B/12)`, `Refused`.
-/// - [`AuditEvent::Warning`] — a non-fatal observation produced by
+/// - [`AuditEvent::Warning`] — an observation produced by
 ///   reconciliation (drive replaced, appeared, vanished — see
 ///   [`RescanWarning`]). Fires between `Started` and `Finished` for
-///   `rescan()`, and standalone for `refresh()` (which doesn't fire
-///   `Started` / `Finished` itself — it's read-only).
+///   `rescan()`, and independently for `refresh()` and element checks.
 ///
 /// **Composed operations emit multiple Started/Finished pairs**, one
 /// per CDB they issue, every event carrying the same
@@ -808,13 +805,13 @@ pub enum AuditEvent<'a> {
     /// Reconciliation observed a per-bay change (drive replaced,
     /// appeared, or vanished) against the prior snapshot. Fires
     /// between `Started` and `Finished` for `rescan()`, and
-    /// standalone for `refresh()`. One event per warning — operators
+    /// independently for `refresh()` and element checks. One event per warning — operators
     /// can filter the log for `Warning { warning: DriveReplaced .. }`.
     Warning {
         /// Durable library or standalone drive subject.
         subject: AuditSubject<'a>,
         /// What operation produced this warning. For `rescan()` this
-        /// is `AuditOp::Rescan`; for `refresh()` we surface it as
+        /// is `AuditOp::Rescan`; for `refresh()` and element checks we surface it as
         /// `Rescan` too, since the operator-visible effect (a drive
         /// reconciliation event on a library) is the same.
         operation: AuditOp,

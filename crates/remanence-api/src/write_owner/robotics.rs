@@ -92,14 +92,7 @@ pub(crate) fn handle_robotics(
         library_serial,
         action,
         handle,
-        |lib, _policy| {
-            let mut open = cfg
-                .library()
-                .opener
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            open(lib, &cfg.policy)
-        },
+        |lib, _policy| cfg.library().opener.open(lib, &cfg.policy),
     )
 }
 
@@ -184,7 +177,18 @@ fn handle_robotics_with_opener(
             phase: "admission",
         };
     }
-    let mut library = match open(lib, &cfg.policy) {
+    // Keep the live snapshot for planning, but never let publication
+    // authorize a replacement drive for the next operation.
+    let Some(discovered) = cfg.report.library(library_serial) else {
+        return RoboticsOutcome::Failed {
+            message: format!("library {library_serial} not found in startup discovery report"),
+            phase: "open",
+        };
+    };
+    let mut library = match open(lib, &cfg.policy)
+        .map_err(|err| err.to_string())
+        .and_then(|handle| cfg.library().opener.attach(handle, discovered))
+    {
         Ok(handle) => handle,
         Err(err) => {
             return RoboticsOutcome::Failed {

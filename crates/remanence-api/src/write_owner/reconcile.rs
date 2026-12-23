@@ -66,7 +66,11 @@ pub(crate) fn handle_reconcile(
             return;
         }
     };
-    let mut library = match lib.open(&cfg.policy) {
+    let mut library = match lib
+        .open(&cfg.policy)
+        .map_err(|err| err.to_string())
+        .and_then(|handle| cfg.library().opener.attach(handle, lib))
+    {
         Ok(handle) => handle,
         Err(err) => {
             fail_operation(

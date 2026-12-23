@@ -9438,4 +9438,583 @@ mod recovery_confirmation_tests {
     fn m9_startup_pending_unload() {
         assert_startup_unthreaded(true);
     }
+    mod swap {
+        use super::*;
+        use crate::{MoveErrorKind, RescanWarning};
+        const BAY: u16 = 0x100;
+        const SLOT: u16 = 0x400;
+        fn policy() -> StaticAllowlist {
+            StaticAllowlist::new(["SWAP"])
+        }
+        fn initial() -> Library {
+            open_drive_test_lib("SWAP")
+        }
+        fn replaced(lib: &Library) -> Library {
+            let mut other = lib.clone();
+            other.drive_bays[0].installed.as_mut().unwrap().serial = "DRV_B".into();
+            other
+        }
+
+        // A live changer independent of the handle's cache. Advance scripted
+        // changes only between complete reads, never between header and payload.
+        struct World {
+            inquiry: FixtureTransport,
+            physical: Arc<Mutex<Library>>,
+            next: VecDeque<Library>,
+            failure: Option<Vec<u8>>,
+        }
+        impl SgTransport for World {
+            fn execute_in(
+                &mut self,
+                cdb: &[u8],
+                buf: &mut [u8],
+            ) -> Result<TransferOutcome, ScsiError> {
+                if cdb[0] != 0xb8 {
+                    return self.inquiry.execute_in(cdb, buf);
+                }
+                let mut lib = self.physical.lock().unwrap();
+                let bytes = inventory_bytes(&lib);
+                let n = buf.len().min(bytes.len());
+                buf[..n].copy_from_slice(&bytes[..n]);
+                if n == bytes.len() {
+                    if let Some(next) = self.next.pop_front() {
+                        *lib = next;
+                    }
+                }
+                Ok(TransferOutcome::clean(n as u32))
+            }
+            fn execute_none(&mut self, cdb: &[u8]) -> Result<(), ScsiError> {
+                if cdb[0] == 0xa5 {
+                    if let Some(sense) = self.failure.take() {
+                        return Err(ScsiError::CheckCondition {
+                            sense,
+                            bytes_transferred: 0,
+                        });
+                    }
+                    ops::apply_move(
+                        &mut self.physical.lock().unwrap(),
+                        u16::from_be_bytes([cdb[4], cdb[5]]),
+                        u16::from_be_bytes([cdb[6], cdb[7]]),
+                    )
+                    .unwrap();
+                }
+                Ok(())
+            }
+            fn execute_out(&mut self, _: &[u8], _: &[u8]) -> Result<TransferOutcome, ScsiError> {
+                panic!("unexpected data-out")
+            }
+        }
+        fn fixture(
+            lib: &Library,
+            live: Library,
+            next: Vec<Library>,
+            failure: Option<Vec<u8>>,
+        ) -> (LibraryHandle, Arc<Mutex<Library>>, RecordingLog) {
+            let physical = Arc::new(Mutex::new(live));
+            let mut world = Some(World {
+                inquiry: FixtureTransport::new()
+                    .with_responses([changer_inquiry_response(), vpd80_response("SWAP")]),
+                physical: physical.clone(),
+                next: next.into(),
+                failure,
+            });
+            let log = RecordingLog::new();
+            let record = log.clone();
+            let handle = lib
+                .open_with(&policy(), move |_| {
+                    if let Some(changer) = world.take() {
+                        return Ok(
+                            Box::new(RecordingTransport::with_log(changer, record.clone()))
+                                as Box<dyn SgTransport>,
+                        );
+                    }
+                    Ok(Box::new(RecordingTransport::with_log(
+                        FixtureTransport::new()
+                            .with_responses([lto9_inquiry(), vpd80_response("DRV_A")]),
+                        record.clone(),
+                    )))
+                })
+                .unwrap();
+            (handle, physical, log)
+        }
+        fn count(log: &RecordingLog, opcode: u8) -> usize {
+            log.borrow().iter().filter(|c| c[0] == opcode).count()
+        }
+        fn refused(error: MoveError) {
+            assert_eq!(error.outcome().retry, crate::outcome::RetryCause::Operator);
+            assert!(
+                matches!(
+                    error.kind,
+                    MoveErrorKind::InventoryChanged { addr: BAY, .. }
+                ),
+                "{error:?}"
+            );
+            assert_eq!(
+                error.completion_evidence().dispatch,
+                crate::outcome::Dispatch::NotIssued
+            );
+            assert_eq!(
+                error.to_string(),
+                r#"element 0x0100 changes: expected drive bay serial "DRV_A", found drive serial "DRV_B". Stop the tape service, check the drives, restart it and verify the serial; command refused"#
+            );
+        }
+        fn exchanged(src: u16, dst: u16) {
+            let mut lib = initial();
+            if src == BAY {
+                ops::apply_move(&mut lib, SLOT, BAY).unwrap();
+            }
+            let b = replaced(&lib);
+            let (mut h, physical, log) = fixture(&lib, b.clone(), vec![], None);
+            let (hook, events) = capture_audit();
+            h.set_audit_hook(hook);
+            let mut admissions = 0;
+            let result =
+                h.changer_mut()
+                    .move_medium_with_admission(src, dst, &policy(), &mut || {
+                        admissions += 1;
+                        Ok(())
+                    });
+            assert_eq!(count(&log, 0xa5), 0, "MOVE sent to exchanged drive");
+            refused(result.unwrap_err());
+            assert_eq!(admissions, 0);
+            assert_eq!(count(&log, 0xb8), 2);
+            assert_eq!(physical.lock().unwrap().drive_bays, b.drive_bays);
+            assert_eq!(physical.lock().unwrap().slots, b.slots);
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![
+                    CapturedEvent::Warning {
+                        op: AuditOp::Rescan,
+                        warning: RescanWarning::DriveReplaced {
+                            addr: BAY,
+                            old_serial: "DRV_A".into(),
+                            new_serial: "DRV_B".into()
+                        }
+                    },
+                    CapturedEvent::Refused {
+                        op: AuditOp::Move { src, dst },
+                        reason: "InventoryChanged"
+                    }
+                ]
+            );
+            let found = h.library().drive_bays[0].installed.as_ref().unwrap();
+            assert_eq!(found.serial, "DRV_B");
+            assert!(found.sg_path.is_none());
+            let authority = Arc::new(Authority::default());
+            h.set_motion_authority(authority.clone());
+            refused(h.move_medium(src, dst, &policy()).unwrap_err());
+            assert!(authority.0.lock().unwrap().pending.is_none());
+            assert_eq!(count(&log, 0xa5), 0);
+            assert_eq!(events.lock().unwrap().len(), 3);
+        }
+        #[test]
+        fn swap_r1_empty_destination() {
+            exchanged(SLOT, BAY)
+        }
+        #[test]
+        fn swap_r1_seated_source() {
+            exchanged(BAY, SLOT)
+        }
+
+        #[test]
+        fn swap_r1_baseline_installation() {
+            let a = initial();
+            let fresh = || fixture(&a, a.clone(), vec![], None).0;
+            let baseline = DriveBaseline::from_library(&a);
+            let pinned = fresh().with_drive_baseline(baseline.clone()).unwrap();
+            assert!(pinned.with_drive_baseline(baseline.clone()).is_err());
+            let mut observed = fresh();
+            observed.refresh().unwrap();
+            assert!(observed.with_drive_baseline(baseline.clone()).is_err());
+            let exposed = fresh();
+            let _ = exposed.library();
+            assert!(exposed.with_drive_baseline(baseline.clone()).is_err());
+            let mut used = fresh();
+            drop(used.open_drive(BAY, &policy()).unwrap());
+            assert!(used.with_drive_baseline(baseline).is_err());
+            let mut different = a.clone();
+            different.serial.push('2');
+            assert!(fresh()
+                .with_drive_baseline(DriveBaseline::from_library(&different))
+                .is_err());
+            different = a.clone();
+            different.drive_bays[0].element_address += 1;
+            assert!(fresh()
+                .with_drive_baseline(DriveBaseline::from_library(&different))
+                .is_err());
+        }
+
+        #[test]
+        fn swap_r1_adoption_does_not_authorize_replacement() {
+            let a = initial();
+            let (mut h, physical, log) = fixture(&a, replaced(&a), vec![], None);
+            h.changer_mut().check_elements(&[SLOT]).unwrap();
+            assert_eq!(
+                h.library().drive_bays[0].installed.as_ref().unwrap().serial,
+                "DRV_B"
+            );
+            refused(h.move_medium(SLOT, BAY, &policy()).unwrap_err());
+            h.refresh().unwrap();
+            refused(h.move_medium(SLOT, BAY, &policy()).unwrap_err());
+            h.rescan().unwrap();
+            refused(h.move_medium(SLOT, BAY, &policy()).unwrap_err());
+            assert_eq!(count(&log, 0xa5), 0);
+            *physical.lock().unwrap() = a;
+            h.move_medium(SLOT, BAY, &policy()).unwrap();
+            assert_eq!(count(&log, 0xa5), 1);
+            assert!(h.library().drive_bays[0]
+                .installed
+                .as_ref()
+                .unwrap()
+                .sg_path
+                .is_none());
+        }
+
+        #[test]
+        fn swap_r1_address_order_and_endpoint_precedence() {
+            let mut a = initial();
+            let mut other = a.drive_bays[0].clone();
+            other.element_address += 1;
+            other.installed.as_mut().unwrap().serial = "OTHER".into();
+            a.drive_bays.push(other);
+            a.layout.drive_count += 1;
+            let mut live = a.clone();
+            live.drive_bays[1].installed.as_mut().unwrap().serial = "NEW".into();
+            live.drive_bays.reverse();
+            let (mut h, physical, log) = fixture(&a, live, vec![], None);
+            h.move_medium(SLOT, BAY, &policy()).unwrap();
+            assert_eq!(count(&log, 0xb8), 2);
+            {
+                let mut live = physical.lock().unwrap();
+                live.drive_bays[1].installed.as_mut().unwrap().serial = "DRV_B".into();
+                live.drive_bays[1].loaded_tape = Some("NEW_TAG".into());
+            }
+            refused(h.move_medium(BAY, BAY + 1, &policy()).unwrap_err());
+            assert_eq!(count(&log, 0xa5), 1);
+        }
+
+        #[test]
+        fn swap_r1_unresolved_and_appearance() {
+            let a = initial();
+            let mut unknown = a.clone();
+            unknown.drive_bays[0].installed = None;
+            let (mut h, physical, log) = fixture(&unknown, unknown.clone(), vec![], None);
+            let (hook, events) = capture_audit();
+            h.set_audit_hook(hook);
+            assert!(matches!(
+                h.move_medium(SLOT, BAY, &policy()).unwrap_err().kind,
+                MoveErrorKind::DriveBayUnresolved { addr: BAY }
+            ));
+            *physical.lock().unwrap() = replaced(&a);
+            for _ in 0..2 {
+                let err = h.move_medium(SLOT, BAY, &policy()).unwrap_err();
+                assert!(matches!(
+                    err.kind,
+                    MoveErrorKind::InventoryChanged { addr: BAY, .. }
+                ));
+                assert!(err.to_string().contains(
+                    "expected drive bay serial unresolved, found drive serial \"DRV_B\""
+                ));
+            }
+            assert!(matches!(
+                &events.lock().unwrap()[1],
+                CapturedEvent::Warning {
+                    op: AuditOp::Rescan,
+                    warning: RescanWarning::DriveAppeared { addr: BAY, serial }
+                } if serial == "DRV_B"
+            ));
+            assert_eq!(count(&log, 0xa5), 0);
+            assert_eq!(count(&log, 0xb8), 6);
+
+            let (h, _, log) = fixture(&unknown, a.clone(), vec![], None);
+            let mut h = h
+                .with_drive_baseline(DriveBaseline::from_library(&a))
+                .unwrap();
+            h.move_medium(SLOT, BAY, &policy()).unwrap();
+            assert_eq!(count(&log, 0xb8), 2);
+            assert_eq!(count(&log, 0xa5), 1);
+        }
+
+        #[test]
+        fn swap_r1_missing_serial_holds_binding_and_merges_occupancy() {
+            let a = initial();
+            let mut missing = a.clone();
+            ops::apply_move(&mut missing, SLOT, BAY).unwrap();
+            missing.drive_bays[0].installed = None;
+            let (mut h, physical, log) = fixture(&a, missing, vec![], None);
+            let (hook, events) = capture_audit();
+            h.set_audit_hook(hook);
+            let err = h.move_medium(SLOT, BAY, &policy()).unwrap_err();
+            assert!(err.to_string().contains("found drive serial unresolved"));
+            assert_eq!(count(&log, 0xa5), 0);
+            let held = |h: &LibraryHandle, loaded: bool| {
+                let check = |lib: &Library| {
+                    let bay = &lib.drive_bays[0];
+                    assert_eq!(bay.installed, a.drive_bays[0].installed);
+                    assert_eq!(bay.loaded, loaded);
+                    assert_eq!(bay.loaded_tape.as_deref(), loaded.then_some("TAPE_A"));
+                    assert_eq!(bay.source_slot, loaded.then_some(SLOT));
+                    assert_eq!(lib.slots[0].full, !loaded);
+                };
+                check(h.library());
+                check(
+                    lock_drive_shared(&h.changer.shared)
+                        .inventory
+                        .as_ref()
+                        .unwrap(),
+                );
+            };
+            held(&h, true);
+            let mut empty = a.clone();
+            empty.drive_bays[0].installed = None;
+            *physical.lock().unwrap() = empty;
+            h.refresh().unwrap();
+            held(&h, false);
+            h.rescan().unwrap();
+            held(&h, false);
+            let vanished = CapturedEvent::Warning {
+                op: AuditOp::Rescan,
+                warning: RescanWarning::DriveVanished {
+                    addr: BAY,
+                    old_serial: "DRV_A".into(),
+                },
+            };
+            assert_eq!(
+                events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| **e == vanished)
+                    .count(),
+                3
+            );
+            *physical.lock().unwrap() = a.clone();
+            h.move_medium(SLOT, BAY, &policy()).unwrap();
+            held(&h, true);
+        }
+
+        struct Warnings(Arc<Mutex<usize>>);
+        impl tracing::Subscriber for Warnings {
+            fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+                *m.level() == tracing::Level::WARN
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let fields = event.metadata().fields();
+                if fields.field("baseline_serial").is_some() {
+                    assert!(
+                        fields.field("library_serial").is_some() && fields.field("bay").is_some()
+                    );
+                    *self.0.lock().unwrap() += 1;
+                }
+            }
+        }
+
+        #[test]
+        fn swap_r1_missing_trace_transitions() {
+            let a = initial();
+            let mut missing = a.clone();
+            missing.drive_bays[0].installed = None;
+            let warnings = Arc::new(Mutex::new(0));
+            let _guard = tracing::subscriber::set_default(Warnings(warnings.clone()));
+            let (mut h, physical, log) = fixture(&a, missing.clone(), vec![], None);
+            assert!(h.move_medium(SLOT, BAY, &policy()).is_err());
+            assert_eq!(*warnings.lock().unwrap(), 1);
+            h.refresh().unwrap();
+            assert_eq!(*warnings.lock().unwrap(), 1);
+            *physical.lock().unwrap() = replaced(&a);
+            h.rescan().unwrap();
+            assert_eq!(*warnings.lock().unwrap(), 1);
+            *physical.lock().unwrap() = missing;
+            h.changer_mut().check_elements(&[SLOT]).unwrap();
+            assert_eq!(*warnings.lock().unwrap(), 2);
+            assert_eq!(count(&log, 0xa5), 0);
+            assert_eq!(
+                h.library().drive_bays[0].installed.as_ref().unwrap().serial,
+                "DRV_B"
+            );
+        }
+
+        #[test]
+        fn swap_r1_one_missing_then_good_and_poll_only() {
+            let a = initial();
+            let mut missing = a.clone();
+            missing.drive_bays[0].installed = None;
+            let (mut h, _, log) = fixture(&a, missing.clone(), vec![a.clone()], None);
+            let error = h.move_medium(SLOT, BAY, &policy()).unwrap_err();
+            assert!(matches!(
+                error.kind,
+                MoveErrorKind::InventoryChanged { addr: BAY, .. }
+            ));
+            assert_eq!(count(&log, 0xa5), 0);
+            h.move_medium(SLOT, BAY, &policy()).unwrap();
+            assert_eq!(count(&log, 0xa5), 1);
+
+            let warnings = Arc::new(Mutex::new(0));
+            let _guard = tracing::subscriber::set_default(Warnings(warnings.clone()));
+            let (mut h, _, log) = fixture(
+                &a,
+                a.clone(),
+                vec![missing, a.clone()],
+                Some(readiness_fixed_sense(2, 4, 1)),
+            );
+            h.set_changer_ready_wait(
+                changer_ready::ChangerReadyWait::bounded(Duration::from_secs(3))
+                    .with_poll_interval(Duration::from_millis(100)),
+            );
+            h.move_medium(SLOT, BAY, &policy()).unwrap();
+            assert_eq!(*warnings.lock().unwrap(), 1);
+            assert_eq!(count(&log, 0xa5), 2);
+            assert_eq!(
+                h.library().drive_bays[0].installed,
+                a.drive_bays[0].installed
+            );
+        }
+
+        #[test]
+        fn swap_r1_pre_unload_refuses_before_unthreading() {
+            let mut a = initial();
+            ops::apply_move(&mut a, SLOT, BAY).unwrap();
+            for step in 0..3 {
+                let (live, next) = if step == 2 {
+                    (a.clone(), vec![replaced(&a)])
+                } else {
+                    (replaced(&a), vec![])
+                };
+                let (mut h, _, log) = fixture(&a, live, next, None);
+                let (hook, events) = capture_audit();
+                h.set_audit_hook(hook);
+                let inventory = |err: DriveOpError| match err.kind {
+                    crate::DriveOpErrorKind::Inventory(e) => e,
+                    other => panic!("{other:?}"),
+                };
+                let e = if step == 0 {
+                    inventory(h.open_drive(BAY, &policy()).unwrap().unload().unwrap_err())
+                } else {
+                    match h.unload(BAY, Some(SLOT), &policy()).unwrap_err() {
+                        UnloadError::Move(e) if step == 1 => e,
+                        UnloadError::DriveUnload(e) if step == 2 => inventory(e),
+                        e => panic!("{e:?}"),
+                    }
+                };
+                refused(e);
+                assert_eq!(count(&log, 0x1b), 0);
+                assert_eq!(count(&log, 0xa5), 0);
+                assert!(matches!(
+                    &events.lock().unwrap()[..],
+                    [
+                        CapturedEvent::Warning { .. },
+                        CapturedEvent::Refused {
+                            reason: "InventoryChanged",
+                            ..
+                        }
+                    ]
+                ));
+            }
+        }
+
+        #[test]
+        fn swap_r1_issued_drive_confirmation_is_unconfirmed() {
+            let mut a = initial();
+            ops::apply_move(&mut a, SLOT, BAY).unwrap();
+            for load in [true, false] {
+                let (live, next) = if load {
+                    (replaced(&a), vec![])
+                } else {
+                    (a.clone(), vec![replaced(&a)])
+                };
+                let (mut h, _, log) = fixture(&a, live, next, None);
+                let authority = Arc::new(Authority::default());
+                h.set_motion_authority(authority.clone());
+                let (hook, events) = capture_audit();
+                h.set_audit_hook(hook);
+                let mut d = h.open_drive(BAY, &policy()).unwrap();
+                let result = if load { d.load() } else { d.unload() };
+                assert!(matches!(
+                    result.unwrap_err().kind,
+                    crate::DriveOpErrorKind::MotionAuthority(MotionAuthorityError {
+                        kind: MotionAuthorityFailure::EvidenceFailure,
+                        ..
+                    })
+                ));
+                assert_eq!(authority.0.lock().unwrap().unconfirmed, 1);
+                assert_eq!(count(&log, 0x1b), 1);
+                assert_eq!(count(&log, 0xb8), if load { 2 } else { 4 });
+                assert!(!events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| matches!(e, CapturedEvent::Refused { .. })));
+            }
+        }
+
+        #[test]
+        fn swap_r1_wait_rechecks_fresh_serial() {
+            let a = initial();
+            for restored in [false, true] {
+                let last = if restored { a.clone() } else { replaced(&a) };
+                let (mut h, _, log) = fixture(
+                    &a,
+                    a.clone(),
+                    vec![replaced(&a), last],
+                    Some(readiness_fixed_sense(2, 4, 1)),
+                );
+                h.set_changer_ready_wait(
+                    changer_ready::ChangerReadyWait::bounded(Duration::from_secs(3))
+                        .with_poll_interval(Duration::from_millis(100)),
+                );
+                let result = h.move_medium(SLOT, BAY, &policy());
+                if restored {
+                    result.unwrap();
+                } else {
+                    refused(result.unwrap_err());
+                }
+                assert_eq!(count(&log, 0xb8), 6);
+                assert_eq!(count(&log, 0xa5), if restored { 2 } else { 1 });
+            }
+        }
+
+        #[test]
+        fn swap_r1_issued_move_keeps_evidence() {
+            let a = initial();
+            for ascq in [0x0d, 0x0e, 0x11] {
+                let (mut h, _, log) = fixture(
+                    &a,
+                    a.clone(),
+                    vec![replaced(&a)],
+                    Some(readiness_fixed_sense(5, 0x3b, ascq)),
+                );
+                let (hook, events) = capture_audit();
+                h.set_audit_hook(hook);
+                let e = h.move_medium(SLOT, BAY, &policy()).unwrap_err();
+                assert_eq!(e.completion_evidence().opcode, Some(0xa5));
+                assert_eq!(e.completion_evidence().decoded.unwrap().ascq, ascq);
+                assert!(matches!(
+                    (ascq, e.kind),
+                    (0x0d, MoveErrorKind::DestinationFull { .. })
+                        | (0x0e, MoveErrorKind::SourceEmpty { .. })
+                        | (0x11, MoveErrorKind::ScsiError(_))
+                ));
+                assert_eq!(count(&log, 0xa5), 1);
+                assert_eq!(count(&log, 0xb8), 4);
+                assert!(matches!(
+                    &events.lock().unwrap()[..],
+                    [
+                        CapturedEvent::Started { .. },
+                        CapturedEvent::FinishedScsiError { .. },
+                        CapturedEvent::Warning {
+                            warning: RescanWarning::DriveReplaced { .. },
+                            ..
+                        }
+                    ]
+                ));
+            }
+        }
+    }
 }

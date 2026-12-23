@@ -522,10 +522,9 @@ impl ApiState {
                     "configured library {library_serial} not found in discovery report"
                 ))
             })?;
-            let mut library = open.lock().unwrap_or_else(|e| e.into_inner())(discovered, &policy)
-                .map_err(|err| {
-                Status::internal(format!("open library {library_serial}: {err}"))
-            })?;
+            let (opener, mut library) = open
+                .open_startup(discovered, &policy)
+                .map_err(|err| Status::internal(format!("open library {library_serial}: {err}")))?;
             library.set_changer_ready_wait(changer_ready_wait.clone());
             if let Some(runtime) = index.library_runtime() {
                 library.set_motion_authority(Arc::new(runtime));
@@ -574,7 +573,7 @@ impl ApiState {
                     );
                 }
             }
-            opened_libraries.push((library_serial.to_string(), library, opened_drives));
+            opened_libraries.push((library_serial.to_string(), opener, library, opened_drives));
         }
         replay_checkpoint_journal_projections_with_audit(
             &mut index,
@@ -585,7 +584,7 @@ impl ApiState {
         let reservations = Arc::new(
             opened_libraries
                 .iter()
-                .flat_map(|(library_serial, _, drives)| {
+                .flat_map(|(library_serial, _, _, drives)| {
                     drives.iter().map(|(bay, _)| {
                         (
                             crate::drive_pool::DriveKey::new(library_serial.clone(), *bay),
@@ -632,13 +631,13 @@ impl ApiState {
         };
         let mut drive_txs = HashMap::new();
         let mut changer_txs = HashMap::new();
-        for (library_serial, library, opened_drives) in opened_libraries {
+        for (library_serial, opener, library, opened_drives) in opened_libraries {
             let mut actor_cfg = base_cfg.clone();
             actor_cfg.placement = crate::write_owner::ActorPlacement::Library(
                 crate::write_owner::LibraryActorContext {
                     serial: library_serial.clone(),
                     snapshot: library_snapshot.clone(),
-                    opener: open.clone(),
+                    opener,
                 },
             );
             for (bay_addr, drive) in opened_drives {

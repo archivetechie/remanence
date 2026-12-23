@@ -628,6 +628,7 @@ impl ChangerHandle {
             Ok(status) => status,
             Err(error) => return poll_failure("READ ELEMENT STATUS", &error),
         };
+        self.baseline.observe(&status);
         for address in [src, dst] {
             if let Err(probe) = element_probe(&status, address) {
                 return probe;
