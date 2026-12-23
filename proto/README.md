@@ -139,16 +139,31 @@ returns the required value in `SupersedeTailResponse.tape_log_sequence = 4`
 without requiring confirmation. A later ordinary discard request requires
 confirmation and that sequence; a stale value refuses with `TailPreviewStale`
 if earlier checks permit it to reach the sequence check.
-`SupersedeTailResponse.inspection = 5` (`TornTailInspection`) is present only for
-an inspection result: `found` and `required_confirmation` are empty, `completed`
-is false, and `tape_log_sequence` is the inspected log's sequence. Once earlier
-checks pass, a confirmation request probes the tail again before the ordinary
-sequence check; if it finds an eligible torn tail, the server refuses with
-`SupersedeInspectionOnly: torn-tail inspection cannot confirm a discard`
-instead of returning an inspection, whether the initial response was an ordinary
-preview or an inspection that the client ignored. The CLIs print inspection
-lines only for an initial inspection response. An ordinary preview followed
-by that server refusal exits 1 without those lines.
+`SupersedeTailRequest.repair = 6` carries `SupersedeRepairConfirmation` on
+both library and standalone actors. It echoes `preview_reference`
+(`SupersedeNativeReference`): sequence, record digest and `SupersedePreviewBinding`
+with session ID and cursor partition/LBA. It also carries `RestoredStateAnswer`,
+requested `originals_held`, `SupersedePath` and shape. Confirmation still requires
+the exact phrase, observed tape-log sequence and matching findings. Missing or
+malformed native reference fields and changed dependencies refuse with
+`TailPreviewStale`; a changed path refuses with `TailPreviewPathChanged`.
+The CLI stops an incomplete reference locally before sending confirmation.
+Restored state refuses repair; statements must cover exactly the requested IDs.
+
+`SupersedeTailResponse.inspection = 5` (`TornTailInspection`) includes path (14),
+`SupersedeNativeReference native_reference` (15) and optional `rerun` (16).
+Bound previews have empty `found`, a required phrase and `completed=false`.
+REPAIR and COMPLETION success return `completed=true` with inspection.
+COMPLETION repeats proof and finishes records without rewriting. A bound
+WHOLE_END rerun preview also includes inspection; its confirmation needs only
+the phrase and binding and repeats admission without writing. Its successful
+superseded reply omits inspection, as do ordinary previews and superseded
+replies. Pathless inspection has no repair binding or confirmation phrase.
+
+An eligible torn-tail confirmation with no repair payload refuses with
+`SupersedeInspectionOnly: torn-tail inspection cannot confirm a repair without its binding`.
+A pathless discard refusal remains distinct: confirmation cannot authorize
+repair of an ineligible inspection. Both actors preserve these response shapes.
 
 At site `inspection`, `file_start_lba` and `failing_lba` both identify the single
 boundary READ. A whole block gives `blocks_read = 1`, a partial or empty read
@@ -162,8 +177,8 @@ copy elsewhere. Other kinds are uncovered. Only `COPY_ELSEWHERE` supplies
 `copy_tape` (3), a label or UUID, and only a complete latest verification
 can supply `copy_verified_at` (4). Both strings are optional. Clients preserve
 the strings in JSON and mask control characters and Unicode line and paragraph
-separators for human display. The inspection emits `REPAIR` for `path` (14).
-A whole-end preview leaves `inspection` absent.
+separators for human display. The inspection emits `REPAIR`, `COMPLETION` or `WHOLE_END` for `path` (14).
+An ordinary whole-end preview leaves `inspection` absent; a bound rerun does not.
 
 While the ended session
 remains cached, `GetWriteSession` returns its checkpointed receipts. The daemon

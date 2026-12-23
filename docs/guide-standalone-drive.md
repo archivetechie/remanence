@@ -435,8 +435,13 @@ tape admission and tail checks. Live drive status lists only sessions open now,
 so it does not show the crash-left session.
 
 A write, finalize or tail replacement on a standalone drive that ends in a
-write fence also holds the drive, including when the tape fence itself cannot
-be recorded and when a read during the write contradicts what was recorded.
+write fence also holds the drive, except for the tape-only append-admission
+repair fences (`repair` and `repair-failure`) of cause
+`append_admission_refused`. An active repair handles its own failure rather
+than using abandoned-write settlement to hold the drive. A separate
+session-suffix contradiction or ambiguous publication can still hold it.
+Outside that exception, the hold also applies when the tape fence cannot be
+recorded and when a read during the write contradicts what was recorded.
 The hold refuses `put`,
 `tape finalize`, `tape supersede-tail`, `tape init`, `tape adopt`,
 `tape assign-pool`, `tape rebind` and `tape set-generation` in that drive,
