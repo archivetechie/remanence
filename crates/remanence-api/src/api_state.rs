@@ -13,7 +13,10 @@ use ciborium::value::Value as CborValue;
 use remanence_format_driver::ForeignFormatRegistry;
 #[cfg(test)]
 use remanence_state::AuditEvent;
-use remanence_state::{AuditActor, CalibrationControlStore, RemConfig, TapePoolConfig};
+use remanence_state::{
+    AuditActor, CalibrationControlStore, MediaReadinessOperationRecord, RemConfig, StateError,
+    TapePoolConfig,
+};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use tonic::Status;
@@ -43,8 +46,10 @@ use crate::startup_checkpoint::{
     open_calibration_store_for_config, replay_checkpoint_journal_projections_with_audit,
 };
 use crate::startup_guard::{reject_active_tape_io_fences_on_startup, tape_io_runtime_config};
-use crate::startup_media_readiness::reconcile_library_media_readiness_on_startup;
-use crate::startup_media_readiness::status_from_state_error;
+use crate::startup_media_readiness::{
+    media_readiness_state_requires_release, reconcile_library_media_readiness_on_startup,
+    status_from_state_error,
+};
 use crate::write_session_ingress::WriteSessionApi;
 
 /// Reads the free space, in bytes, of the filesystem that holds the given spool directory.
@@ -149,6 +154,33 @@ pub(crate) fn changer_ready_wait_from_config(
     ))
     .with_observer(board.observer())
     .with_stop_signal("daemon shutdown", shutting_down)
+}
+
+pub(crate) fn readiness_holds(
+    rows: Result<Vec<MediaReadinessOperationRecord>, StateError>,
+) -> Option<pb::ReadinessHolds> {
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "could not read live status readiness holds");
+            return None;
+        }
+    };
+    let holds = rows
+        .into_iter()
+        .filter(|row| media_readiness_state_requires_release(row.state.trim()))
+        .map(|row| pb::ReadinessHold {
+            operation_id: Uuid::parse_str(&row.operation_id)
+                .ok()
+                .map(|id| id.as_bytes().to_vec()),
+            state: Some(row.state.trim().to_owned()),
+            library_serial: row.endpoint.library_serial().map(str::to_owned),
+            bay: row.endpoint.bay().map(u32::from),
+            drive_serial: row.drive_serial,
+            barcode: row.barcode,
+        })
+        .collect();
+    Some(pb::ReadinessHolds { holds })
 }
 
 impl ApiState {
@@ -971,8 +1003,8 @@ impl ApiState {
                     let mut response = cached.1;
                     response.library_authority_health = self.library_authority_health();
                     self.refresh_live_observations(&mut response);
-                    response.active_tape_io_fences = self
-                        .index()?
+                    let index = self.index()?;
+                    response.active_tape_io_fences = index
                         .list_active_tape_io_fences()
                         .map_err(status_from_state_error)?
                         .into_iter()
@@ -980,6 +1012,8 @@ impl ApiState {
                         .collect();
                     response.active_tape_io_fence_count =
                         response.active_tape_io_fences.len() as u64;
+                    response.readiness_holds =
+                        readiness_holds(index.list_active_media_readiness_operations(None));
                     response.drive_assignments = self.drive_assignments(&response.libraries)?;
                     self.refresh_closeout_surfaces(&mut response)?;
                     return Ok(response);
@@ -1113,6 +1147,7 @@ impl ApiState {
             .list_active_tape_io_fences()
             .map_err(status_from_state_error)?;
         let response = pb::GetLiveStatusResponse {
+            readiness_holds: readiness_holds(index.list_active_media_readiness_operations(None)),
             library_authority_health: self.library_authority_health(),
             active_tape_io_fence_count: fences.len() as u64,
             active_tape_io_fences: fences

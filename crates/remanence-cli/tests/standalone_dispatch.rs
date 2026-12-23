@@ -3872,6 +3872,335 @@ fn daemon_put_get_preserves_mtime() {
     }
 }
 
+/// Run the production CLI against a serial daemon while a separate in-process
+/// client holds a session on the fixture's only drive.
+struct SessionDaemon {
+    fixture: VersionFixture,
+    state: remanence_api::ApiState,
+    endpoint: String,
+}
+
+async fn with_session_daemon(test: impl AsyncFnOnce(&SessionDaemon)) {
+    let fixture = VersionFixture::with_parity(false);
+    let (handle, state) = fixture.daemon_state(remanence_state::AppendStagingMode::Serial);
+    let socket = fixture.root.path().join("daemon.sock");
+    let daemon = SessionDaemon {
+        fixture,
+        state: state.clone(),
+        endpoint: format!("unix:{}", socket.display()),
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let path = socket.clone();
+    let server = tokio::spawn(async move {
+        remanence_daemon::serve(state, &path, None, async {
+            let _ = stopped.await;
+        })
+        .await
+        .unwrap();
+    });
+    for _ in 0..100 {
+        if socket.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(socket.exists(), "daemon must start");
+    test(&daemon).await;
+    stop.send(()).unwrap();
+    server.await.unwrap();
+    drop(daemon);
+    drop(handle);
+}
+
+impl SessionDaemon {
+    fn run(&self, args: &[&str], expected: i32) -> String {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rem"))
+            .env("REM_TEST_NO_LIVE_SCSI", "1")
+            .current_dir(self.fixture.root.path())
+            .args(args)
+            .args(["--endpoint", &self.endpoint])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("rem {args:?} exceeded 30 s");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(expected),
+            "rem {args:?} stdout={stdout} stderr={stderr}"
+        );
+        if expected == 0 {
+            stdout
+        } else {
+            stderr
+        }
+    }
+
+    fn session_json(
+        &self,
+        args: &[&str],
+        expected: i32,
+        schema: &str,
+        kind: &str,
+    ) -> serde_json::Value {
+        let mut command = vec!["session"];
+        command.extend_from_slice(args);
+        command.push("--json");
+        let text = self.run(&command, expected);
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value.get("schema").unwrap(), schema);
+        assert_eq!(value.get("kind").unwrap(), kind);
+        value
+    }
+
+    fn sessions(&self, flags: &[&str]) -> Vec<serde_json::Value> {
+        let mut args = vec!["list"];
+        args.extend_from_slice(flags);
+        let list = self.session_json(&args, 0, "rem.session.list.v1", "list");
+        list.get("data")
+            .unwrap()
+            .get("sessions")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    async fn open_read(&self, tape: uuid::Uuid) -> Vec<u8> {
+        use remanence_api::pb::{self, read_session_service_server::ReadSessionService};
+        self.state
+            .read_session_service()
+            .open_read_session(tonic::Request::new(pb::OpenReadSessionRequest {
+                target: Some(pb::open_read_session_request::Target::TapeTarget(
+                    pb::TapeTarget {
+                        tape_uuid: tape.as_bytes().to_vec(),
+                        mount_if_needed: true,
+                        required_pool_id: "default".into(),
+                        allow_unpooled: false,
+                    },
+                )),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .session_id
+    }
+
+    /// The put receipt identifies the exact tape and object for ReadFile.
+    async fn put_and_open(&self, size: usize) -> (uuid::Uuid, remanence_api::pb::ReadFileRequest) {
+        std::fs::write(self.fixture.root.path().join("payload"), vec![7; size]).unwrap();
+        let receipt = self.run(&["put", "payload", "--pool", "default", "--json"], 0);
+        let receipt: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+        let object = receipt.get("objects").unwrap().get(0).unwrap();
+        let copy = object.get("copies").unwrap().get(0).unwrap();
+        let tape = uuid::Uuid::parse_str(copy.get("tape_uuid").unwrap().as_str().unwrap()).unwrap();
+        let object =
+            uuid::Uuid::parse_str(object.get("object_id").unwrap().as_str().unwrap()).unwrap();
+        (
+            tape,
+            remanence_api::pb::ReadFileRequest {
+                session_id: self.open_read(tape).await,
+                object_id: object.as_bytes().to_vec(),
+                ..Default::default()
+            },
+        )
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_list_and_close_free_a_silent_read_session() {
+    use remanence_api::pb::{self, read_session_service_server::ReadSessionService};
+    with_session_daemon(async |daemon| {
+        let (tape, request) = daemon.put_and_open(1024).await;
+        let id = uuid::Uuid::from_slice(&request.session_id)
+            .unwrap()
+            .to_string();
+        let sessions = daemon.sessions(&[]);
+        assert_eq!(sessions.len(), 1);
+        let row = &sessions[0];
+        assert_eq!(row.get("session_id").unwrap(), &id);
+        assert_eq!(row.get("kind").unwrap(), "read");
+        assert_eq!(row.get("state").unwrap(), "waiting");
+        assert_eq!(row.get("library_serial").unwrap(), "UNEXPOSED");
+        assert_eq!(row.get("bay").unwrap(), 256);
+        assert_eq!(row.get("tape_uuid").unwrap(), &tape.to_string());
+        assert!(row.get("opened_at").unwrap().is_string());
+        for key in [
+            "write_state",
+            "last_checkpoint_at",
+            "pending_checkpoint_objects",
+            "pending_checkpoint_bytes",
+            "objects_committed",
+            "detail",
+        ] {
+            assert!(row.get(key).is_none(), "{key} in {row}");
+        }
+        let text = daemon.run(&["session", "list"], 0);
+        assert_eq!(text.lines().count(), 1);
+        assert!(
+            text.starts_with(&format!("{id} read waiting library=UNEXPOSED bay=0x0100 ")),
+            "{text}"
+        );
+
+        let closed = daemon.session_json(&["close", &id], 0, "rem.session.close.v1", "item");
+        assert_eq!(
+            closed.get("data").unwrap(),
+            &serde_json::json!({
+                "session_id": id, "kind": "read", "state": "closed",
+                "library_serial": "UNEXPOSED", "bay": 256, "tape_uuid": tape.to_string(),
+            })
+        );
+        assert_eq!(daemon.sessions(&[]).len(), 0);
+        assert_eq!(daemon.run(&["session", "list"], 0), "(no sessions)\n");
+        let reader = daemon.state.read_session_service();
+        let error = reader
+            .read_file(tonic::Request::new(request))
+            .await
+            .err()
+            .expect("old session must be invalid");
+        assert_eq!(error.code(), tonic::Code::NotFound);
+        let session_id = daemon.open_read(tape).await;
+        reader
+            .close_read_session(tonic::Request::new(pb::CloseReadSessionRequest {
+                session_id,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_close_refuses_a_write_session_and_leaves_it_open() {
+    use remanence_api::pb::{self, write_session_service_server::WriteSessionService};
+    with_session_daemon(async |daemon| {
+        let writer = daemon.state.write_session_service();
+        let session_id = writer
+            .open_write_session(tonic::Request::new(pb::OpenWriteSessionRequest {
+                target: Some(pb::open_write_session_request::Target::PoolTarget(
+                    pb::TapePoolTarget {
+                        pool_id: "default".into(),
+                        mount_if_needed: true,
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .session_id;
+        let id = uuid::Uuid::from_slice(&session_id).unwrap().to_string();
+        let sessions = daemon.sessions(&[]);
+        assert_eq!(sessions.len(), 1);
+        let row = &sessions[0];
+        assert_eq!(row.get("session_id").unwrap(), &id);
+        assert_eq!(row.get("kind").unwrap(), "write");
+        assert_eq!(row.get("state").unwrap(), "waiting");
+        assert_eq!(row.get("write_state").unwrap(), "open");
+        assert_eq!(row.get("pending_checkpoint_objects").unwrap(), 0);
+        assert_eq!(row.get("pending_checkpoint_bytes").unwrap(), 0);
+        assert_eq!(row.get("objects_committed").unwrap(), 0);
+        assert!(row.get("last_checkpoint_at").unwrap().is_null());
+        let error = daemon.session_json(&["close", &id], 1, "rem.error.v1", "error");
+        assert_eq!(error.get("code").unwrap(), "write_session_not_closed");
+        assert!(error
+            .get("message")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("restart rem-daemon"));
+        assert_eq!(daemon.sessions(&[]), sessions);
+        let session = writer
+            .get_write_session(tonic::Request::new(pb::GetWriteSessionRequest {
+                session_id: session_id.clone(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            session.state(),
+            pb::write_session::State::WriteSessionStateOpen
+        );
+        writer
+            .close_write_session(tonic::Request::new(pb::CloseWriteSessionRequest {
+                session_id,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_busy_is_listed_and_close_refused() {
+    use remanence_api::pb::{self, read_session_service_server::ReadSessionService};
+    use std::time::{Duration, Instant};
+    use tokio::time::timeout;
+    with_session_daemon(async |daemon| {
+        let (tape, request) = daemon.put_and_open(5 * 1024 * 1024).await;
+        let id = uuid::Uuid::from_slice(&request.session_id)
+            .unwrap()
+            .to_string();
+        let reader = daemon.state.read_session_service();
+        let get = pb::GetReadSessionRequest {
+            session_id: request.session_id.clone(),
+        };
+        let stream = reader
+            .read_file(tonic::Request::new(request))
+            .await
+            .unwrap()
+            .into_inner();
+        // ReadFile enqueues before it returns. A full stream blocks the next actor command.
+        let probe = reader.get_read_session(tonic::Request::new(get.clone()));
+        assert!(timeout(Duration::from_secs(1), probe).await.is_err());
+        eprintln!("GetReadSession timed out after 1 s with the stream unconsumed");
+        let start = Instant::now();
+        let sessions = daemon.sessions(&["--busy-after", "1"]);
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(sessions.len(), 1);
+        let row = &sessions[0];
+        assert_eq!(row.get("state").unwrap(), "busy");
+        assert!(row.get("kind").unwrap().is_null());
+        assert_eq!(row.get("session_id").unwrap(), &id);
+        assert_eq!(row.get("tape_uuid").unwrap(), &tape.to_string());
+        let error = daemon.session_json(
+            &["close", &id, "--busy-after", "1"],
+            1,
+            "rem.error.v1",
+            "error",
+        );
+        assert_eq!(error.get("code").unwrap(), "session_busy");
+        drop(stream);
+        timeout(
+            Duration::from_secs(10),
+            reader.get_read_session(tonic::Request::new(get)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let closed = daemon.session_json(&["close", &id], 0, "rem.session.close.v1", "item");
+        assert_eq!(closed.get("data").unwrap().get("state").unwrap(), "closed");
+    })
+    .await;
+}
+
 /// Exact selectors and unresolved selectors must refuse before creating any output.
 #[test]
 fn selection_is_validated_before_output() {

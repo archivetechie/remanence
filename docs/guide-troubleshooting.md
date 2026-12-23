@@ -1132,12 +1132,19 @@ Pool writes fail closed on a set of preconditions. The common refusals:
   root. For `ENOSYS` or a syscall-filter `EPERM`, check kernel support for
   `openat2` and the service filter; successful startup does not test that open.
 - `content SHA-256 mismatch: expected <hex>, actual <hex>` is
-  `FAILED_PRECONDITION`. Fresh admission compares the raw bytes, including
-  padding, after the regenerated digest matches. That refusal precedes the
+  `FAILED_PRECONDITION`. Fresh admission reads the file once and compares
+  its digest with the declaration and its framing with the deterministic
+  writer's output. It rereads the payloads only if the digest or framing
+  differs, the file's identity, size or times change, or it cannot verify
+  the framing or file metadata. This refusal means the regenerated digest
+  matched but the raw digest, including padding, differed. It precedes the
   object's first WRITE and preserves the session and earlier pending batch.
-  The writer also uses this text for a later change after admission; that
+  The writer also uses this text for a later change after admission. That
   failure can follow tape motion and can discard a pending batch with an
-  `UNAVAILABLE` wrapper. See [the API reference](reference-api.md#appending-an-object-that-is-already-built).
+  `UNAVAILABLE` wrapper. If a change to the object's first block reaches
+  tape after writing begins, the next session leaves the tape fenced with
+  `session_suffix_contradiction` until an operator runs `rem tape supersede-tail`.
+  See [the API reference](reference-api.md#appending-an-object-that-is-already-built).
 - `local_source_path <path> is not a regular file` is `FAILED_PRECONDITION`.
   Supply a regular file, rather than a directory, FIFO or device.
 - `local_source_path <path> is not on the spool filesystem of <spool>` is

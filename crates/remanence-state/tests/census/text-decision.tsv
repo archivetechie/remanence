@@ -107,6 +107,7 @@ crates/remanence-api/src/terminal_fault.rs::parse::text-matches	1
 crates/remanence-api/src/terminal_fault.rs::record_prefix_if_matches::text-equality	1
 crates/remanence-api/src/terminal_fault.rs::require_confined_path::text-equality	1
 crates/remanence-api/src/terminal_fault.rs::validate_component_cut::text-match	4
+crates/remanence-api/src/write_owner/checkpoint.rs::write_closeout::text-match	1
 crates/remanence-api/src/write_owner/cleaning.rs::cleaning_too_soon::text-equality	1
 crates/remanence-api/src/write_owner/cleaning.rs::parse_simple_duration::text-match	4
 crates/remanence-api/src/write_owner/direct_replay_fault.rs::parse::text-equality	2

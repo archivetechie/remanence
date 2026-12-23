@@ -399,11 +399,15 @@ finalization.
    local source root. The daemon hard-links it into the disjoint spool directory.
    That link shares the caller's inode and file mode; `0700` is the spool
    directory's mode. Both use a completed file, never overlap mode. Opening the session may load and position the tape.
-   For a fresh append, admission checks the embedded object and caller identities,
-   fixed-block alignment, member digests, final manifest, deterministic layout,
-   and zero fill after the tar end-of-archive marker. It verifies the regenerated
-   object's digest, then the raw admission digest including padding, before the
-   object's first WRITE. The streamed start also hashes received bytes. For both
+   For a fresh append, admission reads the file once before the object's first
+   WRITE. It checks the embedded object and caller identities, fixed-block
+   alignment, member digests, final manifest, deterministic layout and zero fill.
+   It compares the full file digest with the declaration and the framing with
+   the deterministic writer's output. Framing covers all bytes outside the
+   member payloads, including the manifest. Admission rereads the payloads
+   only if the digest or framing differs, the file's identity, size or times
+   change during the read, or it cannot verify the framing or file metadata.
+   The streamed start also hashes received bytes. For both
    starts the writer hashes bytes handed to the drive's staging and checks EOF
    before the commit. The blocks reach tape unchanged. A streamed retry
    still receives and hashes its chunks; a matching local retry checks the

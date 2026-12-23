@@ -4,9 +4,12 @@
 //! payload allocation to six 4 MiB buffers, independent of the member count.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::time::{Duration, Instant};
 
 use super::{ArchiveBuildInputFile, FormatError, RemTarEntryType};
 
@@ -108,6 +111,7 @@ impl Read for ArchiveBuildReader {
                     self.offset = 0;
                     #[cfg(test)]
                     if let Some(hooks) = &self.hooks {
+                        hooks.park(self.member);
                         hooks.taken(self.member);
                     }
                 }
@@ -142,9 +146,11 @@ impl Read for ArchiveBuildReader {
 /// releasing all receivers. Only consumed member diagnostics override the writer.
 pub(super) fn run<T>(
     inputs: &[ArchiveBuildInputFile],
+    source_wait_secs: u64,
     context: &str,
     write: impl FnOnce(&mut [ArchiveBuildReader]) -> Result<T, FormatError>,
-) -> Result<T, String> {
+) -> Result<(T, Vec<SourceWait>), String> {
+    let cancelled = &AtomicBool::new(false);
     std::thread::scope(|scope| {
         let (sender, receiver) = mpsc::sync_channel(QUEUE_SIZE);
         #[cfg(test)]
@@ -166,7 +172,16 @@ pub(super) fn run<T>(
         let producer = start(move || {
             #[cfg(test)]
             let _exit = test_support::ProducerExit(producer_context.hooks.clone());
-            produce(inputs, sender, producer_context);
+            let mut waits = Vec::new();
+            produce(
+                inputs,
+                sender,
+                producer_context,
+                source_wait_secs,
+                cancelled,
+                &mut waits,
+            );
+            waits
         })
         .map_err(|error| format!("read-ahead failed: {error}"))?;
         let receiver = Rc::new(receiver);
@@ -191,6 +206,11 @@ pub(super) fn run<T>(
             .collect();
         drop(receiver);
         let result = write(&mut readers);
+        cancelled.store(true, Ordering::Release);
+        #[cfg(test)]
+        if let Some(h) = &hooks {
+            h.wake();
+        }
         let diagnostic = readers
             .iter_mut()
             .find_map(|reader| reader.diagnostic.take());
@@ -206,21 +226,28 @@ pub(super) fn run<T>(
         }
         // A genuine writer refusal wins over a simultaneous producer failure.
         // A SourceIo manufactured by a disconnect instead reports the producer.
-        if result.is_err() && !disconnected {
-            return result.map_err(|error| format!("{context}: {error}"));
+        if !disconnected {
+            if let Err(error) = &result {
+                return Err(format!("{context}: {error}"));
+            }
         }
-        if let Err(panic) = joined {
-            let detail = panic
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("producer panicked with a non-string payload");
-            return Err(format!("read-ahead failed: {detail}"));
-        }
+        let waits = match joined {
+            Ok(waits) => waits,
+            Err(panic) => {
+                let detail = panic
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("producer panicked with a non-string payload");
+                return Err(format!("read-ahead failed: {detail}"));
+            }
+        };
         if disconnected {
             return Err("read-ahead failed: producer disconnected".to_string());
         }
-        result.map_err(|error| format!("{context}: {error}"))
+        result
+            .map(|value| (value, waits))
+            .map_err(|error| format!("{context}: {error}"))
     })
 }
 
@@ -239,157 +266,327 @@ impl Drop for PayloadFile {
     }
 }
 
-fn produce(inputs: &[ArchiveBuildInputFile], sender: SyncSender<Packet>, context: PrefetchContext) {
+const SOURCE_DROP_ERRNOS: [i32; 12] = [4, 5, 11, 100, 101, 103, 104, 107, 110, 112, 113, 116];
+
+#[derive(serde::Serialize, Debug)]
+pub(super) struct SourceWait {
+    member_index: usize,
+    offset: u64,
+    errno: i32,
+    seconds: f64,
+    outcome: &'static str,
+}
+
+struct Episode {
+    start: Instant,
+    errno: i32,
+    delay: Duration,
+}
+
+impl PrefetchContext {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(hooks) = &self.hooks {
+            return hooks.origin + hooks.state.lock().unwrap().elapsed;
+        }
+        Instant::now()
+    }
+
+    fn sleep(&self, step: Duration, _cancelled: &AtomicBool) {
+        #[cfg(test)]
+        if let Some(hooks) = &self.hooks {
+            return hooks.sleep(step, _cancelled);
+        }
+        std::thread::sleep(step);
+    }
+
+    // Only payload open, descriptor stat and read can start or extend an episode.
+    fn failure(&self, error: io::Error, operation: Option<(&str, &std::path::Path)>) -> Failure {
+        let at = self.now();
+        let errno = error
+            .raw_os_error()
+            .filter(|n| SOURCE_DROP_ERRNOS.contains(n));
+        let diagnostic =
+            operation.map(|(op, path)| format!("{op} input {}: {error}", path.display()));
+        Failure {
+            event: Event::Error(error, diagnostic),
+            retry: errno.map(|n| (at, n)),
+        }
+    }
+
+    fn backoff(&self, episode: &mut Episode, budget: Duration, cancelled: &AtomicBool) -> bool {
+        // Use the short backoff as the deadline. The full u64 allowance
+        // need never be added to an Instant. A late wake consumes real time.
+        let until = self.now() + episode.delay;
+        episode.delay = (episode.delay * 2).min(Duration::from_secs(5));
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                return false;
+            }
+            let now = self.now();
+            let left = budget.saturating_sub(now.duration_since(episode.start));
+            if left.is_zero() {
+                return false;
+            }
+            if now >= until {
+                return true;
+            }
+            self.sleep(
+                (until - now).min(left).min(Duration::from_secs(1)),
+                cancelled,
+            );
+        }
+    }
+}
+
+struct Failure {
+    event: Event,
+    retry: Option<(Instant, i32)>,
+}
+impl Failure {
+    fn invalid(diagnostic: String) -> Self {
+        Self {
+            event: Event::Error(
+                io::Error::new(io::ErrorKind::InvalidData, diagnostic.clone()),
+                Some(diagnostic),
+            ),
+            retry: None,
+        }
+    }
+}
+
+fn open_payload(
+    context: &PrefetchContext,
+    input: &ArchiveBuildInputFile,
+    member: usize,
+    offset: u64,
+    baseline: &mut Option<std::fs::Metadata>,
+) -> Result<PayloadFile, Failure> {
+    let path = &input.source_path;
+    #[cfg(test)]
+    if let Some(h) = &context.hooks {
+        h.before_open(member);
+        h.operation(test_support::Op::Open, member, offset)
+            .map_err(|e| context.failure(e, Some(("open", path))))?;
+    }
+    let file = File::open(path).map_err(|e| context.failure(e, Some(("open", path))))?;
+    #[cfg(test)]
+    if let Some(h) = &context.hooks {
+        h.file_opened();
+    }
+    let mut file = PayloadFile {
+        file,
+        #[cfg(test)]
+        hooks: context.hooks.clone(),
+    };
+    #[cfg(test)]
+    if let Some(h) = &context.hooks {
+        h.operation(test_support::Op::Stat, member, offset)
+            .map_err(|e| context.failure(e, Some(("stat", path))))?;
+    }
+    let metadata = file
+        .file
+        .metadata()
+        .map_err(|e| context.failure(e, Some(("stat", path))))?;
+    let Some(first) = baseline.as_ref() else {
+        if metadata.len() != input.size_bytes {
+            return Err(Failure::invalid(format!(
+                "input {} changed size while building: expected {}, got {}",
+                path.display(),
+                input.size_bytes,
+                metadata.len()
+            )));
+        }
+        *baseline = Some(metadata);
+        return Ok(file);
+    };
+    let changed = if metadata.len() != first.len() {
+        Some("size")
+    } else if metadata.ino() != first.ino() {
+        Some("inode")
+    } else if metadata.mtime() != first.mtime() || metadata.mtime_nsec() != first.mtime_nsec() {
+        Some("mtime")
+    } else {
+        None
+    };
+    if let Some(field) = changed {
+        return Err(Failure::invalid(format!(
+            "source map line {} changed during the share wait: {field}",
+            member + 2
+        )));
+    }
+
+    let seek_error = |error: io::Error| {
+        let diagnostic = format!("seek input {}: {error}", path.display());
+        Failure {
+            event: Event::Error(error, Some(diagnostic)),
+            retry: None,
+        }
+    };
+    #[cfg(test)]
+    let wrong_position = if let Some(h) = &context.hooks {
+        matches!(
+            h.operation(test_support::Op::Seek, member, offset)
+                .map_err(seek_error)?,
+            Some(test_support::Effect::WrongSeek)
+        )
+    } else {
+        false
+    };
+    let position = file
+        .file
+        .seek(SeekFrom::Start(offset))
+        .map_err(seek_error)?;
+    #[cfg(test)]
+    let position = position + u64::from(wrong_position);
+    if position != offset {
+        return Err(Failure::invalid(format!(
+            "seek input {}: expected {offset}, got {position}",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+fn produce(
+    inputs: &[ArchiveBuildInputFile],
+    sender: SyncSender<Packet>,
+    context: PrefetchContext,
+    source_wait_secs: u64,
+    cancelled: &AtomicBool,
+    waits: &mut Vec<SourceWait>,
+) {
     #[cfg(test)]
     let hooks = &context.hooks;
+    #[cfg(test)]
+    if let Some(h) = hooks {
+        h.state.lock().unwrap().allowance = source_wait_secs;
+    }
+    let mut budget = Duration::from_secs(source_wait_secs);
     for (member, input) in inputs.iter().enumerate() {
         if input.entry_type != RemTarEntryType::Regular || input.size_bytes == 0 {
             continue;
         }
-        #[cfg(test)]
-        if let Some(hooks) = &hooks {
-            hooks.before_open(member);
-        }
-        let opened = File::open(&input.source_path);
-        let mut file = match opened {
-            Ok(file) => {
-                #[cfg(test)]
-                if let Some(hooks) = &hooks {
-                    hooks.file_opened();
-                }
-                PayloadFile {
-                    file,
-                    #[cfg(test)]
-                    hooks: hooks.clone(),
-                }
-            }
-            Err(error) => {
-                let diagnostic = format!("open input {}: {error}", input.source_path.display());
-                send(
-                    &sender,
-                    Packet {
-                        member,
-                        event: Event::Error(error, Some(diagnostic)),
-                    },
-                    &context,
-                );
+        let mut baseline = None;
+        let mut remaining = input.size_bytes;
+        let mut episode: Option<Episode> = None;
+        let mut current: Option<PayloadFile> = None;
+        while remaining > 0 {
+            // We reach another read only after the previous packet was sent.
+            // Queued bytes and the writer's current buffer already count.
+            let offset = input.size_bytes - remaining;
+            if episode.is_some() && cancelled.load(Ordering::Acquire) {
                 return;
             }
-        };
-        let checked = file
-            .file
-            .metadata()
-            .map_err(|error| {
-                let diagnostic = format!("stat input {}: {error}", input.source_path.display());
-                (error, diagnostic)
-            })
-            .and_then(|metadata| {
-                if metadata.len() == input.size_bytes {
-                    Ok(())
-                } else {
-                    let diagnostic = format!(
-                        "input {} changed size while building: expected {}, got {}",
-                        input.source_path.display(),
-                        input.size_bytes,
-                        metadata.len()
-                    );
-                    Err((
-                        io::Error::new(io::ErrorKind::InvalidData, diagnostic.clone()),
-                        diagnostic,
-                    ))
+            let opened = match current.take() {
+                Some(file) => Ok(file),
+                None => open_payload(&context, input, member, offset, &mut baseline),
+            };
+            let failure = match opened {
+                Err(failure) => failure,
+                Ok(mut file) => {
+                    let mut buffer = Buffer::new(&context);
+                    let limit = usize::try_from(remaining.min(READ_SIZE as u64))
+                        .expect("read buffer fits usize");
+                    #[cfg(test)]
+                    let limit = if hooks.as_ref().is_some_and(|hooks| {
+                        hooks.member == member
+                            && hooks.behavior == test_support::Behavior::ShortReadError
+                    }) {
+                        limit.min(17)
+                    } else {
+                        limit
+                    };
+                    #[cfg(test)]
+                    let read = match hooks
+                        .as_ref()
+                        .and_then(|hooks| hooks.read_override(member, offset))
+                    {
+                        Some(test_support::ReadOverride::Result(result)) => result,
+                        Some(test_support::ReadOverride::Disconnect) => return,
+                        Some(test_support::ReadOverride::Short(n)) => {
+                            file.file.read(&mut buffer.bytes[..limit.min(n)])
+                        }
+                        None => file.file.read(&mut buffer.bytes[..limit]),
+                    };
+                    #[cfg(not(test))]
+                    let read = file.file.read(&mut buffer.bytes[..limit]);
+
+                    if episode.is_some() && cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match read {
+                        Ok(0) => Failure {
+                            event: Event::EarlyEof,
+                            retry: None,
+                        },
+                        Ok(count) => {
+                            if let Some(wait) = episode.take() {
+                                let elapsed = context.now().duration_since(wait.start);
+                                budget = budget.saturating_sub(elapsed);
+                                waits.push(SourceWait {
+                                    member_index: member,
+                                    offset,
+                                    errno: wait.errno,
+                                    seconds: elapsed.as_secs_f64(),
+                                    outcome: "resumed",
+                                });
+                            }
+                            buffer.bytes.truncate(count);
+                            remaining -= count as u64;
+                            if remaining == 0 {
+                                drop(file);
+                            } else {
+                                current = Some(file);
+                            }
+                            if !send(
+                                &sender,
+                                Packet {
+                                    member,
+                                    event: Event::Data(buffer),
+                                },
+                                &context,
+                            ) {
+                                return;
+                            }
+                            #[cfg(test)]
+                            if let Some(h) = hooks {
+                                h.state
+                                    .lock()
+                                    .unwrap()
+                                    .ranges
+                                    .push((member, offset, count as u64));
+                            }
+                            continue;
+                        }
+                        Err(error) => context.failure(error, None),
+                    }
                 }
-            });
-        if let Err((error, diagnostic)) = checked {
-            drop(file);
+            };
+            // Both the descriptor and pending buffer have left scope.
+            if let Some((at, errno)) = failure.retry {
+                let wait = episode.get_or_insert(Episode {
+                    start: at,
+                    errno,
+                    delay: Duration::from_secs(1),
+                });
+                wait.errno = errno;
+                if context.backoff(wait, budget, cancelled) {
+                    continue;
+                }
+            }
+            if episode.is_some() && cancelled.load(Ordering::Acquire) {
+                return;
+            }
             send(
                 &sender,
                 Packet {
                     member,
-                    event: Event::Error(error, Some(diagnostic)),
+                    event: failure.event,
                 },
                 &context,
             );
             return;
-        }
-        let mut remaining = input.size_bytes;
-        loop {
-            let mut buffer = Buffer::new(&context);
-            let limit =
-                usize::try_from(remaining.min(READ_SIZE as u64)).expect("read buffer fits usize");
-            #[cfg(test)]
-            let limit = if hooks.as_ref().is_some_and(|hooks| {
-                hooks.member == member && hooks.behavior == test_support::Behavior::ShortReadError
-            }) {
-                limit.min(17)
-            } else {
-                limit
-            };
-            #[cfg(test)]
-            let read = match hooks
-                .as_ref()
-                .and_then(|hooks| hooks.read_override(member, input.size_bytes - remaining))
-            {
-                Some(test_support::ReadOverride::Result(result)) => result,
-                Some(test_support::ReadOverride::Disconnect) => return,
-                None => file.file.read(&mut buffer.bytes[..limit]),
-            };
-            #[cfg(not(test))]
-            let read = file.file.read(&mut buffer.bytes[..limit]);
-            let count = match read {
-                Ok(0) => {
-                    drop(buffer);
-                    drop(file);
-                    send(
-                        &sender,
-                        Packet {
-                            member,
-                            event: Event::EarlyEof,
-                        },
-                        &context,
-                    );
-                    return;
-                }
-                Ok(count) => count,
-                Err(error) => {
-                    drop(buffer);
-                    drop(file);
-                    send(
-                        &sender,
-                        Packet {
-                            member,
-                            event: Event::Error(error, None),
-                        },
-                        &context,
-                    );
-                    return;
-                }
-            };
-            buffer.bytes.truncate(count);
-            remaining -= count as u64;
-            if remaining == 0 {
-                drop(file);
-                if !send(
-                    &sender,
-                    Packet {
-                        member,
-                        event: Event::Data(buffer),
-                    },
-                    &context,
-                ) {
-                    return;
-                }
-                break;
-            }
-            if !send(
-                &sender,
-                Packet {
-                    member,
-                    event: Event::Data(buffer),
-                },
-                &context,
-            ) {
-                return;
-            }
         }
     }
 }
@@ -454,8 +651,48 @@ pub(super) mod test_support {
         StartError,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Op {
+        Open,
+        Stat,
+        Seek,
+        Read,
+    }
+
+    #[derive(Debug)]
+    pub(crate) enum Effect {
+        Fail(i32),
+        Other(&'static str),
+        Short(usize),
+        WrongSeek,
+        Eof,
+        Delay(u64, Option<i32>),
+        Edit,
+    }
+
+    pub(crate) type Step = (Op, usize, u64, Effect);
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub(crate) enum Gate {
+        #[default]
+        None,
+        Queue,
+        Cancel,
+    }
     #[derive(Default, Debug)]
     pub(crate) struct State {
+        pub(crate) script: std::collections::VecDeque<Step>,
+        pub(crate) trace: Vec<(Op, usize, u64, u64)>,
+        pub(crate) ranges: Vec<(usize, u64, u64)>,
+        pub(crate) elapsed: Duration,
+        pub(crate) sleeps: Vec<Duration>,
+        pub(crate) oversleep: Duration,
+        pub(crate) gate: Gate,
+        pub(crate) sleeping: bool,
+        pub(crate) parked: bool,
+        pub(crate) snapshot: Option<(usize, usize, usize, usize)>,
+        pub(crate) allowance: u64,
+
         pub(crate) enqueues: usize,
         pub(crate) taken: usize,
         pub(crate) full: bool,
@@ -478,26 +715,122 @@ pub(super) mod test_support {
     }
 
     pub(crate) struct Hooks {
+        pub(super) origin: Instant,
         pub(crate) member: usize,
         pub(crate) behavior: Behavior,
         pub(crate) state: Mutex<State>,
         changed: Condvar,
+        edit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         action: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl Hooks {
         pub(crate) fn new(member: usize, behavior: Behavior) -> Arc<Self> {
             Arc::new(Self {
+                origin: Instant::now(),
                 member,
                 behavior,
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
+                edit: Mutex::new(None),
                 action: Mutex::new(None),
             })
         }
 
         pub(crate) fn set_before_open(&self, action: impl FnOnce() + Send + 'static) {
             *self.action.lock().unwrap() = Some(Box::new(action));
+        }
+
+        pub(crate) fn script(steps: impl IntoIterator<Item = Step>) -> Arc<Self> {
+            let hooks = Self::new(7, Behavior::Count);
+            hooks.state.lock().unwrap().script = steps.into_iter().collect();
+            hooks
+        }
+
+        pub(crate) fn on_edit(&self, action: impl FnOnce() + Send + 'static) {
+            *self.edit.lock().unwrap() = Some(Box::new(action));
+        }
+
+        // Repeated coordinates consume successive occurrences in script order.
+        pub(super) fn operation(
+            &self,
+            op: Op,
+            member: usize,
+            offset: u64,
+        ) -> io::Result<Option<Effect>> {
+            let mut s = self.state.lock().unwrap();
+            let ms = s.elapsed.as_millis() as u64;
+            s.trace.push((op, member, offset, ms));
+            if !s
+                .script
+                .front()
+                .is_some_and(|step| (step.0, step.1, step.2) == (op, member, offset))
+            {
+                return Ok(None);
+            }
+            let (_, _, _, effect) = s.script.pop_front().unwrap();
+            match effect {
+                Effect::Edit => {
+                    drop(s);
+                    self.edit.lock().unwrap().take().unwrap()();
+                }
+                Effect::Delay(ms, errno) => {
+                    s.elapsed += Duration::from_millis(ms);
+                    if let Some(errno) = errno {
+                        return Err(io::Error::from_raw_os_error(errno));
+                    }
+                }
+                Effect::Fail(errno) => return Err(io::Error::from_raw_os_error(errno)),
+                Effect::Other(text) => return Err(io::Error::other(text)),
+                other => return Ok(Some(other)),
+            }
+            Ok(None)
+        }
+
+        // Independent of the older full-queue gate. Park after recv, before
+        // copying any bytes, until the producer is inside its first sleep.
+        pub(super) fn park(&self, member: usize) {
+            let mut s = self.state.lock().unwrap();
+            if s.parked || !matches!((&s.gate, member), (Gate::Queue, 7) | (Gate::Cancel, 0)) {
+                return;
+            }
+            s.parked = true;
+            self.changed.notify_all();
+            let (mut s, timeout) = self
+                .changed
+                .wait_timeout_while(s, GUARD, |s| !s.sleeping && !s.exited)
+                .unwrap();
+            s.timed_out |= timeout.timed_out();
+        }
+
+        pub(super) fn sleep(&self, step: Duration, cancelled: &AtomicBool) {
+            let mut s = self.state.lock().unwrap();
+            let extra = std::mem::take(&mut s.oversleep);
+            s.elapsed += step + extra;
+            s.sleeps.push(step);
+            if s.gate == Gate::None || s.sleeping {
+                return;
+            }
+            let (mut s, timeout) = self
+                .changed
+                .wait_timeout_while(s, GUARD, |s| !s.parked)
+                .unwrap();
+            s.timed_out |= timeout.timed_out();
+            s.snapshot = Some((s.buffers, s.open, s.enqueues, s.delivered));
+            s.sleeping = true;
+            self.changed.notify_all();
+            if s.gate == Gate::Cancel {
+                let (mut s, timeout) = self
+                    .changed
+                    .wait_timeout_while(s, GUARD, |_| !cancelled.load(Ordering::Acquire))
+                    .unwrap();
+                s.timed_out |= timeout.timed_out();
+            }
+        }
+
+        pub(super) fn wake(&self) {
+            let _guard = self.state.lock().unwrap();
+            self.changed.notify_all();
         }
 
         fn holds_consumer(&self) -> bool {
@@ -598,6 +931,13 @@ pub(super) mod test_support {
         }
 
         pub(super) fn read_override(&self, member: usize, offset: u64) -> Option<ReadOverride> {
+            match self.operation(Op::Read, member, offset) {
+                Err(error) => return Some(ReadOverride::Result(Err(error))),
+                Ok(Some(Effect::Short(limit))) => return Some(ReadOverride::Short(limit)),
+                Ok(Some(Effect::Eof)) => return Some(ReadOverride::Result(Ok(0))),
+                Ok(None) => {}
+                _ => panic!("invalid read script"),
+            }
             if member != self.member {
                 return None;
             }
@@ -639,6 +979,7 @@ pub(super) mod test_support {
     }
 
     pub(super) enum ReadOverride {
+        Short(usize),
         Result(io::Result<usize>),
         Disconnect,
     }
@@ -647,6 +988,7 @@ pub(super) mod test_support {
         fn drop(&mut self) {
             if let Some(hooks) = &self.0 {
                 hooks.state.lock().unwrap().exited = true;
+                hooks.changed.notify_all();
             }
         }
     }

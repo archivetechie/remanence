@@ -82,6 +82,7 @@ pub(crate) fn write_batched_parity_to_selected_tape_after_replay_check(
     io_memory: &Arc<crate::io_memory::IoMemoryReservation>,
     raw_write_attempted: &mut bool,
     tail: Option<&crate::write_owner::session_tail::SessionTail>,
+    live_write_counter: Option<Arc<crate::DriveByteCounters>>,
 ) -> Result<PoolWriteResult, PoolWriteError> {
     let prepare_started = Instant::now();
     ensure_request_pool_matches_config(&request, pool_cfg)?;
@@ -187,6 +188,16 @@ pub(crate) fn write_batched_parity_to_selected_tape_after_replay_check(
         throughput_mib_s = crate::diagnostics::mib_per_s(payload_bytes, prepare_elapsed), "remanence_write_diag");
     let transfer_started = Instant::now();
     let stats = Cell::new(super::staging::BlockSinkStats::default());
+    let mut live;
+    let raw = if let Some(live_write_counter) = live_write_counter {
+        live = super::staging::LiveCounterRawTapeSink {
+            inner: raw,
+            live_write_counter,
+        };
+        &mut live as &mut dyn RawTapeSink
+    } else {
+        raw
+    };
     let mut timed = super::staging::TimedRawTapeSink {
         inner: raw,
         stats: &stats,

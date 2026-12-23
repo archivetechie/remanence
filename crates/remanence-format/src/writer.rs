@@ -117,6 +117,94 @@ impl<'a, S: BlockSink + ?Sized> BodyBlockWriter<'a, S> {
     }
 }
 
+/// Canonical bytes outside the nonempty member payloads, including the entire manifest entry.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RemTarFraming {
+    /// SHA-256 of the framing bytes in archive order.
+    pub sha256: [u8; 32],
+    /// Byte offset from the start of the object and length of each omitted payload, in order.
+    pub payloads: Vec<(u64, u64)>,
+}
+
+trait TarOutput {
+    fn offset(&self) -> Result<u64, FormatError>;
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), FormatError>;
+    fn finish(&mut self, chunk_size: usize) -> Result<u64, FormatError>;
+}
+
+impl<S: BlockSink + ?Sized> TarOutput for BodyBlockWriter<'_, S> {
+    fn offset(&self) -> Result<u64, FormatError> {
+        self.blocks_written
+            .checked_mul(self.block_size as u64)
+            .and_then(|base| base.checked_add(self.buffer.len() as u64))
+            .ok_or_else(|| FormatError::layout("writer byte offset overflow"))
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), FormatError> {
+        BodyBlockWriter::write_all(self, bytes)
+    }
+
+    fn finish(&mut self, _chunk_size: usize) -> Result<u64, FormatError> {
+        self.finish_after_tar_eof()
+    }
+}
+
+#[derive(Default)]
+struct FramingOutput {
+    hasher: Sha256,
+    offset: u64,
+    payloads: Vec<(u64, u64)>,
+}
+
+impl FramingOutput {
+    fn advance(&mut self, size: u64) -> Result<(), FormatError> {
+        self.offset = self
+            .offset
+            .checked_add(size)
+            .ok_or_else(|| FormatError::layout("writer byte offset overflow"))?;
+        Ok(())
+    }
+}
+
+impl TarOutput for FramingOutput {
+    fn offset(&self) -> Result<u64, FormatError> {
+        Ok(self.offset)
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), FormatError> {
+        self.hasher.update(bytes);
+        self.advance(bytes.len() as u64)
+    }
+
+    fn finish(&mut self, chunk_size: usize) -> Result<u64, FormatError> {
+        let buffered = (self.offset % chunk_size as u64) as usize;
+        if buffered != 0 {
+            self.write_all(&vec![0; chunk_size - buffered])?;
+        }
+        Ok(self.offset / chunk_size as u64)
+    }
+}
+
+/// Compute the deterministic writer's framing from member metadata alone.
+pub fn rem_tar_object_framing(
+    options: &RemTarObjectOptions,
+    specs: &[RemTarFileSpec],
+) -> Result<RemTarFraming, FormatError> {
+    let layout = plan_rem_tar_object(options, specs)?;
+    let mut output = FramingOutput::default();
+    encode_object(&mut output, options, specs, layout, |writer, _, spec| {
+        if spec.size_bytes != 0 {
+            writer.payloads.push((writer.offset, spec.size_bytes));
+            writer.advance(spec.size_bytes)?;
+        }
+        Ok(())
+    })?;
+    Ok(RemTarFraming {
+        sha256: output.hasher.finalize().into(),
+        payloads: output.payloads,
+    })
+}
+
 /// Write a complete `rem-object-v1` archive body to `sink`.
 pub fn write_rem_tar_object<S: BlockSink + ?Sized>(
     sink: &mut S,
@@ -127,41 +215,13 @@ pub fn write_rem_tar_object<S: BlockSink + ?Sized>(
     let layout = plan_rem_tar_object(options, &specs)?;
     let mut writer = BodyBlockWriter::new(sink, options.chunk_size)?;
 
-    write_global_header(&mut writer, options, &layout.schema_version)?;
-    for (file, spec) in files.iter().zip(specs.iter()) {
-        write_file_entry_from_bytes(&mut writer, options.chunk_size, spec, file.data, false)?;
-    }
-
-    let manifest_spec = RemTarFileSpec {
-        entry_type: RemTarEntryType::Regular,
-        path: MANIFEST_PATH.to_string(),
-        file_id: options.manifest_file_id.clone(),
-        size_bytes: layout.manifest_cbor.len() as u64,
-        file_sha256: Some(layout.manifest_sha256),
-        link_target: None,
-        xattrs: Default::default(),
-        extensions: Default::default(),
-        mtime: None,
-        executable: Some(false),
-    };
-    write_file_entry_from_bytes(
+    encode_object(
         &mut writer,
-        options.chunk_size,
-        &manifest_spec,
-        &layout.manifest_cbor,
-        true,
-    )?;
-
-    writer.write_all(&[0u8; TAR_RECORD_SIZE])?;
-    writer.write_all(&[0u8; TAR_RECORD_SIZE])?;
-    let blocks_written = writer.finish_after_tar_eof()?;
-    if blocks_written != layout.projected_size_blocks {
-        return Err(FormatError::layout(format!(
-            "writer emitted {blocks_written} blocks, layout projected {}",
-            layout.projected_size_blocks
-        )));
-    }
-    Ok(layout)
+        options,
+        &specs,
+        layout,
+        |writer, index, spec| write_payload_bytes(writer, spec, files[index].data),
+    )
 }
 
 /// Write a complete `rem-object-v1` archive body from streaming file sources.
@@ -180,15 +240,29 @@ pub fn write_rem_tar_object_from_readers<S: BlockSink + ?Sized>(
     let layout = plan_rem_tar_object(options, &specs)?;
     let mut writer = BodyBlockWriter::new(sink, options.chunk_size)?;
 
-    write_global_header(&mut writer, options, &layout.schema_version)?;
-    for file in files.iter_mut() {
-        write_file_entry_from_reader(
-            &mut writer,
-            options.chunk_size,
-            &file.spec,
-            file.reader,
-            false,
-        )?;
+    encode_object(
+        &mut writer,
+        options,
+        &specs,
+        layout,
+        |writer, index, spec| {
+            write_reader_payload(writer, options.chunk_size, spec, files[index].reader)
+        },
+    )
+}
+
+fn encode_object<W: TarOutput>(
+    writer: &mut W,
+    options: &RemTarObjectOptions,
+    specs: &[RemTarFileSpec],
+    layout: RemTarObjectLayout,
+    mut payload: impl FnMut(&mut W, usize, &RemTarFileSpec) -> Result<(), FormatError>,
+) -> Result<RemTarObjectLayout, FormatError> {
+    write_global_header(writer, options, &layout.schema_version)?;
+    for (index, spec) in specs.iter().enumerate() {
+        write_file_entry_header(writer, options.chunk_size, spec, false)?;
+        payload(writer, index, spec)?;
+        write_file_padding(writer, spec.size_bytes)?;
     }
 
     let manifest_spec = RemTarFileSpec {
@@ -203,17 +277,13 @@ pub fn write_rem_tar_object_from_readers<S: BlockSink + ?Sized>(
         mtime: None,
         executable: Some(false),
     };
-    write_file_entry_from_bytes(
-        &mut writer,
-        options.chunk_size,
-        &manifest_spec,
-        &layout.manifest_cbor,
-        true,
-    )?;
+    write_file_entry_header(writer, options.chunk_size, &manifest_spec, true)?;
+    write_payload_bytes(writer, &manifest_spec, &layout.manifest_cbor)?;
+    write_file_padding(writer, manifest_spec.size_bytes)?;
 
     writer.write_all(&[0u8; TAR_RECORD_SIZE])?;
     writer.write_all(&[0u8; TAR_RECORD_SIZE])?;
-    let blocks_written = writer.finish_after_tar_eof()?;
+    let blocks_written = writer.finish(options.chunk_size)?;
     if blocks_written != layout.projected_size_blocks {
         return Err(FormatError::layout(format!(
             "writer emitted {blocks_written} blocks, layout projected {}",
@@ -317,8 +387,8 @@ fn validate_recipient_envelope_preconditions(
         .map_err(|_| FormatError::invalid("chunk_size does not fit REM-OBJECT header uint32"))
 }
 
-fn write_global_header<S: BlockSink + ?Sized>(
-    writer: &mut BodyBlockWriter<'_, S>,
+fn write_global_header(
+    writer: &mut impl TarOutput,
     options: &RemTarObjectOptions,
     schema_version: &str,
 ) -> Result<(), FormatError> {
@@ -395,12 +465,10 @@ fn sha256_array(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
-fn write_file_entry_from_bytes<S: BlockSink + ?Sized>(
-    writer: &mut BodyBlockWriter<'_, S>,
-    chunk_size: usize,
+fn write_payload_bytes(
+    writer: &mut impl TarOutput,
     spec: &RemTarFileSpec,
     data: &[u8],
-    is_manifest: bool,
 ) -> Result<(), FormatError> {
     if data.len() as u64 != spec.size_bytes {
         return Err(FormatError::invalid(format!(
@@ -408,20 +476,15 @@ fn write_file_entry_from_bytes<S: BlockSink + ?Sized>(
             spec.path
         )));
     }
-    write_file_entry_header(writer, chunk_size, spec, is_manifest)?;
-    writer.write_all(data)?;
-    write_file_padding(writer, spec.size_bytes)?;
-    Ok(())
+    writer.write_all(data)
 }
 
-fn write_file_entry_from_reader<S: BlockSink + ?Sized>(
+fn write_reader_payload<S: BlockSink + ?Sized>(
     writer: &mut BodyBlockWriter<'_, S>,
     chunk_size: usize,
     spec: &RemTarFileSpec,
     reader: &mut dyn Read,
-    is_manifest: bool,
 ) -> Result<(), FormatError> {
-    write_file_entry_header(writer, chunk_size, spec, is_manifest)?;
     let observed_hash = stream_file_payload(writer, chunk_size, spec, reader)?;
     if let Some(expected_hash) = spec.file_sha256 {
         if observed_hash != expected_hash {
@@ -436,21 +499,16 @@ fn write_file_entry_from_reader<S: BlockSink + ?Sized>(
             spec.path
         )));
     }
-    write_file_padding(writer, spec.size_bytes)?;
     Ok(())
 }
 
-fn write_file_entry_header<S: BlockSink + ?Sized>(
-    writer: &mut BodyBlockWriter<'_, S>,
+fn write_file_entry_header(
+    writer: &mut impl TarOutput,
     chunk_size: usize,
     spec: &RemTarFileSpec,
     is_manifest: bool,
 ) -> Result<(), FormatError> {
-    let offset = writer
-        .blocks_written
-        .checked_mul(chunk_size as u64)
-        .and_then(|base| base.checked_add(writer.buffer.len() as u64))
-        .ok_or_else(|| FormatError::layout("writer byte offset overflow"))?;
+    let offset = writer.offset()?;
     let base_records = file_pax_records(spec, chunk_size, is_manifest)?;
     let records = if spec.size_bytes == 0 {
         base_records
@@ -463,10 +521,7 @@ fn write_file_entry_header<S: BlockSink + ?Sized>(
     Ok(())
 }
 
-fn write_file_padding<S: BlockSink + ?Sized>(
-    writer: &mut BodyBlockWriter<'_, S>,
-    size_bytes: u64,
-) -> Result<(), FormatError> {
+fn write_file_padding(writer: &mut impl TarOutput, size_bytes: u64) -> Result<(), FormatError> {
     let padding = tar_padding_len(size_bytes);
     if padding > 0 {
         writer.write_all(&vec![0u8; padding])?;
@@ -474,8 +529,8 @@ fn write_file_padding<S: BlockSink + ?Sized>(
     Ok(())
 }
 
-fn write_pax_and_regular_header<S: BlockSink + ?Sized>(
-    writer: &mut BodyBlockWriter<'_, S>,
+fn write_pax_and_regular_header(
+    writer: &mut impl TarOutput,
     spec: &RemTarFileSpec,
     records: &BTreeMap<String, String>,
     is_manifest: bool,

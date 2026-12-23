@@ -2061,6 +2061,55 @@ impl<'a, S: BlockSink + ?Sized> BlockSink for CountingBlockSink<'a, S> {
     }
 }
 
+/// Count accepted per-object parity bytes, including sidecars, at the raw sink.
+pub(crate) struct LiveCounterRawTapeSink<'a> {
+    pub(crate) inner: &'a mut dyn remanence_parity::RawTapeSink,
+    pub(crate) live_write_counter: Arc<crate::DriveByteCounters>,
+}
+
+impl remanence_parity::RawTapeSink for LiveCounterRawTapeSink<'_> {
+    fn finish_adapter_error(
+        &mut self,
+        kind: remanence_library::TapeIoErrorKind,
+        class: remanence_library::outcome::CommandClass,
+    ) -> remanence_library::TapeIoError {
+        self.inner.finish_adapter_error(kind, class)
+    }
+
+    fn locate_for_overwrite(
+        &mut self,
+        hint: remanence_parity::PhysicalPositionHint,
+    ) -> Result<(), remanence_parity::ParityError> {
+        self.inner.locate_for_overwrite(hint)
+    }
+
+    fn write_fixed_block(
+        &mut self,
+        buf: &[u8],
+    ) -> Result<remanence_parity::RawWriteOutcome, remanence_parity::ParityError> {
+        let result = self.inner.write_fixed_block(buf);
+        if let Ok(remanence_parity::RawWriteOutcome::WroteBlock { bytes_written, .. }) = &result {
+            self.live_write_counter
+                .record_write_bytes(u64::from(*bytes_written));
+        }
+        result
+    }
+
+    fn write_filemarks(
+        &mut self,
+        count: u32,
+        immed: bool,
+    ) -> Result<remanence_parity::RawWriteOutcome, remanence_parity::ParityError> {
+        self.inner.write_filemarks(count, immed)
+    }
+
+    fn position(
+        &mut self,
+    ) -> Result<remanence_parity::PhysicalPositionHint, remanence_parity::ParityError> {
+        self.inner.position()
+    }
+}
+
 /// Observe raw parity commands without changing their arguments or order.
 pub(crate) struct TimedRawTapeSink<'a> {
     pub(crate) inner: &'a mut dyn remanence_parity::RawTapeSink,

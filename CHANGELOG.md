@@ -6,6 +6,22 @@ per-release summaries.
 
 ## Unreleased
 
+- Before a fresh append, the daemon now checks a finished plaintext REM-OBJECT
+  in one read by comparing its framing with the deterministic writer's output.
+  It rereads member payloads if the digest or framing differs, the source
+  changes during the read, or it cannot verify the framing or file metadata.
+
+- `rem archive build --map` accepts `--source-wait-secs N` to resume payload reads
+  after a temporary share outage. All members share the allowance. Waiting is off
+  by default. Successful builds that resumed report each outage in `source_waits`.
+
+- `rem session list` shows which read and write sessions hold drives and
+  whether they answer within `--busy-after` (default 5 seconds). After checking
+  that the job has stopped, use `rem session close <SESSION_ID>` to release a
+  responsive read session's drive. The command refuses write sessions and
+  explains the risks of restarting `rem-daemon` to free the drive. If a read
+  session fails to close, `rem get` now names its ID and both commands.
+
 - `AppendCanonicalLocalObjectStart` stores a finished plaintext REM-OBJECT from
   the daemon's host through a hard link in its spool, without copying the file
   or taking receive-spool allowances. `[daemon] local_source_roots` defaults to

@@ -15263,7 +15263,8 @@ pub(crate) async fn check_overlap_batch_receipts(
     world: Arc<Mutex<VirtualWorld>>,
     selected: SelectedTape,
     serial_mode: bool,
-) {
+    drive_uuid: Option<Vec<u8>>,
+) -> Option<Arc<crate::DriveByteCounters>> {
     use crate::pb::write_session_service_server::WriteSessionService;
     let mut config = state.config().clone();
     assert_eq!(
@@ -15276,6 +15277,9 @@ pub(crate) async fn check_overlap_batch_receipts(
     }
     let mut api_state =
         crate::ApiState::new_with_config(state.projection_client(), &config).unwrap();
+    let live_write_counter = drive_uuid
+        .as_deref()
+        .map(|drive_uuid| api_state.drive_counters(drive_uuid));
     let mut library = open_model_library(world);
     let mut cfg = test_state_write_owner_config(
         state,
@@ -15325,7 +15329,7 @@ pub(crate) async fn check_overlap_batch_receipts(
             barcode: Some("HAND".into()),
             home_slot: None,
             tape_uuid: selected.tape_uuid,
-            drive_uuid: None,
+            drive_uuid,
         },
     );
     let spool = state.paths().state_dir.join("spool");
@@ -15460,6 +15464,7 @@ pub(crate) async fn check_overlap_batch_receipts(
         .filter(|e| e.kind == TapeFileKind::ParitySidecar)
         .count();
     assert_eq!(sidecars, 0, "ordinary barriers leave the short epoch open");
+    live_write_counter
 }
 
 thread_local! {
@@ -15958,6 +15963,17 @@ fn daemon_config_sets_the_changer_wait_and_operation_handles_inherit_it() {
 /// wait at all during daemon shutdown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn changer_actor_move_wait_stops_for_a_gone_caller_and_skips_during_shutdown() {
+    let polls = |world: &Arc<Mutex<VirtualWorld>>| {
+        world
+            .lock()
+            .unwrap()
+            .command_log
+            .iter()
+            .filter(|command| {
+                command.role == remanence_chaos::model::DeviceRole::Changer && command.opcode == 0
+            })
+            .count()
+    };
     for shutting_down in [false, true] {
         let world = Arc::new(Mutex::new(VirtualWorld::single_drive(
             "LIB-WAIT-STOP",
@@ -16008,8 +16024,14 @@ async fn changer_actor_move_wait_stops_for_a_gone_caller_and_skips_during_shutdo
             .unwrap();
         let started = std::time::Instant::now();
         if !shutting_down {
-            // Polls run at least 100 ms apart; let a few happen first.
-            tokio::time::sleep(StdDuration::from_millis(350)).await;
+            // The caller leaves only once the wait has polled, however slow the machine is.
+            while polls(&world) == 0 {
+                assert!(
+                    started.elapsed() < StdDuration::from_secs(10),
+                    "the wait polls while its caller is there"
+                );
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
             caller_gone.store(true, Ordering::SeqCst);
         }
         let result = tokio::time::timeout(StdDuration::from_secs(10), reply_rx)
@@ -16019,19 +16041,8 @@ async fn changer_actor_move_wait_stops_for_a_gone_caller_and_skips_during_shutdo
         let error = result.expect_err("a stopped wait fails the move as before");
         assert!(error.message().contains("3b, 12"), "{error}");
         assert!(started.elapsed() < StdDuration::from_secs(10));
-        let polls = world
-            .lock()
-            .unwrap()
-            .command_log
-            .iter()
-            .filter(|command| {
-                command.role == remanence_chaos::model::DeviceRole::Changer && command.opcode == 0
-            })
-            .count();
         if shutting_down {
-            assert_eq!(polls, 0, "no readiness poll during shutdown");
-        } else {
-            assert!(polls > 0, "the wait polled before the caller left");
+            assert_eq!(polls(&world), 0, "no readiness poll during shutdown");
         }
         assert_eq!(
             world.lock().unwrap().slots[0].barcode.as_deref(),

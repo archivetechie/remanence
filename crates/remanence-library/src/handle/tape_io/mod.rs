@@ -2359,6 +2359,11 @@ impl super::DriveHandle {
                                         .pipeline_diagnostics
                                         .residual_claim_mismatches
                                         .saturating_add(1);
+                                } else if records_written == records
+                                    && completion_bytes == len_u32
+                                    && !signal.end_of_medium
+                                {
+                                    self.transport.soft_warning_completed(&cdb, len_u32);
                                 }
                                 if sense_is_current_recovered(&sense) {
                                     self.finish_tape_recovered(op, started.elapsed(), sense);
@@ -2630,6 +2635,11 @@ impl super::DriveHandle {
                                 .pipeline_diagnostics
                                 .residual_claim_mismatches
                                 .saturating_add(1);
+                        } else if records_written == records
+                            && completion_bytes == len_u32
+                            && !signal.end_of_medium
+                        {
+                            self.transport.soft_warning_completed(cdb, len_u32);
                         }
                         let recovered = sense_is_current_recovered(&sense);
                         if records_written != records || signal.end_of_medium {
@@ -3440,6 +3450,9 @@ impl super::DriveHandle {
                             transfer_bytes_from_sense(&sense, bytes_transferred, len_u32, None);
                         match self.read_position_inline() {
                             Ok(position_after) => {
+                                if !signal.end_of_medium && bytes_written == len_u32 {
+                                    self.transport.soft_warning_completed(&cdb, bytes_written);
+                                }
                                 self.finish_tape_success(op, started.elapsed());
                                 return Ok(WriteOutcome::from_device_position(
                                     bytes_written,
@@ -3598,6 +3611,9 @@ impl super::DriveHandle {
                             self.finish_tape_error(op, &mapped);
                             return Err(mapped);
                         }
+                        if !signal.end_of_medium {
+                            self.transport.soft_warning_completed(&cdb, bytes_written);
+                        }
                         self.finish_tape_success(op, started.elapsed());
                         return Ok(WriteUnpositionedOutcome {
                             bytes_written,
@@ -3749,6 +3765,9 @@ impl super::DriveHandle {
                     if let Some(signal) = write_eom_signal(&sense) {
                         match self.read_position_inline() {
                             Ok(position_after) => {
+                                if !signal.end_of_medium {
+                                    self.transport.soft_warning_completed(&cdb, 0);
+                                }
                                 self.finish_tape_success(op, started.elapsed());
                                 return Ok(WriteFilemarksOutcome::from_device_position(
                                     signal.early_warning,
@@ -3919,6 +3938,7 @@ impl super::DriveHandle {
                                     self.defer_pipeline_error_audit(operation, &error);
                                     return Err(error);
                                 }
+                                self.transport.soft_warning_completed(&cdb, 0);
                                 if sense_is_current_recovered(&sense) {
                                     self.finish_tape_recovered(operation, started.elapsed(), sense);
                                 } else {

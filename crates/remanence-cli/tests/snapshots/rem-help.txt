@@ -14,6 +14,7 @@ Commands:
   reset-catalog                  Declare the offline state reset required by an authority-layout change
   daemon                         Query daemon process health and version over Layer 5 gRPC
   op                             Query daemon operation status
+  session                        Show the sessions that hold drives; close an abandoned read session
   catalog                        Query the daemon catalog
   audit                          Query the operation history recorded in the library log
   drive                          Query and mutate daemon drive stewardship state

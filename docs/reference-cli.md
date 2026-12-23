@@ -1450,6 +1450,75 @@ With `--json`, a failed, cancelled, or completion-unknown operation prints a
 `details.operation_id`, and `details.state`, and exits 1. Connection failures
 remain `daemon_client_error`.
 
+### rem session list, rem session close
+
+```text
+rem session list [--endpoint <URI>] [--json] [--busy-after <SECONDS>]
+rem session close <SESSION_ID> [--endpoint <URI>] [--json] [--busy-after <SECONDS>]
+```
+
+Over the daemon's socket, run these commands as root or as the daemon's user.
+If `rem get` warns that a read session failed to close, use the same
+`--endpoint` to look up the session ID in the warning. An abandoned read
+session holds its drive until someone closes it or the daemon restarts.
+
+`list` prints one line per drive assignment with a session ID, or
+`(no sessions)` if there are none.
+
+```text
+<SESSION_ID> <KIND> <STATE> library=<SERIAL> bay=0x<BAY:04x> barcode=<BARCODE> tape=<UUID> opened=<TIME>
+```
+
+A waiting write session adds
+`write_state=<open|checkpointed> last_checkpoint=<TIME> pending_objects=<N>`.
+Times use RFC 3339. Unknown values appear as `-` in text and `null` in JSON.
+
+| State | What the daemon reported |
+|---|---|
+| `waiting` | A read session answered, or a write session answered in the open or checkpointed state. A write client may still be sending an object. |
+| `busy` | A lookup timed out. The session may be in use. |
+| `ended` | The session was missing or the write session was no longer open or checkpointed. |
+| `unknown` | A lookup returned another error. The JSON `detail` field gives the code and message. |
+
+`--busy-after` defaults to 5 seconds and must be at least 1. Both commands
+allow one interval for connection and initial daemon queries together. They
+try a read lookup first and try a write lookup only if the read lookup
+returns `FAILED_PRECONDITION`. Each lookup gets one interval. `list` checks
+all sessions concurrently, so it waits for the daemon for at most three
+intervals in total, excluding scheduling, rendering and output.
+
+With `--json`, the `rem.session.list.v1` list contains `data.sessions`.
+Each entry has `session_id`, `kind` (`read` or `write` when waiting, otherwise
+`null`), `state`, `library_serial`, numeric `bay`, `drive_uuid`, `barcode`,
+`tape_uuid` and `opened_at`. The tape UUID comes from the read reply or,
+for other rows, the drive assignment. Only a waiting write session adds
+`write_state`, `last_checkpoint_at` and the numeric counts
+`pending_checkpoint_objects`, `pending_checkpoint_bytes` and
+`objects_committed`. Only an `unknown` entry adds `detail`.
+
+`close` ends a read session whose client has stopped: the drive is released, and the cartridge stays seated as after any read session's close. Check first that the job which opened the session has ended. The check that the session is waiting is advisory: an earlier read can delay the close while the drive processes it, a read the client starts at the same moment may be refused, and after a successful close the next request using that session is normally refused with `NOT_FOUND: session not found`.
+
+Once sent, the close has no timeout. Success prints
+`closed read session <ID> (library=<SERIAL> bay=0x<BAY:04x> tape=<UUID>)`.
+The `rem.session.close.v1` JSON item contains `session_id`, `kind` (`read`),
+`state` (`closed`), `library_serial`, `bay` and `tape_uuid`.
+
+Refusals exit 1. With `--json` they print a `rem.error.v1` error on stderr.
+
+- `daemon_not_answering` means setup timed out for either command.
+- `session_busy` means the session did not answer in time. If its client
+  has stopped responding, end that client and try again, or restart `rem-daemon`.
+- `write_session_not_closed` means the session is a write session. Ending it
+  can commit pending objects or interrupt an object still arriving. To free
+  its drive, restart `rem-daemon`. On SIGTERM the daemon tries to checkpoint
+  and close each open write session before exiting. A deadline or failure can
+  leave uncommitted work for [recovery after shutdown](guide-troubleshooting.md#a-drive-stays-not-ready-after-a-daemon-crash).
+  A restart also ends every other session in progress.
+- `session_not_open` means the session was missing or no longer open.
+
+For an unknown session state or a failed close, the command reports the
+daemon's error.
+
 <!-- code-anchor: crates/remanence-cli/src/lib.rs crates/remanence-cli/src/tape_closeout.rs crates/remanence-cli/src/tape_finalize.rs crates/remanence-cli/src/tape_inventory.rs crates/remanence-cli/src/tape_read_rate.rs crates/remanence-state/src/state/initialization.rs crates/remanence-api/src/tape_identity.rs crates/remanence-api/src/pool_write/model.rs crates/remanence-api/src/tape_init.rs crates/remanence-state/src/projector/index.rs crates/remanence-state/src/library_runtime.rs crates/remanence-state/src/library_runtime/native_floor.rs crates/remanence-state/src/library_log/fold.rs crates/remanence-cli/src/standalone.rs crates/remanence-api/src/mount_support.rs crates/remanence-state/src/projector/apply.rs crates/remanence-cli/src/top.rs crates/remanence-state/src/library_log/native_view.rs crates/remanence-state/src/rebuild_sources.rs crates/remanence-state/src/state.rs crates/remanence-state/src/tape_log/store.rs crates/remanence-state/src/projector/tape_log_projection.rs @ 35fc920573f5b874c26c0dd9e2c443d43451bca5 -->
 ## Tape lifecycle
 
@@ -2466,6 +2535,21 @@ rem archive build [OPTIONS]
   contents are stored relative to it.
 - `--map <PATH>`, `--source-root <DIR>` and `--map-sha256 <HEX>` take a source map written
   by a trusted planner instead of `--inputs`.
+- `--source-wait-secs <N>` requires `--map`. Give a nonnegative decimal number of
+  seconds shared across all members in this build. The default of 0 disables waiting.
+  For transient errors opening, checking or reading a payload, the build waits
+  1, 2, 4 and then 5 seconds between attempts, up to the remaining allowance.
+  A retry must start before time runs out, so 1 second permits no retry.
+  Time spent recovering counts until the next positive read. A blocking system call
+  can run past the allowance. Planning, extended attributes and output are excluded.
+  The build reopens the source and checks size, inode and modification time against
+  the first successful descriptor check before continuing from the bytes already
+  queued or delivered. The writer verifies the delivered bytes against the map's
+  SHA-256. A new invocation starts from the beginning.
+  After recovery, the success report includes a `source_waits` array with one entry
+  per outage. Each gives the zero-based `member_index`, byte `offset`, last eligible
+  `errno`, elapsed `seconds` including fractions and `outcome` of `"resumed"`.
+  The report omits this array when the build never waited.
 - `--out <PATH>` is the output object file.
 - `--recipient <REMR>`, repeated 2 to 8 times with distinct, nonzero epochs in ascending
   slot order, writes the encrypted envelope. Without it the output is the plaintext

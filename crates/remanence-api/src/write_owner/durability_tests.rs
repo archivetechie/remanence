@@ -1,6 +1,10 @@
 //! Crash exploration through the same in-process write-session engine as the daemon.
 //! Each command, file append, sync, and client receipt captures a restartable cut.
 
+#[cfg(target_os = "linux")]
+#[path = "u8_13_tests.rs"]
+mod u8_13_tests;
+
 #[path = "acceptance_finalization.rs"]
 mod acceptance_finalization;
 
