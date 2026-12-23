@@ -53,6 +53,32 @@ fn prompt(
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }
 
+/// A fallback file number never identifies an original, even with a flag.
+fn bare_repair_id(name: &str) -> Option<&str> {
+    name.strip_prefix("object ").filter(|id| {
+        !id.is_empty()
+            && id
+                .strip_prefix("file ")
+                .is_none_or(|n| n.parse::<u64>().is_err())
+    })
+}
+
+/// One reversible display token. A literal backslash must never introduce
+/// the escape for a different id. Flags and confirmation use the raw string.
+fn quoted_repair_id(id: &str) -> String {
+    let mut token = String::from('"');
+    for ch in id.chars() {
+        match ch {
+            '"' => token.push_str("\\\""),
+            '\\' => token.push_str("\\\\"),
+            ' '..='~' => token.push(ch),
+            _ => token.extend(ch.escape_unicode()),
+        }
+    }
+    token.push('"');
+    token
+}
+
 /// Use the display name only to ask for a statement. The service checks each
 /// bare id against retained placement, including when a name was a fallback.
 #[allow(clippy::too_many_arguments)]
@@ -63,9 +89,11 @@ pub(crate) fn confirm_repair(
     restored: Option<&str>,
     originals: &[String],
     interactive: bool,
+    json_output: bool,
     input: &mut dyn std::io::BufRead,
     err: &mut dyn std::io::Write,
 ) -> Result<pb::SupersedeRepairConfirmation, String> {
+    const PREFIX: &str = "inspection only: nothing was written; ";
     let mut collect = || -> Result<_, String> {
         let phrase = match phrase {
             None if interactive => prompt(
@@ -112,12 +140,7 @@ pub(crate) fn confirm_repair(
             if file.condition() != pb::TornTailCondition::StatementNeeded {
                 continue;
             }
-            let Some(id) = file.name.strip_prefix("object ").filter(|id| {
-                !id.is_empty()
-                    && id
-                        .strip_prefix("file ")
-                        .is_none_or(|n| n.parse::<u64>().is_err())
-            }) else {
+            let Some(id) = bare_repair_id(&file.name) else {
                 return Err(
                     "no object id is available for a required --original-held statement".into(),
                 );
@@ -125,21 +148,39 @@ pub(crate) fn confirm_repair(
             if originals_held.iter().any(|held| held == id) {
                 continue;
             }
-            let shown = display_field(&json!(id));
             if interactive
                 && prompt(
                     input,
                     err,
-                    &format!("Do you hold the original of object {shown}? (yes/no)"),
+                    &format!(
+                        "Do you hold the original of object {}? (yes/no)",
+                        quoted_repair_id(id)
+                    ),
                 )? == "yes"
             {
                 originals_held.push(id.to_owned());
             } else {
-                missing.push(format!("--original-held {shown}"));
+                missing.push(id);
             }
         }
         if !missing.is_empty() {
-            return Err(format!("supply {}", missing.join(" ")));
+            let flags = |display: fn(&str) -> String| {
+                missing
+                    .iter()
+                    .map(|id| format!("--original-held {}", display(id)))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let advice = format!(
+                "supply {} (pass raw ids, without display quoting or escapes)",
+                flags(quoted_repair_id)
+            );
+            if json_output {
+                // Keep the existing JSON error even if the diagnostic fails.
+                let _ = writeln!(err, "{PREFIX}{advice}");
+                return Err(format!("supply {}", flags(|id| display_field(&json!(id)))));
+            }
+            return Err(advice);
         }
         let reference = inspection
             .native_reference
@@ -166,7 +207,7 @@ pub(crate) fn confirm_repair(
             },
         })
     };
-    collect().map_err(|why| format!("inspection only: nothing was written; {why}"))
+    collect().map_err(|why| format!("{PREFIX}{why}"))
 }
 
 /// Keep every wire field, including absent byte measurements as JSON null.
@@ -337,7 +378,10 @@ pub(crate) fn render(tape: &str, inspection: &Value) -> String {
                     writeln!(
                         out,
                         "  {}: {}.",
-                        display_field(&file["name"]),
+                        file["name"].as_str().and_then(bare_repair_id).map_or_else(
+                            || display_field(&file["name"]),
+                            |id| format!("object {}", quoted_repair_id(id)),
+                        ),
                         condition_text(file)
                     )
                     .unwrap();
@@ -438,13 +482,14 @@ mod tests {
         };
         let mut input = std::io::Cursor::new(b"SUPERSEDE TEST\nno\n");
         let mut errors = Vec::new();
-        let binding = confirm_repair(
+        let binding = confirm_for_test(
             "SUPERSEDE TEST",
             &inspection,
             None,
             None,
             &[],
             true,
+            false,
             &mut input,
             &mut errors,
         )
@@ -478,12 +523,13 @@ mod tests {
                 panic!("non-interactive consume");
             }
         }
-        let error = confirm_repair(
+        let error = confirm_for_test(
             "SUPERSEDE TEST",
             &inspection,
             None,
             None,
             &[],
+            false,
             false,
             &mut NoRead,
             &mut Vec::new(),
@@ -493,5 +539,167 @@ mod tests {
             error,
             "inspection only: nothing was written; supply --confirm-supersede \"SUPERSEDE TEST\""
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn confirm_for_test(
+        expected: &str,
+        inspection: &pb::TornTailInspection,
+        phrase: Option<&str>,
+        restored: Option<&str>,
+        originals: &[String],
+        interactive: bool,
+        json_output: bool,
+        input: &mut dyn std::io::BufRead,
+        err: &mut dyn std::io::Write,
+    ) -> Result<pb::SupersedeRepairConfirmation, String> {
+        confirm_repair(
+            expected,
+            inspection,
+            phrase,
+            restored,
+            originals,
+            interactive,
+            json_output,
+            input,
+            err,
+        )
+    }
+
+    #[test]
+    fn repair_id_display() {
+        let mut inspection = pb::TornTailInspection {
+            site: "inspection".into(),
+            path: pb::SupersedePath::Repair as i32,
+            native_reference: Some(pb::SupersedeNativeReference {
+                sequence: Some(7),
+                record_digest: Some(vec![3; 32]),
+                binding: Some(pb::supersede_native_reference::SupersedePreviewBinding {
+                    session_id: Some(vec![4; 16]),
+                    cursor_partition: Some(0),
+                    cursor_lba: Some(12),
+                }),
+            }),
+            stretch: Some(pb::TornTailStretch {
+                files: vec![pb::TornTailStretchFile {
+                    condition: pb::TornTailCondition::StatementNeeded as i32,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let confirm = |inspection: &_, originals: &[String], answer: &str| {
+            let mut err = Vec::new();
+            let result = confirm_for_test(
+                "SUPERSEDE TEST",
+                inspection,
+                Some("SUPERSEDE TEST"),
+                Some("no"),
+                originals,
+                !answer.is_empty(),
+                false,
+                &mut answer.as_bytes(),
+                &mut err,
+            );
+            (result, String::from_utf8(err).unwrap())
+        };
+        for (raw, token) in [
+            (
+                "12345678-1234-4234-8234-123456789abc",
+                r#""12345678-1234-4234-8234-123456789abc""#,
+            ),
+            (" a ", r#"" a ""#),
+            ("a\"b", r#""a\"b""#),
+            ("a\\b", r#""a\\b""#),
+            ("a\nb", r#""a\u{a}b""#),
+            (r"a\u{a}b", r#""a\\u{a}b""#),
+            ("a?b", r#""a?b""#),
+            ("a\rb", r#""a\u{d}b""#),
+            ("a\tb", r#""a\u{9}b""#),
+            ("a\x1bb", r#""a\u{1b}b""#),
+            ("a\x7fb", r#""a\u{7f}b""#),
+            ("a\u{85}b", r#""a\u{85}b""#),
+            ("a\u{2028}b", r#""a\u{2028}b""#),
+            ("a\u{2029}b", r#""a\u{2029}b""#),
+            ("a\u{202e}b", r#""a\u{202e}b""#),
+            ("a\u{200d}b", r#""a\u{200d}b""#),
+            ("a\u{1f680}b", r#""a\u{1f680}b""#),
+            ("~é", r#""~\u{e9}""#),
+            ("e\u{301}", r#""e\u{301}""#),
+        ] {
+            let name = format!("object {raw}");
+            inspection.stretch.as_mut().unwrap().files[0]
+                .name
+                .clone_from(&name);
+            let value = inspection_json(&inspection);
+            let preview = render("TEST", &value);
+            let line = preview
+                .split_once("Files with data in the stretch:\n")
+                .unwrap()
+                .1
+                .split_once("Path a repair would take:")
+                .unwrap()
+                .0;
+            assert_eq!(line, format!("  object {token}: no copy on another tape that a repair may rely on; a repair would need your statement about it.\n"));
+            assert!(token.bytes().all(|b| (32..=126).contains(&b)) && seen.insert(token));
+            assert_eq!(value["stretch"]["files"][0]["name"], name);
+            let prompt = format!("Do you hold the original of object {token}? (yes/no) ");
+            let missing = format!("inspection only: nothing was written; supply --original-held {token} (pass raw ids, without display quoting or escapes)");
+            let (declined, asked) = confirm(&inspection, &[], "no\n");
+            assert_eq!(asked, prompt);
+            assert_eq!(declined.unwrap_err(), missing);
+            let (accepted, asked) = confirm(&inspection, &[], "yes\n");
+            assert_eq!(asked, prompt);
+            assert_eq!(accepted.unwrap().originals_held, [raw]);
+            let (explicit, asked) = confirm(&inspection, &[raw.into()], "");
+            assert!(asked.is_empty());
+            assert_eq!(explicit.unwrap().originals_held, [raw]);
+            assert_eq!(
+                confirm(&inspection, &[token.into()], "").0.unwrap_err(),
+                missing
+            );
+            if raw == "a\nb" {
+                // A failed stderr write must leave the JSON error intact.
+                let masked = confirm_for_test(
+                    "SUPERSEDE TEST",
+                    &inspection,
+                    Some("SUPERSEDE TEST"),
+                    Some("no"),
+                    &[],
+                    false,
+                    true,
+                    &mut &b""[..],
+                    &mut &mut [][..],
+                )
+                .unwrap_err();
+                assert_eq!(
+                    masked,
+                    "inspection only: nothing was written; supply --original-held a?b"
+                );
+                assert_eq!(
+                    confirm(&inspection, &[r"a\u{a}b".into()], "")
+                        .0
+                        .unwrap_err(),
+                    missing
+                );
+            }
+        }
+        for name in [
+            "",
+            "object ",
+            "file 1",
+            "object file 1",
+            "object file 18446744073709551615",
+        ] {
+            inspection.stretch.as_mut().unwrap().files[0].name = name.into();
+            let preview = render("TEST", &inspection_json(&inspection));
+            assert!(preview.contains(&format!("  {name}: no copy on another tape")));
+            let id = name.strip_prefix("object ").unwrap_or(name);
+            let (answer, asked) = confirm(&inspection, &[id.into()], "yes\n");
+            assert!(asked.is_empty());
+            assert_eq!(answer.unwrap_err(), "inspection only: nothing was written; no object id is available for a required --original-held statement");
+        }
     }
 }

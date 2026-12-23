@@ -109,6 +109,7 @@ fn run_connected(
                 args.restored_state.as_deref(),
                 &args.original_held,
                 std::io::stdin().is_terminal(),
+                false,
                 input,
                 err,
             )?);
@@ -714,10 +715,10 @@ Shape: {description}.
 Saved stretch before the boundary: 20 positions from block 80, all read back.
 Files with data in the stretch:
   parity_map file 1: parity data; needs no other copy.
-  object saved: another copy on tape copy??A, latest verification complete at time??Z.
-  object other: another copy on tape B, latest verification not recorded as complete.
-  object unnamed: another copy on tape unknown, latest verification not recorded as complete.
-  object left?middle?right: no copy on another tape that a repair may rely on; a repair would need your statement about it.
+  object \"saved\": another copy on tape copy??A, latest verification complete at time??Z.
+  object \"other\": another copy on tape B, latest verification not recorded as complete.
+  object \"unnamed\": another copy on tape unknown, latest verification not recorded as complete.
+  object \"left\\u{{a}}middle\\u{{2028}}right\": no copy on another tape that a repair may rely on; a repair would need your statement about it.
   tape_index_replica file 6: not covered by a repair in this build.
 Path a repair would take: repair.
 {last}
@@ -841,7 +842,7 @@ Shape: not classified.";
             }
         );
         assert_eq!(code, ExitCode::FAILURE);
-        assert!(out.contains("  object retained: no copy on another tape"));
+        assert!(out.contains("  object \"retained\": no copy on another tape"));
         assert!(out.contains("C is the committed boundary at block 100. The repair will record the end of data again after the filemark at C−1, discarding everything after C.
 If an orchestrator wrote this tape, the repair runs on your statement only.
 Looking after C on each call can take minutes, up to 3,600 s. Reload time is unmeasured.
@@ -856,9 +857,9 @@ The final SPACE to end of data can take up to 3,600 s.\nerror: "),"{err}");
             (
                 Some("no"),
                 &["object retained", "second"][..],
-                "--original-held retained",
+                "--original-held \"retained\"",
             ),
-            (Some("no"), &["retained"][..], "--original-held second"),
+            (Some("no"), &["retained"][..], "--original-held \"second\""),
         ] {
             let (code, _, err, requests) =
                 catalog_with_answers(preview.clone(), phrase, answer, originals);
@@ -1019,7 +1020,12 @@ The final SPACE to end of data can take up to 3,600 s.\nerror: "),"{err}");
             if !whole {
                 cases.extend([
                     (phrase, None, &[][..], Some("--restored-state")),
-                    (phrase, Some("no"), &[][..], Some("--original-held saved")),
+                    (
+                        phrase,
+                        Some("no"),
+                        &[][..],
+                        Some("--original-held \"saved\""),
+                    ),
                 ]);
             }
             cases.push((
