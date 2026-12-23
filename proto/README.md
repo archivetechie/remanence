@@ -144,9 +144,11 @@ both library and standalone actors. It echoes `preview_reference`
 (`SupersedeNativeReference`): sequence, record digest and `SupersedePreviewBinding`
 with session ID and cursor partition/LBA. It also carries `RestoredStateAnswer`,
 requested `originals_held`, `SupersedePath` and shape. Confirmation still requires
-the exact phrase, observed tape-log sequence and matching findings. Missing or
-malformed native reference fields and changed dependencies refuse with
-`TailPreviewStale`; a changed path refuses with `TailPreviewPathChanged`.
+the exact phrase, observed tape-log sequence and matching findings. At the
+native reference check, missing, malformed or changed reference fields give
+`TailPreviewStale`. A changed path gives `TailPreviewPathChanged`. The server
+assesses protection afresh. It can accept a different eligible copy or refuse
+on condition or statement checks.
 The CLI stops an incomplete reference locally before sending confirmation.
 Restored state refuses repair; statements must cover exactly the requested IDs.
 
@@ -162,14 +164,20 @@ replies. Pathless inspection has no repair binding or confirmation phrase.
 
 An eligible torn-tail confirmation with no repair payload refuses with
 `SupersedeInspectionOnly: torn-tail inspection cannot confirm a repair without its binding`.
-A pathless discard refusal remains distinct: confirmation cannot authorize
-repair of an ineligible inspection. Both actors preserve these response shapes.
+A pathless inspection cannot authorize discard. Without a repair payload the
+server refuses confirmation with
+`SupersedeInspectionOnly: torn-tail inspection cannot confirm a discard`. With
+a repair payload it returns `TailPreviewPathChanged`. Both actors preserve
+these response shapes.
 
 At site `inspection`, `file_start_lba` and `failing_lba` both identify the single
 boundary READ. A whole block gives `blocks_read = 1`, a partial or empty read
-gives zero. `shape` (12) distinguishes a torn file, a closeout sidecar and
-nothing readable. Only the first two include a SPACE check for a closing
-filemark. `stretch` (13) supplies the first position and count, including
+gives zero. For `REPAIR`, `shape` (12) distinguishes a torn file, a closeout
+sidecar and nothing readable. Only the first two include a SPACE check for a
+closing filemark. For `COMPLETION` and bound `WHOLE_END` previews and for
+`COMPLETION` success, the READ measures end of data, `shape` is
+`TORN_TAIL_SHAPE_UNSPECIFIED` (0) and `rerun` is true. `stretch` (13) supplies
+the first position and count, including
 filemarks, and lists only files with data blocks in that interval.
 `TornTailStretchFile` carries the exact catalogue name (1) and condition (2).
 Parity needs no copy. An object needs a statement unless it has an eligible

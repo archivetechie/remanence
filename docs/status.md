@@ -68,8 +68,8 @@ records the history.
 
 For the 0.2.0 release, `rem --version`, `rem-debug --version` and
 `rem-daemon --version` report 0.2.0. A source or test build reports its
-workspace version, which need not match a release label; use its audit build
-identity to identify the source.
+workspace version, which need not match a release label. Check the audit build
+identity for a source revision when available.
 
 The format specifications are versioned separately from the software and are
 at 1.0: REM-OBJECT Core Format 1.0, REM-ENCRYPT 1.0 and REM-PARITY 1.0.

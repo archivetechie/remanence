@@ -496,10 +496,11 @@ start. A drive whose host connection is down does not cause this identity
 refusal.
 
 A write, finalize or tail replacement on a standalone drive that ends in a
-write fence also holds the drive, except for the tape-only append-admission
-repair fences (`repair` and `repair-failure`) of cause
-`append_admission_refused`. An active repair handles its own failure rather
-than using abandoned-write settlement to hold the drive. A separate
+write fence also holds the drive, except for fences with cause
+`append_admission_refused`. An append-admission refusal fences only the tape.
+This includes `repair` and `repair-failure`. While the `repair` fence is
+active, the repair handles its own failures without placing a drive hold
+through abandoned-write settlement. A separate
 session-suffix contradiction or ambiguous publication can still hold it.
 Outside that exception, the hold also applies when the tape fence cannot be
 recorded and when a read during the write contradicts what was recorded.

@@ -303,6 +303,8 @@ the data is validated. Compare the restored file with the source.
 
 ## 5. Finalize, verify and eject
 
+Repair a torn tape before you finalize it.
+
 **Finalizing** writes the tape's closing index, the terminal index, three times
 at the end of the tape, so that another machine can find the files without your
 catalog. Each copy is a terminal replica. Finalizing permanently closes the
@@ -435,10 +437,11 @@ tape admission and tail checks. Live drive status lists only sessions open now,
 so it does not show the crash-left session.
 
 A write, finalize or tail replacement on a standalone drive that ends in a
-write fence also holds the drive, except for the tape-only append-admission
-repair fences (`repair` and `repair-failure`) of cause
-`append_admission_refused`. An active repair handles its own failure rather
-than using abandoned-write settlement to hold the drive. A separate
+write fence also holds the drive, except for fences with cause
+`append_admission_refused`. An append-admission refusal fences only the tape.
+This includes `repair` and `repair-failure`. While the `repair` fence is
+active, the repair handles its own failures without placing a drive hold
+through abandoned-write settlement. A separate
 session-suffix contradiction or ambiguous publication can still hold it.
 Outside that exception, the hold also applies when the tape fence cannot be
 recorded and when a read during the write contradicts what was recorded.
