@@ -189,5 +189,7 @@ mod tail_recovery;
 pub(crate) use tail_recovery::supersede_mounted_tail;
 #[cfg(test)]
 pub(crate) use tail_recovery::{
-    before_release, cut_after_ack, cut_after_recovery_effect, fault_before_preflight,
+    before_release, cut_after_ack, cut_after_recovery_effect, cut_after_repair_fence,
+    cut_after_repair_write, cut_after_rule_four, cut_before_release, cut_before_repair_write,
+    cut_inside_records, fault_before_preflight,
 };

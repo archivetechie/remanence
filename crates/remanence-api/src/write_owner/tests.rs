@@ -21380,13 +21380,41 @@ pub(crate) struct Plr2bwSeated {
     tx: mpsc::Sender<DriveCommand>,
     serial: String,
     _store: CalibrationControlStore,
+    reconcile: Option<Box<remanence_library::LibraryHandle>>,
 }
 impl Plr2bwSeated {
     pub(crate) fn new(state: &StateHandle, mut library: remanence_library::LibraryHandle) -> Self {
+        Self::start(state, &mut library)
+    }
+
+    /// Keep a changer peer for the explicit startup resolution in section 6.
+    pub(crate) fn with_reconciliation(
+        state: &StateHandle,
+        mut library: remanence_library::LibraryHandle,
+    ) -> Self {
+        library.set_motion_authority(Arc::new(state.library_runtime()));
+        let mut seated = Self::start(state, &mut library);
+        seated.reconcile = Some(Box::new(library));
+        seated
+    }
+
+    pub(crate) fn reconcile_unload(&mut self) {
+        self.reconcile
+            .as_mut()
+            .unwrap()
+            .reconcile_startup_motion()
+            .unwrap();
+    }
+
+    pub(crate) fn volume_store(&self) -> &CalibrationControlStore {
+        &self._store
+    }
+
+    fn start(state: &StateHandle, library: &mut remanence_library::LibraryHandle) -> Self {
         let serial = library.library().serial.clone();
         let cfg = test_state_write_owner_config(
             state,
-            &library,
+            library,
             library_snapshot_cell(library.library().clone()),
         );
         let drive = library.open_drive(0x100, &cfg.policy).unwrap();
@@ -21396,6 +21424,7 @@ impl Plr2bwSeated {
             tx,
             serial,
             _store: store,
+            reconcile: None,
         }
     }
     pub(crate) async fn call(

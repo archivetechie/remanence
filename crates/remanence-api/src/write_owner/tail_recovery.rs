@@ -2170,6 +2170,9 @@ pub(crate) fn supersede_mounted_tail(
                     (receipt.sequence, Some(durable))
                 };
 
+                #[cfg(test)]
+                repair_cut(library, RepairCut::Fence)?;
+
                 // Step 3. Check only the publication this repair would need.
                 let crash_time = summary
                     .open_session
@@ -2286,6 +2289,9 @@ pub(crate) fn supersede_mounted_tail(
                     announce("Locating the committed filemark.");
                     let proof = final_approach(drive, tape_uuid, cursor)?;
 
+                    #[cfg(test)]
+                    repair_cut(library, RepairCut::BeforeWrite)?;
+
                     // Step 7. The decision runs without issuing commands. Arm only
                     // when the final two whole readings agree.
                     announce("Checking the stretch conditions and writing one filemark.");
@@ -2340,6 +2346,10 @@ pub(crate) fn supersede_mounted_tail(
                         Ok(_) => Ok(()),
                     }
                 };
+                #[cfg(test)]
+                if path != SupersedePath::Completion && write_result.is_ok() {
+                    repair_cut(library, RepairCut::AfterWrite)?;
+                }
                 // Step 8. This proof also decides informational EW/EOM success.
                 let result = write_result.and_then(|()| {
                     announce(concat!(
@@ -2370,8 +2380,15 @@ pub(crate) fn supersede_mounted_tail(
                     ));
                 }
 
+                #[cfg(test)]
+                repair_cut(library, RepairCut::RuleFour)?;
+
                 // Step 9. Verify the record selected by the actual receipt
                 // before publishing a citation, while retaining this lease.
+                #[cfg(test)]
+                let mut records_cut = Ok(());
+                #[cfg(test)]
+                let mut appended = false;
                 let publication = (|| {
                     if let Some(time) = crash_time {
                         if !receipt.synced
@@ -2394,6 +2411,10 @@ pub(crate) fn supersede_mounted_tail(
                                 std::iter::empty(),
                             )
                             .map_err(|e| e.to_string())?;
+                        #[cfg(test)]
+                        {
+                            appended = true;
+                        }
                     } else if !summary.last_session_end.as_ref().is_some_and(|end| {
                         end.session_id == session_id
                             && end.cursor.partition == cursor.partition
@@ -2403,10 +2424,25 @@ pub(crate) fn supersede_mounted_tail(
                         lease
                             .record_session_tail_eod(cursor.lba)
                             .map_err(|e| e.to_string())?;
+                        #[cfg(test)]
+                        {
+                            appended = true;
+                        }
+                    }
+                    // Only a new record can split publication. Propagate a process
+                    // cut separately from errors requiring abandonment checks.
+                    #[cfg(test)]
+                    if appended {
+                        records_cut = repair_cut(library, RepairCut::Records);
+                        if records_cut.is_err() {
+                            return Ok(());
+                        }
                     }
                     discard_suffix(&mut lease)?;
                     Ok::<_, String>(())
                 })();
+                #[cfg(test)]
+                records_cut?;
                 if let Err(error) = publication {
                     if lease.ensure_abandonment_allowed().is_err() {
                         crate::write_owner::raise_tape_io_fence(
@@ -2430,6 +2466,8 @@ pub(crate) fn supersede_mounted_tail(
                 index
                     .project_tape_log(&lease.freeze().map_err(crate::status_from_state_error)?)
                     .map_err(crate::status_from_state_error)?;
+                #[cfg(test)]
+                repair_cut(library, RepairCut::BeforeRelease)?;
                 // Step 10. Resolve the whole entry set before releasing any
                 // candidate. The repair's own fence is always last.
                 release_recovery_fences(
@@ -2879,6 +2917,77 @@ fn run_before_release(library: &LibraryRuntime) {
     if let Some(action) = hook {
         action();
     }
+}
+
+/// Section 6 cuts are one-shot and scoped to the library under test.
+/// Only the post-write cut may also interrupt the model's deferred EOD.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum RepairCut {
+    Fence,
+    BeforeWrite,
+    AfterWrite,
+    RuleFour,
+    Records,
+    BeforeRelease,
+}
+
+#[cfg(test)]
+type RepairCuts = std::collections::HashMap<(lib::Id, RepairCut), Option<ReleaseHook>>;
+
+#[cfg(test)]
+static REPAIR_CUTS: std::sync::LazyLock<std::sync::Mutex<RepairCuts>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+fn arm_repair_cut(id: lib::Id, at: RepairCut, action: Option<ReleaseHook>) {
+    assert!(REPAIR_CUTS
+        .lock()
+        .unwrap()
+        .insert((id, at), action)
+        .is_none());
+}
+
+#[cfg(test)]
+pub(crate) fn cut_after_repair_fence(id: lib::Id) {
+    arm_repair_cut(id, RepairCut::Fence, None);
+}
+#[cfg(test)]
+pub(crate) fn cut_before_repair_write(id: lib::Id) {
+    arm_repair_cut(id, RepairCut::BeforeWrite, None);
+}
+#[cfg(test)]
+pub(crate) fn cut_after_repair_write(id: lib::Id, action: Option<ReleaseHook>) {
+    arm_repair_cut(id, RepairCut::AfterWrite, action);
+}
+#[cfg(test)]
+pub(crate) fn cut_after_rule_four(id: lib::Id) {
+    arm_repair_cut(id, RepairCut::RuleFour, None);
+}
+#[cfg(test)]
+pub(crate) fn cut_inside_records(id: lib::Id) {
+    arm_repair_cut(id, RepairCut::Records, None);
+}
+#[cfg(test)]
+pub(crate) fn cut_before_release(id: lib::Id) {
+    arm_repair_cut(id, RepairCut::BeforeRelease, None);
+}
+
+#[cfg(test)]
+fn repair_cut(library: &LibraryRuntime, at: RepairCut) -> Result<(), tonic::Status> {
+    let action = REPAIR_CUTS
+        .lock()
+        .unwrap()
+        .remove(&(library.manifest().library_uuid(), at));
+    let Some(action) = action else { return Ok(()) };
+    if let Some(action) = action {
+        action();
+    }
+    let mut status = tonic::Status::unavailable(format!("injected repair cut at {at:?}"));
+    status
+        .metadata_mut()
+        .insert("remanence-test-crash-cut", "true".parse().unwrap());
+    Err(status)
 }
 
 /// Per-library test cut: parallel fixtures cannot consume another runtime's cut.
