@@ -444,7 +444,8 @@ picks one.
 Allow several hours, and leave the command to finish: do not interrupt it,
 and do not give it a short time-out from a script. Each library call reserves
 a drive and releases the reservation before returning. When the daemon knows
-the home slot, it parks the cartridge and schedules idle dismount. Operator
+the home slot, it parks the cartridge. It schedules idle dismount if
+`daemon.drive_idle_unload_seconds` is greater than zero. Operator
 input separates the preview call from the confirmed call.
 
 The measurements below are components from one standalone LTO-6 drive,
