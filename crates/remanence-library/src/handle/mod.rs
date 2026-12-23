@@ -267,14 +267,19 @@ impl DriveBaseline {
             let missing = element.drive_serial.is_none();
             if !warned.swap(missing, Ordering::Relaxed) && missing {
                 tracing::warn!(
-                    library_serial = %self.library_serial, bay = *addr, baseline_serial = %serial,
+                    library_serial = %self.library_serial, bay = %format_args!("0x{addr:04x}"), baseline_serial = %serial,
                     "drive serial missing from element status"
                 );
             }
         }
     }
 
-    fn check(&self, found: &Library, addresses: &[u16]) -> Result<(), MoveError> {
+    fn check(
+        &self,
+        found: &Library,
+        addresses: &[u16],
+        allow_missing: bool,
+    ) -> Result<(), MoveError> {
         for &addr in addresses {
             let Some((_, expected, _)) = self.bays.iter().find(|(bay, ..)| *bay == addr) else {
                 continue;
@@ -286,7 +291,9 @@ impl DriveBaseline {
                 .find(|bay| bay.element_address == addr)
                 .expect("reconciled drive bay");
             let actual = bay.installed.as_ref().map(|drive| drive.serial.as_str());
-            if actual != expected.as_deref() {
+            if actual != expected.as_deref()
+                && !(allow_missing && actual.is_none() && expected.is_some())
+            {
                 let describe = |serial: Option<&str>| match serial {
                     Some(serial) => format!("{serial:?}"),
                     None => "unresolved".to_owned(),
@@ -294,7 +301,11 @@ impl DriveBaseline {
                 return Err(MoveError::new(crate::MoveErrorKind::InventoryChanged {
                     addr,
                     expected: format!("drive bay serial {}", describe(expected.as_deref())),
-                    found: format!("drive serial {}. Stop the tape service, check the drives, restart it and verify the serial", describe(actual)),
+                    found: if actual.is_none() && expected.is_some() {
+                        "drive serial unresolved. Retry; if it persists, check that the drive is powered and reports its serial, then restart the tape service".into()
+                    } else {
+                        format!("drive serial {}. Stop the tape service, check the drives, restart it and verify the serial", describe(actual))
+                    },
                 }));
             }
         }
@@ -634,10 +645,14 @@ impl ChangerHandle {
         self.refresh_transport_full = new_es
             .by_type(remanence_scsi::ElementType::MediumTransport)
             .any(|element| element.full);
-        self.baseline.observe(&new_es);
-        match ops::reconcile(&self.library, new_es) {
+        match ops::reconcile(&self.library, new_es.clone()) {
             Ok((mut new_lib, warnings)) => {
-                self.baseline.retain_missing(&self.library, &mut new_lib);
+                self.baseline.observe(&new_es);
+                let prior = lock_drive_shared(&self.shared)
+                    .inventory
+                    .clone()
+                    .unwrap_or_else(|| self.library.clone());
+                self.baseline.retain_missing(&prior, &mut new_lib);
                 self.library = new_lib;
                 lock_drive_shared(&self.shared).inventory = Some(self.library.clone());
                 self.clear_dirty();
@@ -801,10 +816,14 @@ impl ChangerHandle {
             }
         };
 
-        self.baseline.observe(&new_es);
-        match ops::reconcile(&self.library, new_es) {
+        match ops::reconcile(&self.library, new_es.clone()) {
             Ok((mut new_lib, warnings)) => {
-                self.baseline.retain_missing(&self.library, &mut new_lib);
+                self.baseline.observe(&new_es);
+                let prior = lock_drive_shared(&self.shared)
+                    .inventory
+                    .clone()
+                    .unwrap_or_else(|| self.library.clone());
+                self.baseline.retain_missing(&prior, &mut new_lib);
                 let duration = started.elapsed();
                 self.library = new_lib;
                 lock_drive_shared(&self.shared).inventory = Some(self.library.clone());
@@ -926,9 +945,11 @@ impl ChangerHandle {
             })
         );
         if unresolved {
-            planned = self
-                .check_elements(&[src, dst])
-                .and_then(|()| ops::plan_move(&self.library, src, dst));
+            match self.check_elements(&[src, dst]) {
+                Ok(()) => planned = ops::plan_move(&self.library, src, dst),
+                Err(error) if matches!(error.kind, crate::MoveErrorKind::ScsiError(_)) => {}
+                Err(error) => planned = Err(error),
+            }
         }
         let plan = match planned {
             Ok(p) => p,
@@ -1477,7 +1498,6 @@ impl LibraryHandle {
 
     /// Borrow the pure-changer core behind this facade.
     pub fn changer(&self) -> &ChangerHandle {
-        self.baseline_fixed.store(true, Ordering::Relaxed);
         &self.changer
     }
 
@@ -3183,12 +3203,13 @@ impl DriveHandle {
         let observation = match self.endpoint.durable_key().expect("durable motion") {
             DriveKey::Bay { bay, .. } => {
                 let bay = *bay;
-                check_shared_elements(
+                check_shared_elements_inner(
                     &self.shared,
                     self.baseline.as_deref().expect("library drive"),
                     &[bay],
                     true,
                     None,
+                    true,
                 )
                 .map_err(|error| error.to_string())
                 .map(|()| lock_drive_shared(&self.shared).inventory.clone())
@@ -3726,6 +3747,18 @@ fn check_shared_elements(
     check_identity: bool,
     unload: Option<AuditOp>,
 ) -> Result<(), MoveError> {
+    check_shared_elements_inner(shared, baseline, addresses, check_identity, unload, false)
+}
+
+/// Confirmation permits a missing serial; pre-command checks require it.
+fn check_shared_elements_inner(
+    shared: &Arc<Mutex<DriveShared>>,
+    baseline: &DriveBaseline,
+    addresses: &[u16],
+    check_identity: bool,
+    unload: Option<AuditOp>,
+    allow_missing: bool,
+) -> Result<(), MoveError> {
     if addresses.is_empty() {
         return Ok(());
     }
@@ -3752,8 +3785,7 @@ fn check_shared_elements(
             .dirty
             .mark(DirtyCause::CompletionUnknown)
     })?;
-    baseline.observe(&data);
-    let (mut found, warnings) = ops::reconcile(&expected, data).map_err(|err| {
+    let (mut found, warnings) = ops::reconcile(&expected, data.clone()).map_err(|err| {
         lock_drive_shared(shared)
             .dirty
             .mark(DirtyCause::CompletionUnknown);
@@ -3763,12 +3795,17 @@ fn check_shared_elements(
             found: err.to_string(),
         })
     })?;
+    baseline.observe(&data);
     let mut refusal = if check_identity {
-        baseline.check(&found, addresses).err()
+        baseline.check(&found, addresses, allow_missing).err()
     } else {
         None
     };
-    baseline.retain_missing(&expected, &mut found);
+    let prior = lock_drive_shared(shared)
+        .inventory
+        .clone()
+        .unwrap_or_else(|| expected.clone());
+    baseline.retain_missing(&prior, &mut found);
     lock_drive_shared(shared).inventory = Some(found.clone());
     if !warnings.is_empty() {
         fire_warnings(

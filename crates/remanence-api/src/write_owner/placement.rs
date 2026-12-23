@@ -52,18 +52,18 @@ impl LibraryOpener {
     pub(super) fn attach(
         &self,
         handle: LibraryHandle,
-        discovered: &Library,
+        _discovered: &Library,
     ) -> Result<LibraryHandle, String> {
         let baseline = match &self.baseline {
             Some(baseline) => baseline.clone(),
-            // Unit fixtures can assemble an actor directly without pool startup.
+            // Direct actor fixtures keep the baseline of their opened inventory.
             #[cfg(test)]
-            None => DriveBaseline::from_library(discovered),
+            None => return Ok(handle),
             #[cfg(not(test))]
             None => {
                 return Err(format!(
                     "missing startup drive baseline for library {}",
-                    discovered.serial
+                    _discovered.serial
                 ))
             }
         };

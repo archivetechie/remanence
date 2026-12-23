@@ -9440,6 +9440,9 @@ mod recovery_confirmation_tests {
     }
     mod swap {
         use super::*;
+        // These tests share tracing callsites with thread-local subscribers.
+        // Keep capture registration and observation in one serialized fixture.
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
         use crate::{MoveErrorKind, RescanWarning};
         const BAY: u16 = 0x100;
         const SLOT: u16 = 0x400;
@@ -9607,17 +9610,230 @@ mod recovery_confirmation_tests {
             assert_eq!(count(&log, 0xa5), 0);
             assert_eq!(events.lock().unwrap().len(), 3);
         }
+        /// Authority fixture for successful inventory-owned bay confirmation.
+        #[derive(Default)]
+        struct BayAuthority(Mutex<MotionState>);
+        impl MotionAuthority for BayAuthority {
+            fn requires_reconciliation(&self, command: &MotionCommand) -> bool {
+                let mut state = self.0.lock().unwrap();
+                state.queries.push(command.clone());
+                state
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| endpoint(pending) == endpoint(command))
+            }
+
+            fn reconcile_standalone(&self, key: &DriveKey) -> Result<(), MotionAuthorityError> {
+                let mut state = self.0.lock().unwrap();
+                assert_eq!(
+                    endpoint(state.pending.as_ref().expect("pending startup intent")),
+                    key
+                );
+                state.reconciled += 1;
+                state.pending = None;
+                Ok(())
+            }
+
+            fn intent(
+                &self,
+                command: &MotionCommand,
+                context: &MotionContext,
+            ) -> Result<MotionTicket, MotionAuthorityError> {
+                assert_eq!(context.load_confirmation, LoadConfirmation::Inventory);
+                let mut state = self.0.lock().unwrap();
+                assert!(state.pending.is_none());
+                state.pending = Some(command.clone());
+                Ok(MotionTicket {
+                    sequence: 1,
+                    record_uuid: [1; 16],
+                })
+            }
+
+            fn failed(
+                &self,
+                _: MotionTicket,
+                _: &CompletionEvidence,
+            ) -> Result<(), MotionAuthorityError> {
+                panic!("fixture LOAD/UNLOAD completes successfully");
+            }
+
+            fn unconfirmed(&self, pending: &PendingMotion) -> Result<(), MotionAuthorityError> {
+                let mut state = self.0.lock().unwrap();
+                assert_eq!(state.pending.as_ref(), Some(&pending.command));
+                state.unconfirmed += 1;
+                Ok(())
+            }
+
+            fn confirm_inventory(
+                &self,
+                pending: &PendingMotion,
+                observed: &Library,
+            ) -> Result<(), MotionAuthorityError> {
+                assert_eq!(
+                    observed.drive_bays[0].installed.as_ref().unwrap().serial,
+                    "DRV_A"
+                );
+                self.confirm_standalone(pending)
+            }
+
+            fn confirm_standalone(
+                &self,
+                pending: &PendingMotion,
+            ) -> Result<(), MotionAuthorityError> {
+                let mut state = self.0.lock().unwrap();
+                assert_eq!(state.pending.as_ref(), Some(&pending.command));
+                state.confirmed += 1;
+                state.pending = None;
+                Ok(())
+            }
+
+            fn confirm_readiness(
+                &self,
+                _: &PendingMotion,
+                _: &crate::MediaReadiness,
+                _: Duration,
+            ) -> Result<(), MotionAuthorityError> {
+                panic!("fixture motion is inventory-owned");
+            }
+
+            fn ensure_motion_allowed(&self) -> Result<(), MotionAuthorityError> {
+                Ok(())
+            }
+        }
+        /// FR1: rejected layouts must neither warn nor rearm warning history.
+        #[test]
+        fn swap_r1_rejected_layout_has_no_transition() {
+            let _fixture_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            for route in 0..3 {
+                let a = initial();
+                let (mut h, physical, _) = fixture(&a, a.clone(), vec![], None);
+                let mut invalid = a.clone();
+                invalid.slots[0].element_address += 1;
+                invalid.drive_bays[0].installed = None;
+                *physical.lock().unwrap() = invalid;
+                match route {
+                    0 => {
+                        h.refresh().unwrap();
+                    }
+                    1 => {
+                        assert!(h.rescan().is_err());
+                    }
+                    _ => {
+                        assert!(h.changer_mut().check_elements(&[SLOT]).is_err());
+                    }
+                }
+                assert!(
+                    !h.changer.baseline.bays[0].2.load(Ordering::Relaxed),
+                    "rejected route {route} recorded absence"
+                );
+            }
+        }
+
+        /// FR1: an issued command confirms on occupancy if only DVCID is missing.
+        #[test]
+        fn swap_r1_missing_serial_confirms_issued_command() {
+            let _fixture_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut a = initial();
+            ops::apply_move(&mut a, SLOT, BAY).unwrap();
+            let mut missing = a.clone();
+            missing.drive_bays[0].installed = None;
+            for load in [true, false] {
+                let (live, next) = if load {
+                    (missing.clone(), vec![])
+                } else {
+                    (a.clone(), vec![missing.clone()])
+                };
+                let (mut h, _, log) = fixture(&a, live, next, None);
+                let authority = Arc::new(BayAuthority::default());
+                h.set_motion_authority(authority.clone());
+                let mut d = h.open_drive(BAY, &policy()).unwrap();
+                if load { d.load() } else { d.unload() }.unwrap();
+                assert_eq!(authority.0.lock().unwrap().confirmed, 1);
+                assert_eq!(authority.0.lock().unwrap().unconfirmed, 0);
+                assert_eq!(count(&log, 0x1b), 1);
+                assert_eq!(
+                    d.observed_library().unwrap().drive_bays[0].installed,
+                    a.drive_bays[0].installed
+                );
+            }
+        }
+
+        /// FR1: a persistent changer cannot resurrect a binding discarded by a drive.
+        #[test]
+        fn swap_r1_hold_uses_shared_prior() {
+            let _fixture_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            for rescan in [false, true] {
+                let a = initial();
+                let (mut h, physical, _) = fixture(&a, replaced(&a), vec![], None);
+                let d = h.open_drive(BAY, &policy()).unwrap();
+                assert!(check_shared_elements(
+                    &d.shared,
+                    d.baseline.as_deref().unwrap(),
+                    &[BAY],
+                    true,
+                    None
+                )
+                .is_err());
+                let b = d.observed_library().unwrap().drive_bays[0]
+                    .installed
+                    .clone();
+                assert_eq!(b.as_ref().unwrap().serial, "DRV_B");
+                assert!(b.as_ref().unwrap().sg_path.is_none());
+                let mut missing = a.clone();
+                missing.drive_bays[0].installed = None;
+                *physical.lock().unwrap() = missing;
+                if rescan {
+                    h.rescan().unwrap();
+                } else {
+                    h.refresh().unwrap();
+                }
+                assert_eq!(h.library().drive_bays[0].installed, b);
+            }
+        }
+
+        /// FR1: failure to read an unresolved bay preserves its original refusal.
+        #[test]
+        fn swap_r1_unresolved_read_failure_keeps_error() {
+            let _fixture_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut a = initial();
+            a.drive_bays[0].installed = None;
+            let (mut h, _, _) = fixture(&a, a.clone(), vec![], None);
+            *h.changer.transport.lock().unwrap() = Box::new(FixtureTransport::new());
+            let error = h.move_medium(SLOT, BAY, &policy()).unwrap_err();
+            assert!(
+                matches!(error.kind, MoveErrorKind::DriveBayUnresolved { addr: BAY }),
+                "{error}"
+            );
+            assert!(h.is_dirty());
+        }
+
+        /// FR1: inspecting a fresh handle leaves baseline installation available.
+        #[test]
+        fn swap_r1_read_only_access_keeps_install_available() {
+            let _fixture_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let a = initial();
+            let (h, _, _) = fixture(&a, a.clone(), vec![], None);
+            assert_eq!(h.changer().library().serial, "SWAP");
+            assert_eq!(h.library().serial, "SWAP");
+            assert!(h
+                .with_drive_baseline(DriveBaseline::from_library(&a))
+                .is_ok());
+        }
+
         #[test]
         fn swap_r1_empty_destination() {
+            let _fixture_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             exchanged(SLOT, BAY)
         }
         #[test]
         fn swap_r1_seated_source() {
+            let _fixture_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             exchanged(BAY, SLOT)
         }
 
         #[test]
         fn swap_r1_baseline_installation() {
+            let _fixture_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let a = initial();
             let fresh = || fixture(&a, a.clone(), vec![], None).0;
             let baseline = DriveBaseline::from_library(&a);
@@ -9628,7 +9844,7 @@ mod recovery_confirmation_tests {
             assert!(observed.with_drive_baseline(baseline.clone()).is_err());
             let exposed = fresh();
             let _ = exposed.library();
-            assert!(exposed.with_drive_baseline(baseline.clone()).is_err());
+            assert!(exposed.with_drive_baseline(baseline.clone()).is_ok());
             let mut used = fresh();
             drop(used.open_drive(BAY, &policy()).unwrap());
             assert!(used.with_drive_baseline(baseline).is_err());
@@ -9646,6 +9862,7 @@ mod recovery_confirmation_tests {
 
         #[test]
         fn swap_r1_adoption_does_not_authorize_replacement() {
+            let _fixture_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let a = initial();
             let (mut h, physical, log) = fixture(&a, replaced(&a), vec![], None);
             h.changer_mut().check_elements(&[SLOT]).unwrap();
@@ -9672,6 +9889,7 @@ mod recovery_confirmation_tests {
 
         #[test]
         fn swap_r1_address_order_and_endpoint_precedence() {
+            let _fixture_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let mut a = initial();
             let mut other = a.drive_bays[0].clone();
             other.element_address += 1;
@@ -9695,6 +9913,7 @@ mod recovery_confirmation_tests {
 
         #[test]
         fn swap_r1_unresolved_and_appearance() {
+            let _fixture_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let a = initial();
             let mut unknown = a.clone();
             unknown.drive_bays[0].installed = None;
@@ -9737,6 +9956,7 @@ mod recovery_confirmation_tests {
 
         #[test]
         fn swap_r1_missing_serial_holds_binding_and_merges_occupancy() {
+            let _fixture_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let a = initial();
             let mut missing = a.clone();
             ops::apply_move(&mut missing, SLOT, BAY).unwrap();
@@ -9818,6 +10038,7 @@ mod recovery_confirmation_tests {
 
         #[test]
         fn swap_r1_missing_trace_transitions() {
+            let _fixture_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let a = initial();
             let mut missing = a.clone();
             missing.drive_bays[0].installed = None;
@@ -9843,6 +10064,7 @@ mod recovery_confirmation_tests {
 
         #[test]
         fn swap_r1_one_missing_then_good_and_poll_only() {
+            let _fixture_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let a = initial();
             let mut missing = a.clone();
             missing.drive_bays[0].installed = None;
@@ -9879,6 +10101,7 @@ mod recovery_confirmation_tests {
 
         #[test]
         fn swap_r1_pre_unload_refuses_before_unthreading() {
+            let _fixture_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let mut a = initial();
             ops::apply_move(&mut a, SLOT, BAY).unwrap();
             for step in 0..3 {
@@ -9921,6 +10144,7 @@ mod recovery_confirmation_tests {
 
         #[test]
         fn swap_r1_issued_drive_confirmation_is_unconfirmed() {
+            let _fixture_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let mut a = initial();
             ops::apply_move(&mut a, SLOT, BAY).unwrap();
             for load in [true, false] {
@@ -9956,6 +10180,7 @@ mod recovery_confirmation_tests {
 
         #[test]
         fn swap_r1_wait_rechecks_fresh_serial() {
+            let _fixture_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let a = initial();
             for restored in [false, true] {
                 let last = if restored { a.clone() } else { replaced(&a) };
@@ -9982,6 +10207,7 @@ mod recovery_confirmation_tests {
 
         #[test]
         fn swap_r1_issued_move_keeps_evidence() {
+            let _fixture_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let a = initial();
             for ascq in [0x0d, 0x0e, 0x11] {
                 let (mut h, _, log) = fixture(

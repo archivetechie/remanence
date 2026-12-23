@@ -2513,9 +2513,14 @@ mod swap {
             } else {
                 format!("{serial:?}")
             };
+            let action = if serial.is_empty() {
+                "Retry; if it persists, check that the drive is powered and reports its serial, then restart the tape service"
+            } else {
+                "Stop the tape service, check the drives, restart it and verify the serial"
+            };
             assert_eq!(
                 result.error_summary,
-                format!("element 0x0100 changes: expected drive bay serial {A:?}, found drive serial {observed}. Stop the tape service, check the drives, restart it and verify the serial; command refused")
+                format!("element 0x0100 changes: expected drive bay serial {A:?}, found drive serial {observed}. {action}; command refused")
             );
             no_active_readiness_rows(&state);
             let id = Uuid::from_slice(&result.operation_id).unwrap();
