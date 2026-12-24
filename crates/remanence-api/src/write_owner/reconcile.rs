@@ -66,20 +66,23 @@ pub(crate) fn handle_reconcile(
             return;
         }
     };
-    let mut library = match lib.open(&cfg.policy) {
-        Ok(handle) => handle,
-        Err(err) => {
-            fail_operation(
-                index,
-                cfg,
-                &handle,
-                &tape_uuid,
-                &format!("open library: {err}"),
-                &[("phase", "mount")],
-            );
-            return;
-        }
-    };
+    let mut library =
+        match open_reconcile(lib, &cfg.policy, &cfg.library().opener, |lib, policy| {
+            lib.open(policy)
+        }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                fail_operation(
+                    index,
+                    cfg,
+                    &handle,
+                    &tape_uuid,
+                    &format!("open library: {err}"),
+                    &[("phase", "mount")],
+                );
+                return;
+            }
+        };
     reconcile_with_library(index, cfg, tape_uuid, handle, &mut library);
 }
 
@@ -436,4 +439,66 @@ pub(crate) fn record_reconcile_event(
             detail,
         },
     )
+}
+
+/// Share startup warning history after the reconcile route's direct open.
+fn open_reconcile(
+    lib: &remanence_library::Library,
+    policy: &remanence_library::StaticAllowlist,
+    opener: &super::placement::LibraryOpener,
+    open: impl FnOnce(
+        &remanence_library::Library,
+        &remanence_library::StaticAllowlist,
+    ) -> Result<remanence_library::LibraryHandle, remanence_library::OpenError>,
+) -> Result<remanence_library::LibraryHandle, String> {
+    open(lib, policy)
+        .map_err(|err| err.to_string())
+        .and_then(|handle| opener.attach(handle, lib))
+}
+
+#[cfg(test)]
+mod swap_fr1_tests {
+    use super::*;
+    use remanence_chaos::model::{ModelTransport, VirtualWorld};
+    use std::sync::{Arc, Mutex};
+
+    /// The reconcile and robotics open routes share the same missing warning bit.
+    #[test]
+    fn swap_r1_reconcile_shares_warning_with_robotics() {
+        let world = Arc::new(Mutex::new(VirtualWorld::single_drive(
+            "SWAP", 0x100, "DRV_A", 0x400, 1,
+        )));
+        let discovery = world.lock().unwrap().library_snapshot();
+        let policy = remanence_library::StaticAllowlist::new(["SWAP"]);
+        let factory = super::super::placement::LibraryActorContext::shared_opener({
+            let world = world.clone();
+            move |lib, policy| {
+                let world = world.clone();
+                lib.open_with(policy, move |path| {
+                    let role = world.lock().unwrap().role_for_path(path).unwrap();
+                    Ok(Box::new(ModelTransport::new(world.clone(), role)))
+                })
+            }
+        });
+        let (opener, _) = factory.open_startup(&discovery, &policy).unwrap();
+        world.lock().unwrap().drive_serials.insert(0x100, "".into());
+        let warnings = crate::tests::capture_warnings(|| {
+            let mut reconcile = open_reconcile(&discovery, &policy, &opener, |lib, policy| {
+                opener.open(lib, policy)
+            })
+            .unwrap();
+            reconcile.refresh().unwrap();
+            let fresh = opener.open(&discovery, &policy).unwrap();
+            let mut robotics = opener.attach(fresh, &discovery).unwrap();
+            robotics.refresh().unwrap();
+        });
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|w| w.contains("drive serial missing from element status"))
+                .count(),
+            1,
+            "{warnings:?}"
+        );
+    }
 }

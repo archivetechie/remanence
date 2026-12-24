@@ -2419,3 +2419,356 @@ fn k18_daemon_restarts_across_missing_host_details() {
         wait_for_lifecycle_close(&root);
     }
 }
+
+mod swap {
+    use super::*;
+    use crate::pb::library_service_server::LibraryService;
+
+    const A: &str = "DRV-R1C2";
+    const B: &str = "DRV-SWAP-B";
+
+    async fn terminal(api: &crate::ApiState, operation: pb::OperationRef) -> pb::OperationStatus {
+        let id = Uuid::from_slice(&operation.operation_id).unwrap();
+        let mut watch = api.operations.watch(&id).unwrap();
+        tokio::time::timeout(StdDuration::from_secs(5), async {
+            while let Some(status) = watch.next().await {
+                let status = status.unwrap();
+                if crate::operations::is_terminal(&status) {
+                    return status;
+                }
+            }
+            panic!("watch ended before operation completed")
+        })
+        .await
+        .expect("terminal robotics status")
+    }
+
+    async fn move_to_bay(api: &crate::ApiState) -> pb::OperationStatus {
+        let op = api
+            .library_service()
+            .move_medium(tonic::Request::new(pb::MoveMediumRequest {
+                library_uuid: crate::library::library_uuid(SERIAL).to_vec(),
+                source_element_address: 0x400,
+                destination_element_address: u32::from(BAY_A),
+                idempotency_key: None,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        terminal(api, op).await
+    }
+
+    fn exchange(world: &Arc<Mutex<VirtualWorld>>, serial: &str) {
+        world
+            .lock()
+            .unwrap()
+            .drive_serials
+            .insert(BAY_A, serial.into());
+    }
+
+    fn moves(world: &Arc<Mutex<VirtualWorld>>) -> usize {
+        world
+            .lock()
+            .unwrap()
+            .command_log
+            .iter()
+            .filter(|cmd| cmd.opcode == 0xa5)
+            .count()
+    }
+
+    fn published(api: &crate::ApiState) -> remanence_library::InstalledDrive {
+        api.current_library_snapshot()
+            .unwrap()
+            .report
+            .library(SERIAL)
+            .unwrap()
+            .drive_bays[0]
+            .installed
+            .clone()
+            .expect("published drive")
+    }
+
+    fn exercise(serial: &str, refresh: bool) {
+        let root = root();
+        let world = waited_world();
+        let (state, api, runtime) = start_daemon(&root, &world, plain).unwrap();
+        let chain = state.library_runtime().manifest().library_uuid();
+        let original = published(&api);
+        assert!(original.sg_path.is_some());
+        exchange(&world, serial);
+        for attempt in 0..2 {
+            let result = runtime.block_on(move_to_bay(&api));
+            assert_eq!(
+                moves(&world),
+                0,
+                "MOVE dispatched on attempt {attempt}: {result:?}"
+            );
+            assert_eq!(
+                result.state,
+                pb::OperationState::Failed as i32,
+                "{result:?}"
+            );
+            let observed = if serial.is_empty() {
+                "unresolved".to_owned()
+            } else {
+                format!("{serial:?}")
+            };
+            let action = if serial.is_empty() {
+                "Retry; if it persists, check that the drive is powered and reports its serial, then restart the tape service"
+            } else {
+                "Stop the tape service, check the drives, restart it and verify the serial"
+            };
+            assert_eq!(
+                result.error_summary,
+                format!("element 0x0100 changes: expected drive bay serial {A:?}, found drive serial {observed}. {action}; command refused")
+            );
+            no_active_readiness_rows(&state);
+            let id = Uuid::from_slice(&result.operation_id).unwrap();
+            assert!(state
+                .catalog()
+                .media_readiness_operation(id)
+                .unwrap()
+                .is_none());
+            assert!(!state
+                .library_runtime()
+                .requires_reconciliation(&MotionCommand::Move {
+                    library_serial: SERIAL.into(),
+                    source: 0x400,
+                    destination: BAY_A,
+                }));
+            if refresh && attempt == 0 {
+                let op = runtime
+                    .block_on(api.library_service().refresh_inventory(tonic::Request::new(
+                        pb::RefreshInventoryRequest {
+                            library_uuid: crate::library::library_uuid(SERIAL).to_vec(),
+                            idempotency_key: None,
+                        },
+                    )))
+                    .unwrap()
+                    .into_inner();
+                let status = runtime.block_on(terminal(&api, op));
+                assert_eq!(
+                    status.state,
+                    pb::OperationState::Succeeded as i32,
+                    "{status:?}"
+                );
+            }
+            if serial.is_empty() {
+                assert_eq!(published(&api), original);
+            } else {
+                assert_eq!(published(&api).serial, B);
+                assert!(published(&api).sg_path.is_none());
+            }
+        }
+        exchange(&world, A);
+        let result = runtime.block_on(move_to_bay(&api));
+        assert_eq!(
+            result.state,
+            pb::OperationState::Succeeded as i32,
+            "{result:?}"
+        );
+        assert_eq!(moves(&world), 1);
+        let success = result.operation_id;
+        runtime.block_on(api.shutdown_drive_pool()).unwrap();
+        drop(api);
+        drop(runtime);
+        drop(state);
+        wait_for_lifecycle_close(&root);
+        // Replay after the owner drops its log lock. The sole intent belongs
+        // to the successful operation, so neither refusal started motion.
+        let intents = crate::tests::read_library_records(&root.paths, chain, &mut |record| {
+            assert!(record.readiness_observation().is_none());
+            record.motion_intent().map(|intent| intent.parent_operation)
+        })
+        .unwrap_or_else(|_| panic!("replay motion intents"));
+        assert_eq!(
+            intents,
+            vec![Some(*Uuid::from_slice(&success).unwrap().as_bytes())]
+        );
+    }
+
+    #[test]
+    fn swap_r1_repeated_move() {
+        exercise(B, false)
+    }
+    #[test]
+    fn swap_r1_refresh_between_moves() {
+        exercise(B, true)
+    }
+    #[test]
+    fn swap_r1_missing_binding_hold() {
+        exercise("", false)
+    }
+
+    #[test]
+    fn swap_r1_warning_shared_across_fresh_opens() {
+        let world = waited_world();
+        let discovery = world.lock().unwrap().library_snapshot();
+        let policy = remanence_library::StaticAllowlist::new([SERIAL]);
+        let factory = crate::write_owner::LibraryActorContext::shared_opener({
+            let world = world.clone();
+            move |library, policy| {
+                let world = world.clone();
+                library.open_with(policy, move |path| {
+                    let role = world.lock().unwrap().role_for_path(path).unwrap();
+                    Ok(plain(ModelTransport::new(world.clone(), role)))
+                })
+            }
+        });
+        let (opener, mut persistent) = factory.open_startup(&discovery, &policy).unwrap();
+        let warnings = crate::tests::capture_warnings(|| {
+            for serial in ["", "", A, ""] {
+                exchange(&world, serial);
+                let actor = opener.clone();
+                let fresh = actor.open(persistent.library(), &policy).unwrap();
+                let mut handle = actor.attach(fresh, &discovery).unwrap();
+                handle.refresh().unwrap();
+                persistent.refresh().unwrap();
+            }
+        });
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|w| w.contains("drive serial missing from element status"))
+                .count(),
+            2,
+            "{warnings:?}"
+        );
+    }
+
+    fn drive_uuid(state: &remanence_state::StateHandle, serial: &str) -> Vec<u8> {
+        state
+            .write_handle()
+            .list_drives(true, true)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.serial.as_deref() == Some(serial))
+            .expect("catalog discovery identity")
+            .drive_uuid
+    }
+
+    #[test]
+    fn swap_r1_restart_accepts_distinct_replacement() {
+        let root = root();
+        let world = waited_world();
+        let (old_uuid, observed_uuid) = {
+            let (state, api, runtime) = start_daemon(&root, &world, plain).unwrap();
+            let id = drive_uuid(&state, A);
+            exchange(&world, B);
+            let result = runtime.block_on(move_to_bay(&api));
+            assert_eq!(moves(&world), 0);
+            assert_eq!(
+                result.state,
+                pb::OperationState::Failed as i32,
+                "{result:?}"
+            );
+            no_active_readiness_rows(&state);
+            let observed = drive_uuid(&state, B);
+            assert_ne!(observed, id);
+            runtime.block_on(api.shutdown_drive_pool()).unwrap();
+            (id, observed)
+        };
+        wait_for_lifecycle_close(&root);
+        let (state, api, runtime) = start_daemon(&root, &world, plain).unwrap();
+        assert_eq!(drive_uuid(&state, B), observed_uuid);
+        assert_ne!(drive_uuid(&state, B), old_uuid);
+        assert_eq!(published(&api).serial, B);
+        let result = runtime.block_on(move_to_bay(&api));
+        assert_eq!(
+            result.state,
+            pb::OperationState::Succeeded as i32,
+            "{result:?}"
+        );
+        assert_eq!(moves(&world), 1);
+        runtime.block_on(api.shutdown_drive_pool()).unwrap();
+    }
+
+    #[test]
+    fn swap_r1_restart_keeps_readiness_with_original_drive() {
+        let root = root();
+        let world = seated_world();
+        let (operation, old_uuid) = {
+            let state = root.open();
+            let mut catalog = state.write_handle();
+            let library = world.lock().unwrap().library_snapshot();
+            crate::drive_collection::observe_drive_catalog_from_libraries(
+                &mut catalog,
+                [&library],
+                &HashSet::from([SERIAL.to_string()]),
+            )
+            .unwrap();
+            let owner = catalog
+                .begin_typed_media_readiness_operation(
+                    remanence_state::MediaReadinessOperationInput {
+                        operation_id: Uuid::new_v4(),
+                        run_id: None,
+                        endpoint: key(BAY_A),
+                        changer_sg: None,
+                        drive_sg: None,
+                        drive_serial: Some(A.into()),
+                        barcode: Some("R1C2A01L9".into()),
+                        source_slot: Some(0x400),
+                        media_generation: Some(9),
+                        media_family: Some(remanence_state::LtoGen::Lto9),
+                        phase: "readiness_poll".into(),
+                        state: "planned".into(),
+                        dirty_scope: Some("drive+tape".into()),
+                        deadline_at_utc: None,
+                        evidence_path: None,
+                    },
+                )
+                .unwrap();
+            (
+                Uuid::parse_str(&owner.operation_id).unwrap(),
+                drive_uuid(&state, A),
+            )
+        };
+        wait_for_lifecycle_close(&root);
+        exchange(&world, B);
+        let (state, api, runtime) = start_daemon(&root, &world, plain).unwrap();
+        assert_eq!(published(&api).serial, B);
+        assert_ne!(drive_uuid(&state, B), old_uuid);
+        let row = state
+            .catalog()
+            .media_readiness_operation(operation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.drive_serial.as_deref(), Some(A));
+        assert_eq!(row.endpoint, key(BAY_A));
+        assert_eq!(row.state, "aborted_unknown");
+        assert_eq!(row.phase, "startup_reconcile");
+        assert!(row.quarantine_id.is_some());
+        assert_eq!(row.last_cdb_opcode, None);
+        let active = state
+            .catalog()
+            .list_active_media_readiness_operations(None)
+            .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].operation_id, row.operation_id);
+        crate::startup_media_readiness::ensure_media_readiness_admitted(
+            &state.write_handle(),
+            Some(&state.library_runtime()),
+            "open session",
+            SERIAL,
+            Some(BAY_A),
+            None,
+            false,
+        )
+        .expect_err("old readiness still fences the bay");
+        assert_eq!(drive_load_commands_on(&world, BAY_A), 0);
+        assert!(
+            !world
+                .lock()
+                .unwrap()
+                .command_log
+                .iter()
+                .any(|cmd| cmd.opcode == 0
+                    && matches!(
+                        cmd.role,
+                        remanence_chaos::model::DeviceRole::Drive { bay: BAY_A }
+                    )),
+            "startup probed the replacement for the old drive"
+        );
+        runtime.block_on(api.shutdown_drive_pool()).unwrap();
+    }
+}

@@ -1,24 +1,75 @@
 //! Physical placement capabilities: a managed library or one operator-mounted cartridge.
 
-use remanence_library::{DriveHandle, DriveKey, MediaFamily};
+use remanence_library::handle::DriveBaseline;
+use remanence_library::{
+    DriveHandle, DriveKey, Library, LibraryHandle, MediaFamily, OpenError, StaticAllowlist,
+};
 use remanence_state::{AuditActor, CatalogIndex};
 use std::sync::{Arc, Mutex, RwLock};
 use tonic::Status;
 use uuid::Uuid;
 
-/// Share the daemon's mutable opener without requiring its transport factory to be Sync.
-type LibraryOpener = Arc<
-    Mutex<
-        Box<
-            dyn FnMut(
-                    &remanence_library::Library,
-                    &remanence_library::StaticAllowlist,
-                )
-                    -> Result<remanence_library::LibraryHandle, remanence_library::OpenError>
-                + Send,
-        >,
-    >,
->;
+type LibraryFactory =
+    dyn FnMut(&Library, &StaticAllowlist) -> Result<LibraryHandle, OpenError> + Send;
+
+/// The transport factory is shared across libraries. Each configured library
+/// keeps its own discovery identities and warning history across actor opens.
+#[derive(Clone)]
+pub(crate) struct LibraryOpener {
+    factory: Arc<Mutex<Box<LibraryFactory>>>,
+    baseline: Option<Arc<DriveBaseline>>,
+}
+
+impl LibraryOpener {
+    pub(crate) fn open_startup(
+        &self,
+        discovered: &Library,
+        policy: &StaticAllowlist,
+    ) -> Result<(Self, LibraryHandle), String> {
+        let baseline = DriveBaseline::from_library(discovered);
+        let handle = self
+            .open(discovered, policy)
+            .map_err(|error| error.to_string())?;
+        let handle = handle.with_drive_baseline(baseline.clone())?;
+        Ok((
+            Self {
+                factory: self.factory.clone(),
+                baseline: Some(baseline),
+            },
+            handle,
+        ))
+    }
+
+    // Drop the factory guard before attaching discovery or doing any work.
+    pub(super) fn open(
+        &self,
+        inventory: &Library,
+        policy: &StaticAllowlist,
+    ) -> Result<LibraryHandle, OpenError> {
+        self.factory.lock().unwrap_or_else(|e| e.into_inner())(inventory, policy)
+    }
+
+    pub(super) fn attach(
+        &self,
+        handle: LibraryHandle,
+        _discovered: &Library,
+    ) -> Result<LibraryHandle, String> {
+        let baseline = match &self.baseline {
+            Some(baseline) => baseline.clone(),
+            // Direct actor fixtures keep the baseline of their opened inventory.
+            #[cfg(test)]
+            None => return Ok(handle),
+            #[cfg(not(test))]
+            None => {
+                return Err(format!(
+                    "missing startup drive baseline for library {}",
+                    _discovered.serial
+                ))
+            }
+        };
+        handle.with_drive_baseline(baseline)
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct LibraryActorContext {
@@ -30,15 +81,14 @@ pub(crate) struct LibraryActorContext {
 impl LibraryActorContext {
     /// Retain the same opener for startup and every robotics operation.
     pub(crate) fn shared_opener(
-        open: impl FnMut(
-                &remanence_library::Library,
-                &remanence_library::StaticAllowlist,
-            )
-                -> Result<remanence_library::LibraryHandle, remanence_library::OpenError>
+        open: impl FnMut(&Library, &StaticAllowlist) -> Result<LibraryHandle, OpenError>
             + Send
             + 'static,
     ) -> LibraryOpener {
-        Arc::new(Mutex::new(Box::new(open)))
+        LibraryOpener {
+            factory: Arc::new(Mutex::new(Box::new(open))),
+            baseline: None,
+        }
     }
 }
 
