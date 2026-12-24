@@ -11,15 +11,64 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
+use time::OffsetDateTime;
+
 use super::{ArchiveBuildInputFile, FormatError, RemTarEntryType};
 
 const READ_SIZE: usize = 4 * 1024 * 1024;
 const QUEUE_SIZE: usize = 4;
 
-/// Keep signatures and call arguments identical across build configurations.
-/// Hook state is test-only; production carries an empty context so source
-/// censuses only need to remove supported field and statement attributes.
+/// Sample at build entry, before planning. Only short backoffs need an
+/// Instant deadline, even with a distant end or a full u64 allowance.
+pub(super) struct WaitBudget {
+    allowance: Duration,
+    window: Option<Window>,
+}
+
+struct Window {
+    end: OffsetDateTime,
+    origin: Instant,
+    initial: Duration,
+}
+
+fn utc_left(end: OffsetDateTime, now: OffsetDateTime) -> Duration {
+    (end - now).try_into().unwrap_or_default()
+}
+
+impl WaitBudget {
+    pub(super) fn start(seconds: u64, end: Option<OffsetDateTime>) -> Self {
+        let budget = Self {
+            allowance: Duration::from_secs(seconds),
+            window: None,
+        };
+        let Some(end) = end else {
+            return budget;
+        };
+
+        let mut context = PrefetchContext {
+            budget,
+            #[cfg(test)]
+            hooks: test_support::current(),
+        };
+        // The leading instant lets a pause before the UTC read shorten the window,
+        // never lengthen it.
+        let origin = context.now();
+        let utc = context.utc();
+        #[cfg(test)]
+        if let Some(hooks) = &context.hooks {
+            hooks.invocation(origin, utc, end);
+        }
+        context.budget.window = Some(Window {
+            end,
+            origin,
+            initial: utc_left(end, utc),
+        });
+        context.budget
+    }
+}
+
 struct PrefetchContext {
+    budget: WaitBudget,
     #[cfg(test)]
     hooks: Option<std::sync::Arc<test_support::Hooks>>,
 }
@@ -146,7 +195,7 @@ impl Read for ArchiveBuildReader {
 /// releasing all receivers. Only consumed member diagnostics override the writer.
 pub(super) fn run<T>(
     inputs: &[ArchiveBuildInputFile],
-    source_wait_secs: u64,
+    budget: WaitBudget,
     context: &str,
     write: impl FnOnce(&mut [ArchiveBuildReader]) -> Result<T, FormatError>,
 ) -> Result<(T, Vec<SourceWait>), String> {
@@ -156,6 +205,7 @@ pub(super) fn run<T>(
         #[cfg(test)]
         let hooks = test_support::current();
         let producer_context = PrefetchContext {
+            budget,
             #[cfg(test)]
             hooks: hooks.clone(),
         };
@@ -173,14 +223,7 @@ pub(super) fn run<T>(
             #[cfg(test)]
             let _exit = test_support::ProducerExit(producer_context.hooks.clone());
             let mut waits = Vec::new();
-            produce(
-                inputs,
-                sender,
-                producer_context,
-                source_wait_secs,
-                cancelled,
-                &mut waits,
-            );
+            produce(inputs, sender, producer_context, cancelled, &mut waits);
             waits
         })
         .map_err(|error| format!("read-ahead failed: {error}"))?;
@@ -268,6 +311,12 @@ impl Drop for PayloadFile {
 
 const SOURCE_DROP_ERRNOS: [i32; 12] = [4, 5, 11, 100, 101, 103, 104, 107, 110, 112, 113, 116];
 
+fn source_drop_errno(error: &io::Error) -> Option<i32> {
+    error
+        .raw_os_error()
+        .filter(|n| SOURCE_DROP_ERRNOS.contains(n))
+}
+
 #[derive(serde::Serialize, Debug)]
 pub(super) struct SourceWait {
     member_index: usize,
@@ -281,15 +330,65 @@ struct Episode {
     start: Instant,
     errno: i32,
     delay: Duration,
+    saved: Event,
 }
 
 impl PrefetchContext {
     fn now(&self) -> Instant {
         #[cfg(test)]
         if let Some(hooks) = &self.hooks {
-            return hooks.origin + hooks.state.lock().unwrap().elapsed;
+            let mut s = hooks.state.lock().unwrap();
+            s.rfu_reads.0 += 1;
+            return hooks.origin + s.elapsed;
         }
         Instant::now()
+    }
+
+    fn utc(&self) -> OffsetDateTime {
+        #[cfg(test)]
+        if let Some(hooks) = &self.hooks {
+            let mut s = hooks.state.lock().unwrap();
+            s.rfu_reads.1 += 1;
+            if s.invocation.is_none() {
+                if let Some((elapsed, shift)) = s.rfu_entry.pop_front() {
+                    s.elapsed += elapsed;
+                    s.utc_shift += shift;
+                }
+            }
+            return s.utc();
+        }
+        OffsetDateTime::now_utc()
+    }
+
+    fn left(&self, start: Instant, now: Instant) -> Duration {
+        let allowance = self
+            .budget
+            .allowance
+            .saturating_sub(now.duration_since(start));
+        let Some(window) = &self.budget.window else {
+            return allowance;
+        };
+        allowance.min(utc_left(window.end, self.utc())).min(
+            window
+                .initial
+                .saturating_sub(now.duration_since(window.origin)),
+        )
+    }
+
+    // Check before operations and after successes. Errors keep their own
+    // diagnostics. Reuse the read's completion sample when charging the wait.
+    fn check(&self, episode: &mut Option<Episode>) -> Result<Duration, Failure> {
+        let Some(wait) = episode.as_ref() else {
+            return Ok(Duration::ZERO);
+        };
+        let now = self.now();
+        if self.left(wait.start, now).is_zero() {
+            return Err(Failure {
+                event: episode.take().unwrap().saved,
+                retry: None,
+            });
+        }
+        Ok(now.duration_since(wait.start))
     }
 
     fn sleep(&self, step: Duration, _cancelled: &AtomicBool) {
@@ -301,20 +400,34 @@ impl PrefetchContext {
     }
 
     // Only payload open, descriptor stat and read can start or extend an episode.
-    fn failure(&self, error: io::Error, operation: Option<(&str, &std::path::Path)>) -> Failure {
-        let at = self.now();
-        let errno = error
-            .raw_os_error()
-            .filter(|n| SOURCE_DROP_ERRNOS.contains(n));
+    fn failure(
+        &self,
+        error: io::Error,
+        operation: Option<(&str, &std::path::Path)>,
+        episode: Option<&Episode>,
+    ) -> Failure {
+        let retry = source_drop_errno(&error).and_then(|errno| {
+            if self.budget.allowance.is_zero() {
+                return None;
+            }
+            let at = self.now();
+            // Latch exhaustion before formatting or closing the descriptor.
+            // UTC can roll back before backoff gets another look.
+            let start = episode.map_or(at, |wait| wait.start);
+            if self.left(start, at).is_zero() {
+                return None;
+            }
+            Some((at, errno))
+        });
         let diagnostic =
             operation.map(|(op, path)| format!("{op} input {}: {error}", path.display()));
         Failure {
             event: Event::Error(error, diagnostic),
-            retry: errno.map(|n| (at, n)),
+            retry,
         }
     }
 
-    fn backoff(&self, episode: &mut Episode, budget: Duration, cancelled: &AtomicBool) -> bool {
+    fn backoff(&self, episode: &mut Episode, cancelled: &AtomicBool) -> bool {
         // Use the short backoff as the deadline. The full u64 allowance
         // need never be added to an Instant. A late wake consumes real time.
         let until = self.now() + episode.delay;
@@ -324,7 +437,7 @@ impl PrefetchContext {
                 return false;
             }
             let now = self.now();
-            let left = budget.saturating_sub(now.duration_since(episode.start));
+            let left = self.left(episode.start, now);
             if left.is_zero() {
                 return false;
             }
@@ -361,15 +474,18 @@ fn open_payload(
     member: usize,
     offset: u64,
     baseline: &mut Option<std::fs::Metadata>,
+    episode: &mut Option<Episode>,
 ) -> Result<PayloadFile, Failure> {
     let path = &input.source_path;
+    context.check(episode)?;
     #[cfg(test)]
     if let Some(h) = &context.hooks {
         h.before_open(member);
         h.operation(test_support::Op::Open, member, offset)
-            .map_err(|e| context.failure(e, Some(("open", path))))?;
+            .map_err(|e| context.failure(e, Some(("open", path)), episode.as_ref()))?;
     }
-    let file = File::open(path).map_err(|e| context.failure(e, Some(("open", path))))?;
+    let file =
+        File::open(path).map_err(|e| context.failure(e, Some(("open", path)), episode.as_ref()))?;
     #[cfg(test)]
     if let Some(h) = &context.hooks {
         h.file_opened();
@@ -379,15 +495,27 @@ fn open_payload(
         #[cfg(test)]
         hooks: context.hooks.clone(),
     };
+    context.check(episode)?;
     #[cfg(test)]
     if let Some(h) = &context.hooks {
         h.operation(test_support::Op::Stat, member, offset)
-            .map_err(|e| context.failure(e, Some(("stat", path))))?;
+            .map_err(|e| context.failure(e, Some(("stat", path)), episode.as_ref()))?;
     }
     let metadata = file
         .file
         .metadata()
-        .map_err(|e| context.failure(e, Some(("stat", path))))?;
+        .map_err(|e| context.failure(e, Some(("stat", path)), episode.as_ref()))?;
+    context.check(episode)?;
+    let changed = |field: &str| {
+        Failure::invalid(format!(
+            "source map line {} changed during the share wait: {field}",
+            member + 2
+        ))
+    };
+    // An open or stat failure can leave us recovering without a baseline.
+    if episode.is_some() && !metadata.is_file() {
+        return Err(changed("file type"));
+    }
     let Some(first) = baseline.as_ref() else {
         if metadata.len() != input.size_bytes {
             return Err(Failure::invalid(format!(
@@ -400,21 +528,14 @@ fn open_payload(
         *baseline = Some(metadata);
         return Ok(file);
     };
-    let changed = if metadata.len() != first.len() {
-        Some("size")
-    } else if metadata.ino() != first.ino() {
-        Some("inode")
-    } else if metadata.mtime() != first.mtime() || metadata.mtime_nsec() != first.mtime_nsec() {
-        Some("mtime")
-    } else {
-        None
-    };
-    if let Some(field) = changed {
-        return Err(Failure::invalid(format!(
-            "source map line {} changed during the share wait: {field}",
-            member + 2
-        )));
+    if metadata.len() != first.len() {
+        return Err(changed("size"));
     }
+    if metadata.mtime() != first.mtime() || metadata.mtime_nsec() != first.mtime_nsec() {
+        return Err(changed("mtime"));
+    }
+    // A reconnect may renumber an unchanged file. The writer verifies the
+    // complete delivered payload against the required catalogue hash.
 
     let seek_error = |error: io::Error| {
         let diagnostic = format!("seek input {}: {error}", path.display());
@@ -423,6 +544,7 @@ fn open_payload(
             retry: None,
         }
     };
+    context.check(episode)?;
     #[cfg(test)]
     let wrong_position = if let Some(h) = &context.hooks {
         matches!(
@@ -437,6 +559,7 @@ fn open_payload(
         .file
         .seek(SeekFrom::Start(offset))
         .map_err(seek_error)?;
+    context.check(episode)?;
     #[cfg(test)]
     let position = position + u64::from(wrong_position);
     if position != offset {
@@ -451,8 +574,7 @@ fn open_payload(
 fn produce(
     inputs: &[ArchiveBuildInputFile],
     sender: SyncSender<Packet>,
-    context: PrefetchContext,
-    source_wait_secs: u64,
+    mut context: PrefetchContext,
     cancelled: &AtomicBool,
     waits: &mut Vec<SourceWait>,
 ) {
@@ -460,9 +582,8 @@ fn produce(
     let hooks = &context.hooks;
     #[cfg(test)]
     if let Some(h) = hooks {
-        h.state.lock().unwrap().allowance = source_wait_secs;
+        h.state.lock().unwrap().allowance = context.budget.allowance.as_secs();
     }
-    let mut budget = Duration::from_secs(source_wait_secs);
     for (member, input) in inputs.iter().enumerate() {
         if input.entry_type != RemTarEntryType::Regular || input.size_bytes == 0 {
             continue;
@@ -471,20 +592,21 @@ fn produce(
         let mut remaining = input.size_bytes;
         let mut episode: Option<Episode> = None;
         let mut current: Option<PayloadFile> = None;
-        while remaining > 0 {
+        'reads: while remaining > 0 {
             // We reach another read only after the previous packet was sent.
             // Queued bytes and the writer's current buffer already count.
             let offset = input.size_bytes - remaining;
-            if episode.is_some() && cancelled.load(Ordering::Acquire) {
+            let recovering = episode.is_some();
+            if recovering && cancelled.load(Ordering::Acquire) {
                 return;
             }
             let opened = match current.take() {
                 Some(file) => Ok(file),
-                None => open_payload(&context, input, member, offset, &mut baseline),
+                None => open_payload(&context, input, member, offset, &mut baseline, &mut episode),
             };
             let failure = match opened {
                 Err(failure) => failure,
-                Ok(mut file) => {
+                Ok(mut file) => 'payload: {
                     let mut buffer = Buffer::new(&context);
                     let limit = usize::try_from(remaining.min(READ_SIZE as u64))
                         .expect("read buffer fits usize");
@@ -497,6 +619,9 @@ fn produce(
                     } else {
                         limit
                     };
+                    if let Err(failure) = context.check(&mut episode) {
+                        break 'payload failure;
+                    }
                     #[cfg(test)]
                     let read = match hooks
                         .as_ref()
@@ -515,77 +640,90 @@ fn produce(
                     if episode.is_some() && cancelled.load(Ordering::Acquire) {
                         return;
                     }
-                    match read {
-                        Ok(0) => Failure {
+                    let count = match read {
+                        Ok(count) => count,
+                        Err(error) => {
+                            break 'payload context.failure(error, None, episode.as_ref())
+                        }
+                    };
+                    let elapsed = match context.check(&mut episode) {
+                        Ok(elapsed) => elapsed,
+                        Err(failure) => break 'payload failure,
+                    };
+                    if count == 0 {
+                        break 'payload Failure {
                             event: Event::EarlyEof,
                             retry: None,
-                        },
-                        Ok(count) => {
-                            if let Some(wait) = episode.take() {
-                                let elapsed = context.now().duration_since(wait.start);
-                                budget = budget.saturating_sub(elapsed);
-                                waits.push(SourceWait {
-                                    member_index: member,
-                                    offset,
-                                    errno: wait.errno,
-                                    seconds: elapsed.as_secs_f64(),
-                                    outcome: "resumed",
-                                });
-                            }
-                            buffer.bytes.truncate(count);
-                            remaining -= count as u64;
-                            if remaining == 0 {
-                                drop(file);
-                            } else {
-                                current = Some(file);
-                            }
-                            if !send(
-                                &sender,
-                                Packet {
-                                    member,
-                                    event: Event::Data(buffer),
-                                },
-                                &context,
-                            ) {
-                                return;
-                            }
-                            #[cfg(test)]
-                            if let Some(h) = hooks {
-                                h.state
-                                    .lock()
-                                    .unwrap()
-                                    .ranges
-                                    .push((member, offset, count as u64));
-                            }
-                            continue;
-                        }
-                        Err(error) => context.failure(error, None),
+                        };
                     }
+                    if let Some(wait) = episode.take() {
+                        context.budget.allowance = context.budget.allowance.saturating_sub(elapsed);
+                        waits.push(SourceWait {
+                            member_index: member,
+                            offset,
+                            errno: wait.errno,
+                            seconds: elapsed.as_secs_f64(),
+                            outcome: "resumed",
+                        });
+                    }
+                    buffer.bytes.truncate(count);
+                    remaining -= count as u64;
+                    if remaining == 0 {
+                        drop(file);
+                    } else {
+                        current = Some(file);
+                    }
+                    if !send(
+                        &sender,
+                        Packet {
+                            member,
+                            event: Event::Data(buffer),
+                        },
+                        &context,
+                    ) {
+                        return;
+                    }
+                    #[cfg(test)]
+                    if let Some(h) = hooks {
+                        h.state
+                            .lock()
+                            .unwrap()
+                            .ranges
+                            .push((member, offset, count as u64));
+                    }
+                    continue 'reads;
                 }
             };
             // Both the descriptor and pending buffer have left scope.
-            if let Some((at, errno)) = failure.retry {
-                let wait = episode.get_or_insert(Episode {
-                    start: at,
-                    errno,
-                    delay: Duration::from_secs(1),
-                });
-                wait.errno = errno;
-                if context.backoff(wait, budget, cancelled) {
-                    continue;
+            let event = if let Some((at, errno)) = failure.retry {
+                let mut wait = match episode.take() {
+                    Some(wait) => Episode {
+                        errno,
+                        saved: failure.event,
+                        ..wait
+                    },
+                    None => Episode {
+                        start: at,
+                        errno,
+                        delay: Duration::from_secs(1),
+                        saved: failure.event,
+                    },
+                };
+                if context.backoff(&mut wait, cancelled) {
+                    episode = Some(wait);
+                    continue 'reads;
                 }
-            }
-            if episode.is_some() && cancelled.load(Ordering::Acquire) {
+                wait.saved
+            } else {
+                failure.event
+            };
+            // An eligible first error can already have exhausted the window.
+            let eligible =
+                matches!(&event, Event::Error(error, _) if source_drop_errno(error).is_some());
+            if (recovering || eligible) && cancelled.load(Ordering::Acquire) {
                 return;
             }
-            send(
-                &sender,
-                Packet {
-                    member,
-                    event: failure.event,
-                },
-                &context,
-            );
+            send(&sender, Packet { member, event }, &context);
             return;
         }
     }
@@ -667,6 +805,9 @@ pub(super) mod test_support {
         WrongSeek,
         Eof,
         Delay(u64, Option<i32>),
+        // Independent monotonic and UTC increments in milliseconds, then result.
+        Timed(u64, i64, Box<Effect>),
+        Pass,
         Edit,
     }
 
@@ -685,6 +826,14 @@ pub(super) mod test_support {
         pub(crate) trace: Vec<(Op, usize, u64, u64)>,
         pub(crate) ranges: Vec<(usize, u64, u64)>,
         pub(crate) elapsed: Duration,
+        pub(crate) utc_shift: time::Duration,
+        // Monotonic and UTC read counts, also captured at pair acceptance.
+        pub(crate) rfu_reads: (usize, usize),
+        pub(crate) rfu_entry_reads: (usize, usize),
+        // Advance elapsed time and adjust UTC relative to it before each entry UTC read.
+        pub(crate) rfu_entry: std::collections::VecDeque<(Duration, time::Duration)>,
+        pub(crate) rfu_close: Option<(usize, Duration, time::Duration)>,
+        pub(crate) invocation: Option<(Duration, OffsetDateTime, Option<OffsetDateTime>)>,
         pub(crate) sleeps: Vec<Duration>,
         pub(crate) oversleep: Duration,
         pub(crate) gate: Gate,
@@ -714,6 +863,12 @@ pub(super) mod test_support {
         pub(crate) lengths: Option<(u64, u64)>,
     }
 
+    impl State {
+        pub(super) fn utc(&self) -> OffsetDateTime {
+            OffsetDateTime::UNIX_EPOCH + self.elapsed + self.utc_shift
+        }
+    }
+
     pub(crate) struct Hooks {
         pub(super) origin: Instant,
         pub(crate) member: usize,
@@ -737,12 +892,25 @@ pub(super) mod test_support {
             })
         }
 
+        pub(super) fn invocation(&self, origin: Instant, utc: OffsetDateTime, end: OffsetDateTime) {
+            let mut s = self.state.lock().unwrap();
+            s.rfu_entry_reads = s.rfu_reads;
+            s.invocation = Some((origin.duration_since(self.origin), utc, Some(end)));
+        }
+
         pub(crate) fn set_before_open(&self, action: impl FnOnce() + Send + 'static) {
             *self.action.lock().unwrap() = Some(Box::new(action));
         }
 
         pub(crate) fn script(steps: impl IntoIterator<Item = Step>) -> Arc<Self> {
-            let hooks = Self::new(7, Behavior::Count);
+            Self::rfu_script(7, steps)
+        }
+
+        pub(crate) fn rfu_script(
+            member: usize,
+            steps: impl IntoIterator<Item = Step>,
+        ) -> Arc<Self> {
+            let hooks = Self::new(member, Behavior::Count);
             hooks.state.lock().unwrap().script = steps.into_iter().collect();
             hooks
         }
@@ -768,8 +936,14 @@ pub(super) mod test_support {
             {
                 return Ok(None);
             }
-            let (_, _, _, effect) = s.script.pop_front().unwrap();
+            let (_, _, _, mut effect) = s.script.pop_front().unwrap();
+            if let Effect::Timed(ms, utc_ms, result) = effect {
+                s.elapsed += Duration::from_millis(ms);
+                s.utc_shift += time::Duration::milliseconds(utc_ms - ms as i64);
+                effect = *result;
+            }
             match effect {
+                Effect::Pass => {}
                 Effect::Edit => {
                     drop(s);
                     self.edit.lock().unwrap().take().unwrap()();
@@ -861,6 +1035,13 @@ pub(super) mod test_support {
             let mut s = self.state.lock().unwrap();
             s.open -= 1;
             s.closes += 1;
+            if let Some((close, elapsed, shift)) = s.rfu_close {
+                if s.closes == close {
+                    s.elapsed += elapsed;
+                    s.utc_shift += shift;
+                    s.rfu_close = None;
+                }
+            }
         }
         pub(super) fn buffer_opened(&self) {
             let mut s = self.state.lock().unwrap();
@@ -1009,6 +1190,12 @@ pub(super) mod test_support {
             *active.borrow_mut() = Some(hooks.clone());
         });
         let _reset = Reset;
+        {
+            let mut s = hooks.state.lock().unwrap();
+            s.rfu_reads = (0, 0);
+            s.rfu_entry_reads = (0, 0);
+            s.invocation = None;
+        }
         body()
     }
 

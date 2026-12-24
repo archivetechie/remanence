@@ -788,4 +788,63 @@ mod admission_tests {
             }
         }
     }
+
+    /// Sutradhara's writing window matches this word while a restore's tape is
+    /// still loading (its `media_readiness.py`): change both sides together.
+    #[test]
+    fn a_read_being_opened_is_named_as_the_archive_window_reads_it() {
+        use std::collections::HashMap;
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        let f = Fixture::new();
+        f.raise(T, lib::FenceCause::TransferError);
+        let mut drive = drive();
+        let lifecycle = crate::drive_pool::DrivePoolLifecycle::default();
+        let mut cfg = f.config(&drive);
+        cfg.lifecycle = Some(lifecycle.clone());
+        let key = crate::drive_pool::DriveKey::new("LIB001", 0x010a);
+        let (drive_tx, _drive_rx) = mpsc::channel(1);
+        let pool = crate::write_owner::DrivePool::new_with_lifecycle(
+            HashMap::new(),
+            HashMap::from([(key.clone(), drive_tx)]),
+            Arc::new(HashMap::from([(key.clone(), AtomicBool::new(false))])),
+            lifecycle,
+        );
+        let _reservation = pool.reserve_drive(&key).unwrap();
+        let mut index = f.index();
+        let (_tx, mut rx) = mpsc::channel(1);
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        handle_drive_open_read(
+            0x010a,
+            &mut index,
+            &cfg,
+            &mut rx,
+            &mut drive,
+            &mut 0,
+            None,
+            OpenReadActorRequest {
+                tape_uuid: T,
+                needs_drive_load: false,
+                library_serial: "LIB001".into(),
+                barcode: None,
+                source_slot: None,
+                drive_uuid: None,
+                drive_serial: None,
+                resume_target: None,
+                daemon_epoch: 1,
+                reply,
+            },
+        );
+        // The fence stops the open early; the holder was named before it.
+        answer.try_recv().unwrap().unwrap_err();
+        let error = pool.busy_error();
+        let id = error
+            .message()
+            .strip_prefix(
+                "all drives are busy; held by: \
+                 bay 0x010a of library LIB001 held by read session ",
+            )
+            .expect("the reader's word and the bay's form");
+        assert_eq!(Uuid::parse_str(id).unwrap().hyphenated().to_string(), id);
+    }
 }
