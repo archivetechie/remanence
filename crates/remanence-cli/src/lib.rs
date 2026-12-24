@@ -28466,7 +28466,7 @@ tape_catalog_dir = "{0}/cache/tapes"
         }
 
         #[test]
-        fn rfu_pair() {
+        fn rfu_entry_conservative() {
             let epoch = OffsetDateTime::UNIX_EPOCH;
             let second = Duration::from_secs(1);
             let end = Some(epoch + second * 10);
@@ -28480,65 +28480,19 @@ tape_catalog_dir = "{0}/cache/tapes"
                 .unwrap()
                 .rfu_entry
                 .push_back((second * 4, time::Duration::ZERO));
-            let report = invoke_until(&f, &h, false, Some(60), Some(END)).unwrap();
-            verify(&f, &h, &report, &[record(0, 0, 112, 3.)], None);
-            {
-                let s = h.state.lock().unwrap();
-                assert_eq!(s.elapsed, second * 7);
-                assert_eq!(s.invocation, Some((second * 4, epoch + second * 4, end)));
-                assert_eq!(s.rfu_entry_reads, (4, 2));
-            }
-
-            let limit = Duration::from_millis(1);
-            let wide = limit + Duration::from_nanos(1);
-            for (spans, origin) in [
-                (vec![limit], Duration::ZERO),
-                (vec![wide, Duration::ZERO], wide),
-                (vec![wide; 3], wide * 2),
-            ] {
-                let f = small();
-                let h = Hooks::script([]);
-                let pairs = spans.len();
-                let elapsed = spans.iter().copied().sum::<Duration>();
-                h.state.lock().unwrap().rfu_entry = spans
-                    .into_iter()
-                    .map(|span| (span, time::Duration::ZERO))
-                    .collect();
-                let report = invoke_until(&f, &h, false, Some(60), Some(END)).unwrap();
-                verify(&f, &h, &report, &[], None);
-                let s = h.state.lock().unwrap();
-                assert_eq!(s.rfu_entry_reads, (2 * pairs, pairs));
-                assert_eq!(s.invocation, Some((origin, epoch + elapsed, end)));
-            }
-
-            // Rollback cannot revive an expired sample or refund the two
-            // seconds between the first trailing instant and the third pair.
-            for (shift, delay, sleeps) in
-                [(8, Duration::ZERO, vec![]), (5, second * 2, vec![second])]
-            {
-                let f = small();
-                let h = Hooks::script([(Read, 0, 0, Fail(112))]);
-                h.state.lock().unwrap().rfu_entry = [
-                    (second * 2, time::Duration::seconds(shift)),
-                    (delay, time::Duration::seconds(-shift)),
-                ]
-                .into();
-                let err = invoke_until(&f, &h, false, Some(60), Some(END)).unwrap_err();
-                assert_eq!(err, io_error(0, raw(112)));
-                let s = h.state.lock().unwrap();
-                let accepted = second * 2 + delay;
-                assert_eq!(s.invocation, Some((accepted, epoch + accepted, end)));
-                assert_eq!(
-                    s.rfu_entry_reads,
-                    if delay.is_zero() { (4, 2) } else { (6, 3) }
-                );
-                assert_eq!(s.sleeps, sleeps);
-                assert!(s.script.is_empty() && s.ranges.is_empty());
-                assert_eq!(
-                    s.trace.last(),
-                    Some(&(Read, 0, 0, accepted.as_millis() as u64))
-                );
-            }
+            // Six seconds remain at entry. The retry completes at monotonic second seven.
+            let err = invoke_until(&f, &h, false, Some(60), Some(END)).unwrap_err();
+            assert_eq!(err, io_error(0, raw(112)));
+            let s = h.state.lock().unwrap();
+            assert_eq!(s.elapsed, second * 7);
+            assert_eq!(
+                s.invocation,
+                Some((Duration::ZERO, epoch + second * 4, end))
+            );
+            assert_eq!(s.rfu_entry_reads, (1, 1));
+            assert_eq!(s.sleeps, [second]);
+            assert!(s.script.is_empty());
+            assert!(s.ranges.is_empty());
         }
 
         #[test]

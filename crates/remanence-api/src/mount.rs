@@ -5420,37 +5420,85 @@ mod tests {
     /// count a wait for a restore as a failed write. Change both sides together.
     #[tokio::test]
     async fn refusals_the_archive_window_reads_keep_their_words() {
+        // Letters in the bays and ids: the window reads both in lower case.
+        let bays = [0x010a_u16, 0x010b, 0x010c];
         let harness = three_bay_two_pool_harness(
             vec![
-                drive_bay(0x0101, true, Some("FTA001L9")),
-                drive_bay(0x0102, true, Some("OTHER2")),
-                drive_bay(0x0103, true, Some("OTHER3")),
+                drive_bay(bays[0], true, Some("FTA001L9")),
+                drive_bay(bays[1], true, Some("OTHER2")),
+                drive_bay(bays[2], true, Some("OTHER3")),
             ],
             vec![slot(0x0402, "FTB001L9")],
         );
-        let mut reservations = Vec::new();
-        for (bay, serial, id) in [
-            (0x0101, Some("FIXDRV01"), 1),
-            (0x0102, Some("FIXDRV02"), 2),
-            (0x0103, None, 3),
-        ] {
+        let (changer_tx, _changer_rx) = mpsc::channel(1);
+        let (mut drive_txs, mut drive_rxs) = (HashMap::new(), HashMap::new());
+        let mut flags = HashMap::new();
+        for bay in bays {
             let drive = crate::drive_pool::DriveKey::new("LIB001", bay);
-            reservations.push(harness.pool.reserve_drive(&drive).unwrap());
-            harness
-                .pool
-                .set_holder(&drive, serial, "read session", Uuid::from_u128(id));
+            let (tx, rx) = mpsc::channel(1);
+            drive_txs.insert(drive.clone(), tx);
+            drive_rxs.insert(bay, rx);
+            flags.insert(drive, AtomicBool::new(false));
         }
-        let error =
-            resolve_and_reserve_actor_mount(&harness.state, &harness.pool, "LIB001", &POOL_TAPE_B)
-                .await
-                .unwrap_err();
+        let pool = crate::write_owner::DrivePool::new_with_lifecycle(
+            HashMap::from([("LIB001".to_string(), changer_tx)]),
+            drive_txs,
+            std::sync::Arc::new(flags),
+            crate::drive_pool::DrivePoolLifecycle::default(),
+        );
+        // Each drive is opened as a restore opens it, so the holder's word is the product's own.
+        for (bay, serial, id) in [
+            (bays[0], Some("FIXDRV01"), 0xabcdef01_u128),
+            (bays[1], Some("FIXDRV02"), 0xabcdef02),
+            (bays[2], None, 0xabcdef03),
+        ] {
+            let mount = ActorMount {
+                bay,
+                barcode: None,
+                source_slot: None,
+                home_slot: None,
+                needs_drive_load: false,
+                library_serial: "LIB001".into(),
+                drive_uuid: None,
+                drive_serial: serial.map(str::to_owned),
+            };
+            let reservation = pool.reserve_drive(&mount.drive_key()).unwrap();
+            let rx = drive_rxs.get_mut(&bay).unwrap();
+            let (opened, ()) = tokio::join!(
+                open_read_session_on_mount(
+                    &harness.state,
+                    &pool,
+                    mount,
+                    reservation,
+                    POOL_TAPE_A,
+                    None,
+                ),
+                async {
+                    let Some(crate::write_owner::DriveCommand::OpenRead { reply, .. }) =
+                        rx.recv().await
+                    else {
+                        panic!("open command");
+                    };
+                    reply
+                        .send(Ok(pb::ReadSession {
+                            session_id: Uuid::from_u128(id).as_bytes().to_vec(),
+                            ..Default::default()
+                        }))
+                        .unwrap();
+                }
+            );
+            opened.unwrap();
+        }
+        let error = resolve_and_reserve_actor_mount(&harness.state, &pool, "LIB001", &POOL_TAPE_B)
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
         assert_eq!(
             error.message(),
             "no free drive bay available to load cartridge FTB001L9; held by: \
-             bay 0x0103 of library LIB001 held by read session 00000000-0000-0000-0000-000000000003, \
-             drive FIXDRV01 held by read session 00000000-0000-0000-0000-000000000001, \
-             drive FIXDRV02 held by read session 00000000-0000-0000-0000-000000000002"
+             bay 0x010c of library LIB001 held by read session 00000000-0000-0000-0000-0000abcdef03, \
+             drive FIXDRV01 held by read session 00000000-0000-0000-0000-0000abcdef01, \
+             drive FIXDRV02 held by read session 00000000-0000-0000-0000-0000abcdef02"
         );
 
         let error = crate::write_owner::status_from_select_tape_error(

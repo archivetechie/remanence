@@ -41,51 +41,29 @@ impl WaitBudget {
             allowance: Duration::from_secs(seconds),
             window: None,
         };
-        if seconds == 0 && end.is_none() {
+        let Some(end) = end else {
             return budget;
-        }
+        };
 
         let mut context = PrefetchContext {
             budget,
             #[cfg(test)]
             hooks: test_support::current(),
         };
-        // A wide bracket can charge time before the UTC sample twice. Retry
-        // twice at most, always using the leading instant of the chosen pair.
-        let mut earlier = [None; 2];
-        let mut rejected = 0;
-        loop {
-            let origin = context.now();
-            let utc = context.utc();
-            let Some(end) = end else {
-                return context.budget;
-            };
-            let trailing = context.now();
-            let mut initial = utc_left(end, utc);
-            if trailing.duration_since(origin) > Duration::from_millis(1)
-                && rejected < earlier.len()
-            {
-                earlier[rejected] = Some((trailing, initial));
-                rejected += 1;
-                continue;
-            }
-
-            // Even a rejected sample bounds the window on rollback. Only
-            // elapsed time after its trailing instant is certain.
-            for (at, left) in earlier.into_iter().flatten() {
-                initial = initial.min(left.saturating_sub(origin.duration_since(at)));
-            }
-            #[cfg(test)]
-            if let Some(hooks) = &context.hooks {
-                hooks.invocation(origin, utc, end);
-            }
-            context.budget.window = Some(Window {
-                end,
-                origin,
-                initial,
-            });
-            return context.budget;
+        // The leading instant lets a pause before the UTC read shorten the window,
+        // never lengthen it.
+        let origin = context.now();
+        let utc = context.utc();
+        #[cfg(test)]
+        if let Some(hooks) = &context.hooks {
+            hooks.invocation(origin, utc, end);
         }
+        context.budget.window = Some(Window {
+            end,
+            origin,
+            initial: utc_left(end, utc),
+        });
+        context.budget
     }
 }
 
