@@ -31,6 +31,7 @@ field-kit = []
 # Per-thread classification accounting, enabled only by tests.
 outcome-census = []
 # Path-scoped file durability substitution for hermetic tests.
+# No shipped build may enable this feature.
 test-support = []
 
 # `linux-udev` pulls in tokio-udev + futures-util and enables the

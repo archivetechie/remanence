@@ -358,9 +358,10 @@ Remanence makes its records durable with fsync, as a database does; it cannot te
 whether a disk keeps what it confirms. **Torn-tail READ refusal.** A power cut during
 a tape write can leave a torn tail. If `rem put` prints a sentence beginning `If the
 drive lost power during a write,`, run the inspection command it names. Its diagnostic
-begins `append suffix at LBA` or `tape identity invalidated`. An initial
-`supersede-tail` inspection changes nothing on tape and exits 1; discarding this tail
-is not available in this release, including with `--confirm-supersede`. Earlier checks
+can begin `append suffix at LBA`, `tape identity invalidated` or
+`the drive did not answer the READ at LBA`. An initial
+`supersede-tail` preview changes nothing on tape. Eligible tails can be repaired
+with confirmation; see the [repair guide](guide-power-loss-repair.md). Earlier checks
 can refuse before inspection. A newer state directory does not repair this READ
 failure; another write that meets it refuses again. The tail refusal itself leaves
 earlier files available for recovery. Try `rem tape restore --scan --out rescued` on a
@@ -587,11 +588,11 @@ For journal-record loss, restore newer state or try recovery as described in the
 A lone readable fragment of an open session ending at physical end of data can
 be replaced by ordinary recovery without a preview.
 
-A known primary READ (opcode `0x08`) with current sense key 3 (medium error)
-and zero accounted bytes can instead record a torn tail; the host-reported byte
-count can be non-zero. Admission records it at `open-first-read` or `open-scan`
-for an open write session, or at `named-file` inside a file named by the tape log
-after an ended session. This is a tail that a power cut during a write can leave;
+A recognized primary READ (opcode `0x08`) with current medium-error evidence,
+a damaged committed filemark, or a named READ time-out with unknown completion
+can produce a marked append refusal. A zero-byte condition is not a general
+requirement, and the host-reported byte count alone does not classify it.
+This is a tail that a power cut during a write can leave;
 the READ does not establish its cause. A marked write-open refusal prints this
 human stderr form, with the paths and diagnostic filled in:
 
@@ -599,15 +600,19 @@ human stderr form, with the paths and diagnostic filled in:
 error: <archive path>: <source path>: <diagnostic>. If the drive lost power during a write, `rem tape supersede-tail --acknowledge-tape <label|uuid>`, run with the same drive and state options as this command (such as `--config`, `--device` and `--allow-device`), inspects the tape's suffix at the committed boundary and reports what it finds.
 ```
 
-The diagnostic begins `append suffix at LBA` for the suffix READ, or
+The diagnostic can begin `the drive did not answer the READ at LBA` for a
+named time-out, `append suffix at LBA` for the suffix READ, or
 `tape identity invalidated` followed by its `; admission evidence:` clause when
 the drive's identity generation changes during admission. The inspection sentence
 follows that clause. This marked `put` refusal exits 1 and writes its failed
 summary to stdout, or its summary and failure envelope to stdout with `--json`.
-Unmarked errors have no inspection sentence. A failure during automatic
-finalization at write-open does not add the inspection sentence.
+Admission attempts to record a durable tape-only `append_admission_refused`
+fence, which blocks appends across restarts. If raising it fails, the refusal
+reports that failure; do not assume the fence was recorded. Retry inspection
+yourself after checking the refusal. Only a marked write-open error that
+reaches `put` gets the inspection sentence.
 See [`rem tape supersede-tail` (standalone)](#rem-tape-supersede-tail-standalone)
-for inspection and ordinary discard outcomes. If standalone `rem tape finalize`
+for inspection, repair and ordinary discard outcomes. If standalone `rem tape finalize`
 meets this torn-tail record, it fails with admission's text and no inspection
 sentence. For a fresh daemon finalization accepted before its worker's result,
 `rem tape finalize` without `--wait` reports `finalizing` and exits 0; with `--wait`,
@@ -791,11 +796,11 @@ There is no replacement import command.
 ### rem tape supersede-tail (standalone)
 
 ```text
-rem tape supersede-tail --acknowledge-tape <LABEL|UUID> [--confirm-supersede "SUPERSEDE <LABEL>"]
+rem tape supersede-tail --acknowledge-tape <LABEL|UUID> [--confirm-supersede "SUPERSEDE <LABEL>"] [--restored-state <no|yes>] [--original-held <object-id>]...
 ```
 
-Inspect the suffix beyond the committed boundary, or explicitly discard an
-eligible ordinary suffix. For an explicit device, add
+Inspect the suffix beyond the committed boundary, confirm an eligible torn-tail
+repair, or explicitly discard an eligible ordinary suffix. For an explicit device, add
 `--device <PATH> --allow-device <SERIAL>` and use the same state options as the
 refused `put`. The CLI first requests a preview without sending confirmation,
 even when `--confirm-supersede` is supplied.
@@ -810,13 +815,19 @@ readback and a repairable result is refused with `TornTailNearBootstrap`.
 
 The inspection issues one READ at the boundary. After a whole or partial block
 it checks the head and can issue one SPACE for a closing filemark. A crossed
-filemark hands the suffix to ordinary admission. A physical end of data at the
-boundary also goes to admission unless an acknowledgement for this session
-remains unconsumed. A session ending consumes it by citing it or proving end
-of data at that boundary.
+filemark normally hands the suffix to ordinary admission. Under an active
+repair fence, a crossing at or after the boundary gives
+`TornTailRepairMismatch`. A physical end of data at the
+boundary goes to ordinary admission unless a matching repair fence requires
+a bound rerun. With that fence, an acknowledgement selects completion;
+without one, it selects whole end. Without a repair fence, an unconsumed
+acknowledgement refuses. A session ending consumes the acknowledgement by
+citing it or proving end of data at that boundary.
 
-For example, an inspection that finds a torn file can print the following
-lines on stdout.
+This stdout excerpt from a torn-file inspection stops at the mark report. On
+the repair path, the boundary warning, the orchestrator notice and three
+timing lines follow. See the
+[full preview](guide-power-loss-repair.md#inspect-the-tape).
 
 ```text
 Tape <tape>: inspection only; this command wrote nothing to the tape and discarded nothing.
@@ -829,7 +840,7 @@ Files the tape log names after the boundary (from the log, not read from the tap
 Shape: a torn file at the boundary.
 Saved stretch before the boundary: <count> positions from block <first>, all read back.
 Files with data in the stretch:
-  object <id>: another copy on tape <label-or-uuid>, latest verification complete at <time>.
+  object "<id>": another copy on tape <label-or-uuid>, latest verification complete at <time>.
 Path a repair would take: repair.
 One SPACE probed for the closing filemark and crossed none.
 ```
@@ -839,7 +850,7 @@ counts print as `unknown`, and an empty sense prints as `none`. An interrupted
 sidecar under an open session with parity closeout due prints
 `Shape: an interrupted parity closeout sidecar at the boundary.` and the same
 SPACE line. With `Shape: nothing readable at the boundary.` the inspection
-sends no SPACE and ends with
+sends no SPACE and reports
 `Whether a filemark or end-of-data mark follows the boundary was not measured.`
 
 The stretch lists only files with data blocks in it. A filemark alone does
@@ -859,9 +870,10 @@ repair would need.
 - `not covered by a repair in this build` covers other file kinds.
 
 A damaged saved position can refuse with `TornTailDamagedStretch`. An
-inconclusive command can give `TornTailUnclassified`. If a session ended at
-the boundary naming no files and parity closeout is due, any boundary READ
-answer except physical end of data gives `TornTailInterruptedCloseout`.
+inconclusive command can give `TornTailUnclassified`. If a session ends at the
+boundary naming no files and parity closeout is due, a filemark at the
+boundary on a repair rerun gives `TornTailRepairMismatch`. Any other boundary
+READ answer except physical end of data gives `TornTailInterruptedCloseout`.
 Without closeout due, an otherwise repairable result under that empty ending
 gives `TornTailIneligible`. A conflicting head gives `TornTailForeignHead`.
 Other refusals include `CompleteFileAfterCommit`, `TornTailGeometry`,
@@ -869,31 +881,110 @@ Other refusals include `CompleteFileAfterCommit`, `TornTailGeometry`,
 Follow the exit described in the refusal. Retirement refuses while parity
 closeout is due.
 
-For an initial inspection without `--confirm-supersede`, stderr is
-`error: inspection only: this build cannot discard this tail; this command changed nothing on the tape`.
-With `--confirm-supersede` (even an empty value), the inspection still prints and
-stderr is `error: SupersedeInspectionOnly: --confirm-supersede cannot discard a torn tail in this build`.
-Both exit 1 without a confirmation prompt, media write or discard record.
-Discarding a torn tail is unavailable.
+For an eligible repair, confirm the exact `SUPERSEDE <LABEL>` phrase (UUID
+for an unlabelled tape), answer whether the state was restored from an older
+copy, and supply the requested statements. For scripts, supply
+`--confirm-supersede "SUPERSEDE <LABEL>"`, `--restored-state no` and repeat
+`--original-held <object-id>` for each requested object. A fresh preview is
+always obtained, even with these flags. If the fresh preview offers ordinary
+discard, the same phrase authorizes it. The CLI sends the new findings
+automatically. Repair answers, even `--restored-state yes`, do not prevent
+discard. Confirm interactively to review the current findings before approval.
 
-Standalone `--json` returns `ok: false`, `status: "inspection_only"`, the
-applicable `error` without the `error: ` prefix and a `result` containing
+For repair and completion, answer `yes` if the state was restored. The CLI
+asks for state before checking a nonempty phrase. A wrong phrase then gives
+`--confirm-supersede must match "SUPERSEDE <LABEL>" exactly`. Missing state
+gives `supply --restored-state no or yes`. On a terminal, once the phrase
+matches, the CLI asks about each required original still missing, even
+after a restored-state answer of `yes`. Answer `yes` only if you hold that
+object elsewhere. If statements remain missing, the CLI lists them in
+preview order and stops before sending confirmation. Human output can
+look like this.
+
+```text
+error: inspection only: nothing was written; supply --original-held "a\u{a}b" --original-held "a\\u{a}b" (pass raw ids, without display quoting or escapes)
+```
+
+The saved stretch, question and advice show each available object ID in
+double quotes, even a UUID. Read from left to right. `\"` means a quote,
+`\\` one backslash and `\u{hex}` one Unicode scalar. Other printable ASCII
+characters, including spaces, stay literal. Characters outside U+0020–U+007E
+use lowercase hexadecimal escapes. In the example above, the first ID
+contains a line feed. The second contains a backslash followed by the
+literal text `u{a}`.
+
+Pass the exact bare ID as one argument per requested object. When reading
+a saved-file line, omit the `object ` prefix, strip the surrounding quotes
+and decode the escapes. The CLI stops immediately if a required name lacks
+that prefix or the ID is empty. It also stops if the entire ID is `file `
+followed by a number that parses as an unsigned 64-bit integer. A flag
+cannot supply a statement in either case.
+
+With complete answers, `yes` to the restored-state question gives
+`TornTailRestoredState` before the server checks for extra IDs. With `no`,
+extra IDs can give `SupersedeStatementMismatch`.
+
+For repair and completion, pressing Enter at the phrase prompt or omitting the
+phrase with noninteractive input stops the command after inspection. It exits
+1 with
+`error: inspection only: nothing was written; supply --confirm-supersede "SUPERSEDE <LABEL>"`.
+No repair is made. Pathless inspections remain inspection only: supplying
+confirmation cannot make them discard a torn tail.
+
+A confirmed repair reloads and verifies the tape, rechecks protection, writes
+one filemark and proves the saved stretch and end of data before releasing
+eligible fences. Success exits 0 and prints
+`Tape tail repaired. Append is available.`; a shape-change sentence follows
+only if the shape changed between calls. See the
+[repair guide](guide-power-loss-repair.md#repair-the-tape) for risks and progress.
+After interruption, run the command again for a fresh preview and confirmation.
+On the `repair` path, if the end is still torn and eligible,
+`repair from step 5` means reload and rewrite again (step 3 in the repair
+guide). `completion` requires the same
+answers but proves and finishes records without reload or writing. A bound
+`whole_end` rerun needs only the phrase and rechecks admission before release;
+it returns ordinary supersession. An ordinary whole end has no inspection.
+
+For an inspection with a confirmation path, standalone `--json` sends the
+preview and any questions to stderr. For missing statements it tries once
+to print the quoted advice there without `error: `. In the parsed JSON
+`error`, the IDs have no display quotes, controls and U+2028/U+2029 become
+`?` and the raw-ID reminder is absent. Use `result.inspection.stretch.files`
+entries with `condition` equal to `statement_needed`. After parsing JSON,
+remove exactly the leading `object ` from `name` for each available ID and
+use the rest unchanged. A declined inspection returns
+`ok: false`, `status: "inspection_only"`, the applicable `error` without the
+`error: ` prefix and a `result` containing
 `tape_uuid`, `tape_log_sequence`, `mark_measured` and `inspection`.
-The inspection contains `site`, `cursor_partition`, `cursor_lba`,
+A failed command returns `ok: false`, `status: "failed"` and `error`.
+Repair or completion success returns `ok: true` and a `result` containing
+`repaired: true`, `tape_log_sequence` and `inspection`. Ordinary discard and
+whole-end success return `discarded_object_ids` instead of `repaired`.
+The inspection contains `native_reference`, nullable `rerun`, `site`,
+`cursor_partition`, `cursor_lba`,
 `file_start_lba`, `failing_lba`, `blocks_read`, `read_sense`, `accounted_bytes`,
 `host_bytes`, `head`, `named_files`, `shape`, `stretch` and `path`.
 At site `inspection`, both LBA fields for the READ name the boundary even on
 success. Only a whole block counts as one block read.
 
-- `shape` is `torn_file`, `closeout_sidecar` or `nothing_readable`.
-  `mark_measured` is true only for the first two.
+- For `repair`, `shape` is `torn_file`, `closeout_sidecar` or
+  `nothing_readable`. Only the first two give `mark_measured: true`. For
+  `completion` and bound `whole_end` previews, `shape` is `unspecified`
+  (displayed as `not classified`) and `rerun` is true. The READ measures end
+  of data even though the inspection-only result has `mark_measured: false`.
+  Completion success keeps that shape and rerun value. Success omits
+  `mark_measured`.
 - `stretch` holds `first_position`, `position_count` and `files`. Each file
   has `name`, `condition` (`parity`, `copy_elsewhere`, `statement_needed` or
   `not_covered`), `copy_tape` and `copy_verified_at`. Missing values are
-  `null`. JSON preserves the exact strings. Human output replaces control
-  characters and Unicode line and paragraph separators in these three text
-  fields with `?`.
-- `path` is `repair`. The client also understands `completion` and `whole_end`
+  `null`. The wire and standalone JSON preserve exact catalogue strings in
+  the stretch. The CLI quotes available object IDs in the stretch, questions
+  and missing-flag advice. It replaces control characters, U+2028 and U+2029
+  with `?` in fallback names, `copy_tape` and `copy_verified_at` on display.
+- `native_reference` holds sequence, record digest and a binding to the session
+  and cursor partition/LBA. `rerun` is true on a repair rerun, false on a first
+  bound repair preview, and null on a pathless inspection.
+- `path` is `repair`, `completion` or `whole_end`
   (printed as `whole end`). An ordinary whole-end preview has no inspection.
 
 Unset enums read as `unspecified`, unfamiliar enum numbers as `unknown`.
@@ -908,7 +999,7 @@ For an ordinary suffix, the initial preview lists the findings without requiring
 confirmation. Discard requires a second request with exact typed confirmation,
 the preview's tape-log sequence and matching findings. If the probe before the
 sequence check finds an eligible torn tail, the server refuses with
-`SupersedeInspectionOnly: torn-tail inspection cannot confirm a discard`.
+`SupersedeInspectionOnly: torn-tail inspection cannot confirm a repair without its binding`.
 If the READ first fails on the rescan after confirmation is validated, the caller
 gets admission's diagnostic. Both failures exit 1 without printing the
 inspection. Earlier checks can refuse before the probe or the stale-sequence
@@ -1899,10 +1990,11 @@ rem tape finalize --tape-uuid 5e8f8d3b-0c1a-4d2e-9f60-7a1b2c3d4e5f \
 ### rem tape supersede-tail (library)
 
 ```text
-rem tape supersede-tail --tape-uuid <UUID> --ack-tape-uuid <UUID> [--confirm-supersede <TEXT>]
+rem tape supersede-tail --tape-uuid <UUID> --ack-tape-uuid <UUID> [--confirm-supersede <TEXT>] [--restored-state <no|yes>] [--original-held <object-id>]...
 ```
 
-Through the daemon, inspect a torn tail or preview and explicitly discard an
+Through the daemon, inspect and confirm repair of an eligible torn tail, or
+preview and explicitly discard an
 eligible ordinary suffix beyond checkpoint authority. Use the same daemon
 endpoint as the refused `put` (`--endpoint <ENDPOINT>`). The CLI first requests
 a preview without confirmation, even when `--confirm-supersede` is supplied.
@@ -1911,24 +2003,69 @@ Authority, tape, fence, identity and media checks can refuse before inspection.
 The daemon uses the same saved-stretch readback, boundary READ, filemark check
 and refusal names as
 [`rem tape supersede-tail` (standalone)](#rem-tape-supersede-tail-standalone).
-The human CLI prints the same inspection lines, including the shape, the
-conditions for each saved file and the repair path. The final line reports
-the missing closing filemark for a torn file or interrupted closeout sidecar.
-If nothing is readable it says the mark was not measured.
+The library prints the same shape, saved-file lines and repair path as
+standalone. Every condition uses `object "<id>":` when the ID is available.
+The mark report says the closing filemark is missing for a torn file or
+interrupted closeout sidecar.
+If nothing is readable it says the mark was not measured. On the repair path
+the boundary warning, orchestrator notice and three timing lines follow, as in
+the [full preview](guide-power-loss-repair.md#inspect-the-tape). After repair
+confirmation the client repeats the estimate on stderr.
 
-For this initial inspection, without `--confirm-supersede`, stderr is
-`error: inspection only: this build cannot discard this tail; this command changed nothing on the tape`.
-With `--confirm-supersede` (even an empty value), the inspection still prints and
-stderr is `error: SupersedeInspectionOnly: --confirm-supersede cannot discard a torn tail in this build`.
-Both exit 1. The CLI sends no confirmation for an inspection. The inspection
-writes no media and records no discard. The `inspection_only` JSON envelope
-belongs to standalone `--json`.
+For repair and completion use the same exact phrase, restored-state answer
+and repeated `--original-held <object-id>` statements as on a standalone
+drive. In the human preview, decode the quoted ID in each `object "<id>":`
+line that asks for a statement. Even with flags the CLI gets a fresh preview
+and sends its findings automatically on confirmation. The same phrase
+authorizes ordinary discard if the preview offers it. Repair answers, even
+`--restored-state yes`, do not prevent
+discard. Confirm interactively to review the current findings first. To
+inspect only, omit the phrase with noninteractive input. For repair and
+completion, the command then exits 1, just as when you press Enter at the
+phrase prompt. It prints
+`error: inspection only: nothing was written; supply --confirm-supersede "SUPERSEDE <LABEL>"`.
+For repair and completion the CLI collects state before checking a nonempty
+phrase. Missing state gives `supply --restored-state no or yes`. On a
+terminal, once the phrase matches, the CLI asks about each required original
+still missing, even after a restored-state answer of `yes`. Answer `yes`
+only if you hold that object elsewhere. If statements remain missing, the
+CLI lists them in preview order and stops before sending confirmation.
+Human output can look like this.
+
+```text
+error: inspection only: nothing was written; supply --original-held "a\u{a}b" --original-held "a\\u{a}b" (pass raw ids, without display quoting or escapes)
+```
+
+The saved stretch, question and advice show each available object ID in
+double quotes, even a UUID. Read from left to right. `\"` means a quote,
+`\\` one backslash and `\u{hex}` one Unicode scalar. Other printable ASCII
+characters, including spaces, stay literal. Characters outside U+0020–U+007E
+use lowercase hexadecimal escapes. In the example above, the first ID
+contains a line feed. The second contains a backslash followed by the
+literal text `u{a}`.
+
+Pass the exact bare ID as one argument per requested object. When reading
+a saved-file line, omit the `object ` prefix, strip the surrounding quotes
+and decode the escapes. The CLI stops immediately if a required name lacks
+that prefix or the ID is empty. It also stops if the entire ID is `file `
+followed by a number that parses as an unsigned 64-bit integer. A flag
+cannot supply a statement in either case.
+
+With complete answers, `yes` to the restored-state question gives
+`TornTailRestoredState` before the server checks extra IDs.
+Pathless inspection remains inspection only. Reruns take `repair`, `completion`
+or bound `whole_end` as described above: completion needs all answers, whole
+end only the phrase. Successful repair or completion exits 0 and prints
+`Tape <uuid>. Tape tail repaired. Append is available.`, followed by a
+shape-change sentence only if needed. Whole end reports
+`Tape <uuid> tail superseded; append is available.`. The library CLI is human
+only; the JSON envelopes belong to standalone `--json`.
 
 For an ordinary suffix, the initial preview lists the findings without requiring
 confirmation. Discard requires a second request with exact typed confirmation,
 the preview's tape-log sequence and matching findings. If the probe before the
 sequence check finds an eligible torn tail, the server refuses with
-`SupersedeInspectionOnly: torn-tail inspection cannot confirm a discard`.
+`SupersedeInspectionOnly: torn-tail inspection cannot confirm a repair without its binding`.
 If the READ first fails on the rescan after confirmation is validated, the caller
 gets admission's diagnostic. Both failures exit 1 without printing the
 inspection. Earlier checks can refuse before the probe or the stale-sequence
@@ -2220,28 +2357,34 @@ The loaded cartridge must be positively reported as rewritable (`NotWorm`); WORM
 unknown media are refused before the drive mode changes, because restart recovery may need
 to replace an uncommitted tail.
 
-A marked write-open refusal for a torn-tail READ returns `UNAVAILABLE` without
-recording a tape fence. `put` adds the inspection sentence and exits 1. Its human
+A marked write-open refusal for a recognized torn-tail READ, damaged mark or
+named READ time-out returns `FAILED_PRECONDITION` and attempts to record a
+durable `append_admission_refused` tape fence. If recording fails, the diagnostic
+says so; no durable fence is promised. For a pool request the daemon can
+select another tape before returning an error. When a marked write-open
+refusal reaches the client, `put` adds the inspection sentence and exits 1.
+Its human
 stderr has this form:
 
 ```text
-error: daemon returned unavailable: <diagnostic>. If the drive lost power during a write, `rem tape supersede-tail --tape-uuid <uuid> --ack-tape-uuid <uuid> --endpoint <endpoint>`, with the endpoint this command used (default `unix:/var/lib/rem/rem.sock`), inspects the tape's suffix at the committed boundary and reports what it finds.
+error: daemon returned failed_precondition: <diagnostic>. If the drive lost power during a write, `rem tape supersede-tail --tape-uuid <uuid> --ack-tape-uuid <uuid> --endpoint <endpoint>`, with the endpoint this command used (default `unix:/var/lib/rem/rem.sock`), inspects the tape's suffix at the committed boundary and reports what it finds.
 ```
 
-The diagnostic begins `append suffix at LBA` for the suffix READ, or
+The diagnostic can begin `the drive did not answer the READ at LBA` for a
+named time-out, `append suffix at LBA` for the suffix READ, or
 `tape identity invalidated` followed by its `; admission evidence:` clause when
 the drive's identity generation changes during admission; the inspection sentence
 follows that clause. With `--json`, the daemon client writes this message without
-`error: ` in a `rem.error.v1` envelope on stderr and exits 1. An unmarked error
-has no inspection sentence. A failure during automatic finalization at
-write-open does not add the inspection sentence. The READ evidence and sites are
+`error: ` in a `rem.error.v1` envelope on stderr and exits 1. An unmarked
+error has no inspection sentence. The READ evidence and sites are
 described under [`rem put` (standalone)](#rem-put-standalone); inspection and
 ordinary discard are described under
 [`rem tape supersede-tail` (library)](#rem-tape-supersede-tail-library).
 
 To write elsewhere, retain the endpoint used by the refused command and pin
 another eligible tape with `--tape UUID --pool POOL --endpoint ENDPOINT`; pool
-selection can choose the refused tape again. Omit `--library` when pinning:
+selection skips tapes with conflicting fences. A surfaced marked refusal
+stops this invocation; retry is the operator's decision. Omit `--library` when pinning:
 it conflicts with `--tape`.
 
 With `--tape`, pinning replaces pool selection but not admission. The tape still passes

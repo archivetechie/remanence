@@ -13,7 +13,8 @@ repository  .workspace = true
 field-kit = ["remanence-library/field-kit"]
 # Deliberately destructive semantic fixtures; never enabled by production binaries.
 fixtures = []
-# Compile-time seam for cross-crate verification equivalence tests.
+# Enables scan and verification hooks for cross-crate tests.
+# No shipped build may enable this feature.
 test-support = []
 
 [dependencies]

@@ -628,6 +628,8 @@ impl pb::catalog_server::Catalog for CatalogService {
     ) -> Result<Response<pb::SupersedeTailResponse>, Status> {
         let actor = authorize_request(&request, AuthPermission::OperationControl)?;
         let request = request.into_inner();
+        #[cfg(feature = "test-support")]
+        crate::engine::drive_adapter::repair_fixture::record(&request);
         let uuid = decode_uuid_bytes(&request.tape_uuid, "tape_uuid")?;
         let ack = decode_uuid_bytes(&request.ack_tape_uuid, "ack_tape_uuid")?;
         if uuid != ack {

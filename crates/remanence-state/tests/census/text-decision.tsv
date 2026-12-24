@@ -281,10 +281,10 @@ crates/remanence-cli/src/tape_inventory.rs::validate_full_verification::text-equ
 crates/remanence-cli/src/tape_inventory.rs::validate_recovery_required_verification::text-equality	1
 crates/remanence-cli/src/tape_read_rate.rs::measure::text-equality	10
 crates/remanence-cli/src/top.rs::drive_badges::text-equality	1
+crates/remanence-cli/src/torn_tail_inspection.rs::bare_repair_id::text-strip_prefix	2
 crates/remanence-cli/src/torn_tail_inspection.rs::condition_text::text-match	4
 crates/remanence-cli/src/torn_tail_inspection.rs::confirm_repair::text-equality	1
 crates/remanence-cli/src/torn_tail_inspection.rs::confirm_repair::text-match	2
-crates/remanence-cli/src/torn_tail_inspection.rs::confirm_repair::text-strip_prefix	2
 crates/remanence-cli/src/torn_tail_inspection.rs::inspection_json::text-trim_start_matches	3
 crates/remanence-cli/src/torn_tail_inspection.rs::render::text-equality	2
 crates/remanence-cli/src/torn_tail_inspection.rs::render::text-match	9

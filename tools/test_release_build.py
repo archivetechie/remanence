@@ -18,6 +18,48 @@ BINS = ("rem", "rem-debug", "rem-daemon", "rem-recover")
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
+    def test_shipped_feature_graphs(self):
+        # Keep the resolver's feature unification boundaries aligned with
+        # release_build.sh, the recovery CI job and package-owner-run.sh.
+        graphs = [
+            ("release", ("remanence-cli", "remanence-daemon", "rem-recover"), []),
+            ("recovery CI", ("rem-recover",), []),
+            ("field kit", ("remanence-cli", "remanence-daemon"),
+             ["--features", "remanence-daemon/field-kit"]),
+            ("field I/O", ("remfield-io",),
+             ["--manifest-path", "fieldtest/tools/remfield-io/Cargo.toml"]),
+        ]
+        tree = [
+            "cargo", "tree", "--locked", "--target", "x86_64-unknown-linux-musl",
+            "--edges", "normal,build", "--prefix", "none", "--format", "{f}|{p}",
+            "--color", "never",
+        ]
+        for graph, roots, options in graphs:
+            with self.subTest(graph=graph):
+                packages = [] if "--manifest-path" in options else [
+                    arg for root in roots for arg in ("-p", root)
+                ]
+                result = subprocess.run(
+                    tree + packages + options, cwd=ROOT, text=True, capture_output=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                seen = set()
+                offenders = set()
+                for line in result.stdout.splitlines():
+                    if not line.strip():
+                        continue
+                    row = re.fullmatch(r"([^|]*)\|([\w-]+) v\d+\.\d+\.\d+.*", line)
+                    self.assertIsNotNone(row, f"{graph} has an invalid cargo tree row {line!r}")
+                    features, package = row.groups()
+                    seen.add(package)
+                    if "test-support" in features.split(","):
+                        offenders.add(package)
+                self.assertTrue(seen, f"{graph} has an empty cargo tree")
+                self.assertFalse(set(roots) - seen, f"{graph} missing {set(roots) - seen}")
+                self.assertFalse(
+                    offenders, f"{graph} enables test-support on {', '.join(sorted(offenders))}"
+                )
+
     def test_runner_versions(self):
         runners = re.findall(r"^\s+runs-on:\s*(.*?)\s*$", WORKFLOW.read_text(), re.M)
         self.assertEqual(runners, ["ubuntu-24.04"] * 5)

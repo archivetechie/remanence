@@ -866,6 +866,8 @@ impl MountedCommands {
         phases: Option<crate::standalone_write::SupersedePhase>,
     ) -> Result<pb::SupersedeTailResponse> {
         let (reply, rx) = oneshot::channel();
+        #[cfg(feature = "test-support")]
+        repair_fixture::record(&request);
         self.send(DriveCommand::SupersedeMounted {
             request,
             phases,
@@ -1028,6 +1030,58 @@ pub(crate) fn wait_for_cleanup<F: std::future::Future>(future: F) -> F::Output {
         match future.as_mut().poll(&mut context) {
             std::task::Poll::Ready(value) => return value,
             std::task::Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+/// A single tape's retained stretch and requests, only for CLI integration tests.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod repair_fixture {
+    use super::{pb, Mutex};
+    use std::collections::BTreeMap;
+
+    struct Trace {
+        positions: u64,
+        requests: Vec<pb::SupersedeTailRequest>,
+    }
+
+    static ACTIVE: Mutex<BTreeMap<[u8; 16], Trace>> = Mutex::new(BTreeMap::new());
+
+    pub struct Fixture([u8; 16]);
+
+    impl Fixture {
+        pub fn install(tape: [u8; 16], positions: u64) -> Self {
+            assert!(positions > 2);
+            let previous = ACTIVE.lock().unwrap().insert(
+                tape,
+                Trace {
+                    positions,
+                    requests: vec![],
+                },
+            );
+            assert!(previous.is_none());
+            Self(tape)
+        }
+
+        pub fn requests(&self) -> Vec<pb::SupersedeTailRequest> {
+            ACTIVE.lock().unwrap()[&self.0].requests.clone()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            ACTIVE.lock().unwrap().remove(&self.0);
+        }
+    }
+
+    pub(crate) fn positions(tape: &[u8; 16]) -> Option<u64> {
+        ACTIVE.lock().unwrap().get(tape).map(|t| t.positions)
+    }
+
+    pub(crate) fn record(request: &pb::SupersedeTailRequest) {
+        if let Some(t) = ACTIVE.lock().unwrap().get_mut(request.tape_uuid.as_slice()) {
+            t.requests.push(request.clone());
         }
     }
 }

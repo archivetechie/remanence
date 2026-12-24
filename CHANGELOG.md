@@ -63,6 +63,21 @@ per-release summaries.
   small members had held about one block of memory per member until the admission
   ended: about 5 GiB for 20,000 members at 256 KiB blocks.
 
+## 0.3.0-rc.1
+
+- The test build offers power-loss repair through `rem tape supersede-tail`
+  on standalone drives and through the library daemon. A fresh preview lists
+  the committed files at risk; confirmation requires the exact phrase,
+  current state and statements for requested originals. Keep those originals
+  and account for everything from the committed boundary C onwards: the
+  rewrite discards that suffix and can put the saved stretch before C at risk
+  if power fails again. The command reloads and verifies identity, writes one
+  filemark, compares the stretch and proves end of data before releasing
+  eligible fences. Unsafe or inconclusive cases refuse. After interruption,
+  rerun for a fresh preview: it can repeat repair or finish proof and records
+  without rewriting. See the [power-loss repair guide](docs/guide-power-loss-repair.md).
+  Repair a torn tape before you finalize it.
+
 ## 0.2.0 — 2026-11-23
 
 - Release builds remap source paths and run on Ubuntu 24.04. The workflow

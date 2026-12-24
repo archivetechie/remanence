@@ -252,6 +252,10 @@ impl Fixture {
     }
     /// A plain pool leaves a named object, rather than a sidecar, in the stretch.
     fn with_plain_pool(plain: bool) -> Self {
+        Self::with_prefix(plain, |_| {})
+    }
+
+    fn with_prefix(plain: bool, mut save_prefix: impl FnMut(&Path)) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_owned();
         let mut world = VirtualWorld::single_drive("PLR-LIB", BAY, SERIAL, 0x400, 0);
@@ -280,6 +284,9 @@ impl Fixture {
         let output = command(&root, &world, &init);
         assert_eq!(output.code, ExitCode::SUCCESS, "init: {output:?}");
         for n in 0..3 {
+            if n == 1 {
+                save_prefix(&root);
+            }
             let path = root.join(format!("file-{n}.txt"));
             std::fs::write(&path, format!("committed file {n}: distinct bytes\n")).unwrap();
             let output = command(&root, &world, &["put", path.to_str().unwrap()]);
@@ -2110,5 +2117,657 @@ fn plr2br_t8_standalone_reruns() {
             .list_active_tape_io_fences()
             .unwrap()
             .is_empty());
+    }
+}
+
+use remanence_api::engine::drive_adapter::repair_fixture;
+use remanence_state::StateHandle;
+use std::process::Command;
+
+struct Replay {
+    fixture: Fixture,
+    tape: [u8; 16],
+    positions: u64,
+}
+
+impl Replay {
+    // These are tape-log and catalogue identities only. Retain the measured
+    // cut's actual blocks as opaque data. PAX cannot encode these control ids.
+    fn new(ids: [&str; 2]) -> Self {
+        use remanence_state::{
+            authority::{TapeAuthority, TapeAuthorityView, TapeAuthorityWriter},
+            tape_log::{store::Store, SessionEndReason},
+        };
+        let mut prefix = BTreeMap::new();
+        let mut f = Fixture::with_prefix(true, |root| prefix = disk(root));
+        f.reset_measured(true);
+        let cfg = remanence_state::load_config(config(&f.root)).unwrap();
+        let tape = index(&f.root)
+            .get_tape_by_voltag(TAPE)
+            .unwrap()
+            .unwrap()
+            .tape_uuid
+            .try_into()
+            .unwrap();
+        let logs = cfg.journal.dir.join("tapes");
+        let store = || Store::open(&logs, tape, &cfg.index.sqlite_path).unwrap();
+        let authority = || TapeAuthority::open(&logs, tape, &cfg.index.sqlite_path).unwrap();
+        let mut reports = authority().replay_commits().unwrap();
+        assert_eq!(reports.len(), 3);
+        let suffix = store()
+            .snapshot()
+            .unwrap()
+            .summary()
+            .open_session
+            .clone()
+            .unwrap();
+        assert_eq!(suffix.cursor.lba, f.fourth_start);
+        let first = reports[0].cursor.lba;
+        let positions = f.fourth_start - first;
+        assert!(f.fourth_start > positions + 1);
+
+        // Start from the saved prefix and its own projection floor. Append
+        // through the native writer, which derives the plain file row too.
+        f.torn.disk = prefix;
+        f.reset_measured(true);
+        {
+            let mut writer = authority().acquire_exclusive().unwrap();
+            for (report, id) in reports[1..].iter_mut().zip(ids) {
+                let [object] = report.payloads.as_mut_slice() else {
+                    panic!("one object per put")
+                };
+                assert!(object.block_count > 0 && !object.files.is_empty());
+                object.object.object_id = id.into();
+                object.instance.object_id = id.into();
+                object.object_recovery_row.object_id = Some(id.as_bytes().to_vec());
+                for member in &mut object.files {
+                    member.object_id = id.into();
+                }
+                let session = report.session_id.unwrap();
+                writer
+                    .open_session(
+                        session,
+                        report.committed_at_utc.clone(),
+                        suffix.drive.clone(),
+                    )
+                    .unwrap();
+                writer.publish_report(report).unwrap();
+                writer
+                    .end_session(
+                        session,
+                        report.committed_at_utc.clone(),
+                        SessionEndReason::CleanClose,
+                        None,
+                        [],
+                    )
+                    .unwrap();
+            }
+            writer
+                .open_session(suffix.session_id, suffix.opened_at_utc, suffix.drive)
+                .unwrap();
+        }
+        StateHandle::rebuild_projection_from_config_file(config(&f.root)).unwrap();
+        {
+            let state = StateHandle::open_from_config_file(config(&f.root)).unwrap();
+            let snapshot = store().snapshot().unwrap();
+            assert_eq!(snapshot.summary().cursor.lba, f.fourth_start);
+            assert_eq!(
+                snapshot.summary().open_session.as_ref().unwrap().session_id,
+                suffix.session_id
+            );
+            let mut native = Vec::new();
+            snapshot
+                .visit_file_rows(|row| {
+                    if row.physical_start_hint.unwrap() >= first {
+                        let id = row.object_id.clone().unwrap();
+                        assert_eq!(
+                            row.object_recovery_row
+                                .as_ref()
+                                .unwrap()
+                                .object_id
+                                .as_deref(),
+                            Some(id.as_bytes())
+                        );
+                        native.push(id);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(native, ids);
+            let rows = state.catalog().list_tape_files(&tape).unwrap();
+            assert_eq!(rows.len(), 4);
+            let projected = rows[2..]
+                .iter()
+                .map(|r| r.object_id.as_deref().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(projected, ids);
+            assert_eq!(
+                positions,
+                rows[2..].iter().map(|r| r.block_count + 1).sum::<u64>()
+            );
+            for id in ids {
+                assert!(state.catalog().get_native_object(id).unwrap().is_some());
+                let members = state.catalog().list_native_object_files(id).unwrap();
+                assert!(!members.is_empty() && members.iter().all(|m| m.object_id == id));
+            }
+            eprintln!(
+                "Replayed native {native:?} projected {projected:?} C={} positions={positions}",
+                f.fourth_start
+            );
+        }
+        f.torn.disk = disk(&f.root);
+        // Give the daemon a source slot for dismount without changing the cut.
+        let mut library = VirtualWorld::single_drive("PLR-LIB", BAY, SERIAL, 0x400, 1);
+        library.put_tape_in_drive(BAY, TAPE, Some(0x400), f.torn.world.tapes[TAPE].clone());
+        f.torn.world = library;
+        Self {
+            fixture: f,
+            tape,
+            positions,
+        }
+    }
+
+    fn reset(&self) -> (SharedVirtualWorld, repair_fixture::Fixture) {
+        (
+            self.fixture.reset_measured(true),
+            repair_fixture::Fixture::install(self.tape, self.positions),
+        )
+    }
+
+    fn transport(
+        root: &Path,
+        world: &SharedVirtualWorld,
+        trace: &Arc<Mutex<IoTrace>>,
+    ) -> Box<dyn SgTransport> {
+        Box::new(CaptureTransport {
+            inner: ModelTransport::new(world.clone(), DeviceRole::Drive { bay: BAY }),
+            world: world.clone(),
+            root: root.into(),
+            capture: Arc::new(Mutex::new(None)),
+            trace: trace.clone(),
+        })
+    }
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct ConsentEvidence {
+    status: i32,
+    requests: Vec<Option<Vec<String>>>,
+    writes: Vec<Vec<u8>>,
+    first: u64,
+    positions: u64,
+}
+
+impl Replay {
+    fn evidence(
+        &self,
+        status: i32,
+        fixture: repair_fixture::Fixture,
+        trace: &Mutex<IoTrace>,
+    ) -> ConsentEvidence {
+        let requests = fixture
+            .requests()
+            .into_iter()
+            .map(|r| {
+                assert_eq!(r.tape_uuid, self.tape);
+                assert_eq!(r.ack_tape_uuid, self.tape);
+                assert_eq!(
+                    r.confirm_supersede.as_deref(),
+                    r.repair.as_ref().map(|_| "SUPERSEDE PLR001L9")
+                );
+                assert_eq!(r.observed_tape_log_sequence.is_some(), r.repair.is_some());
+                r.repair.map(|answer| {
+                    assert_eq!(answer.path(), remanence_api::pb::SupersedePath::Repair);
+                    answer.originals_held
+                })
+            })
+            .collect();
+        let writes = trace
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .filter(|cmd| matches!(cmd[0], 0x0a | 0x8a | 0x10 | 0x80 | 0x19))
+            .cloned()
+            .collect();
+        ConsentEvidence {
+            status,
+            requests,
+            writes,
+            first: self.fixture.fourth_start - self.positions,
+            positions: self.positions,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pair {
+    raw: [&'static str; 2],
+    shown: [&'static str; 2],
+}
+
+const PAIRS: [Pair; 4] = [
+    Pair {
+        raw: ["a?b", "a\nb"],
+        shown: [r#""a?b""#, r#""a\u{a}b""#],
+    },
+    Pair {
+        raw: ["a?b", "a\u{2028}b"],
+        shown: [r#""a?b""#, r#""a\u{2028}b""#],
+    },
+    Pair {
+        raw: ["a?b", "a\u{2029}b"],
+        shown: [r#""a?b""#, r#""a\u{2029}b""#],
+    },
+    Pair {
+        raw: ["a\nb", r"a\u{a}b"],
+        shown: [r#""a\u{a}b""#, r#""a\\u{a}b""#],
+    },
+];
+
+const PHRASE: &str = "Type \"SUPERSEDE PLR001L9\" to confirm this repair. ";
+const RESTORED: &str = "Was the state restored from an older copy? (no/yes) ";
+fn question(id: &str) -> String {
+    format!("Do you hold the original of object {id}? (yes/no) ")
+}
+
+struct Transcript {
+    out: String,
+    err: String,
+    exchanges: Vec<(String, String)>,
+    status: i32,
+}
+
+// Only a complete, flushed question including its final space earns a reply.
+// In particular two identical questions necessarily get the same answer.
+fn respond(command: &mut Command, pair: Pair, mut both: bool) -> Transcript {
+    use std::{
+        io::{BufRead, BufReader, IsTerminal, Read, Write},
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let (mut master, slave) = plr2bw_fr1_terminal();
+    assert!(slave.is_terminal());
+    let mut child = command
+        .stdin(slave)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let output = std::thread::spawn(move || {
+        let mut out = String::new();
+        stdout.read_to_string(&mut out).unwrap();
+        out
+    });
+    let dialogue = std::thread::spawn(move || {
+        let mut err = Vec::new();
+        let mut start = 0;
+        let mut exchanges = Vec::new();
+        while stderr.read_until(b' ', &mut err).unwrap() != 0 {
+            let text = std::str::from_utf8(&err[start..]).unwrap();
+            // The standalone child resets the same snapshot between calls.
+            if text.contains("PLR-ID-BOTH\n") {
+                both = true;
+            }
+            let prompt = text.rsplit('\n').next().unwrap();
+            let reply = match prompt {
+                PHRASE => "SUPERSEDE PLR001L9",
+                RESTORED => "no",
+                p if p.starts_with("Do you hold the original of object ")
+                    && p.ends_with("? (yes/no) ") =>
+                {
+                    let held = if both {
+                        pair.shown.iter().any(|id| p == question(id))
+                    } else {
+                        p == question("a?b") || p == question(r#""a?b""#)
+                    };
+                    if held {
+                        "yes"
+                    } else {
+                        "no"
+                    }
+                }
+                _ => continue,
+            };
+            exchanges.push((prompt.to_owned(), reply.to_owned()));
+            writeln!(master, "{reply}").unwrap();
+            start = err.len();
+        }
+        (String::from_utf8(err).unwrap(), exchanges)
+    });
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait().unwrap();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let out = output.join().unwrap();
+    let (err, exchanges) = dialogue.join().unwrap();
+    println!("process={status:?}\nstdout:\n{out}\nstderr:\n{err}\nanswers={exchanges:?}");
+    let status = status
+        .expect("PTY child timed out after 120 seconds")
+        .code()
+        .unwrap();
+    Transcript {
+        out,
+        err,
+        exchanges,
+        status,
+    }
+}
+
+fn check_consent(
+    pair: Pair,
+    both: bool,
+    json: bool,
+    out: &str,
+    err: &str,
+    exchanges: &[(String, String)],
+    evidence: ConsentEvidence,
+) {
+    println!("observed {evidence:?}");
+    let preview = if json { err } else { out };
+    assert_eq!(
+        preview.matches("Files with data in the stretch:").count(),
+        1
+    );
+    let reason = "no copy on another tape that a repair may rely on; a repair would need your statement about it.";
+    let stretch = format!("Saved stretch before the boundary: {} positions from block {}, all read back.\nFiles with data in the stretch:\n",evidence.positions,evidence.first);
+    assert_eq!(preview.matches(&stretch).count(), 1);
+    let files = preview
+        .split_once(&stretch)
+        .unwrap()
+        .1
+        .split_once("Path a repair would take: repair.\n")
+        .unwrap()
+        .0;
+    assert_eq!(files.lines().count(), 2);
+    assert!(files
+        .lines()
+        .all(|l| l.starts_with("  object ") && l.ends_with(reason)));
+    assert_eq!(exchanges.len(), 4);
+    assert_eq!(exchanges[0], (PHRASE.into(), "SUPERSEDE PLR001L9".into()));
+    assert_eq!(exchanges[1], (RESTORED.into(), "no".into()));
+    assert_ne!(
+        exchanges[2].0, exchanges[3].0,
+        "different retained objects asked the identical question"
+    );
+    let mut expected = String::new();
+    let mut missing = String::new();
+    for ((id, token), (asked, answer)) in pair.raw.into_iter().zip(pair.shown).zip(&exchanges[2..])
+    {
+        expected.push_str(&format!("  object {token}: {reason}\n"));
+        assert_eq!(asked, &question(token));
+        let yes = both || id == "a?b";
+        assert_eq!(answer, if yes { "yes" } else { "no" });
+        if !yes {
+            missing.push_str(&format!(" --original-held {token}"));
+        }
+    }
+    assert_eq!(files, expected);
+    if both {
+        assert_eq!(evidence.status, 0);
+        assert!(out.contains("Tape tail repaired. Append is available."));
+        assert_eq!(
+            evidence.requests,
+            [None, Some(pair.raw.map(String::from).to_vec())]
+        );
+        assert_eq!(evidence.writes, [[0x10, 0, 0, 0, 1, 0]]);
+    } else {
+        assert_eq!(evidence.status, 1);
+        assert_eq!(evidence.requests, [None]);
+        assert!(evidence.writes.is_empty());
+        let advice = format!("inspection only: nothing was written; supply{missing} (pass raw ids, without display quoting or escapes)");
+        assert_eq!(
+            err.matches("--original-held").count(),
+            missing.matches("--original-held").count()
+        );
+        if json {
+            let value: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+            assert_eq!(
+                value["error"],
+                "inspection only: nothing was written; supply --original-held a?b"
+            );
+            assert_eq!(value["ok"], false);
+            assert_eq!(value["status"], "inspection_only");
+            let inspection = &value["result"]["inspection"];
+            assert_eq!(inspection["path"], "repair");
+            assert_eq!(inspection["stretch"]["files"], serde_json::json!(pair.raw.map(|id|
+                serde_json::json!({"name":format!("object {id}"),"condition":"statement_needed","copy_tape":null,"copy_verified_at":null}))));
+            assert!(err.ends_with(&format!("{advice}\n")));
+        } else {
+            assert!(err.ends_with(&format!("error: {advice}\n")));
+        }
+    }
+}
+
+impl Replay {
+    fn standalone(&self, json: bool) -> ConsentEvidence {
+        use std::io::IsTerminal;
+        assert!(std::io::stdin().is_terminal());
+        let root = &self.fixture.root;
+        let (world, fixture) = self.reset();
+        let trace = Arc::new(Mutex::new(IoTrace::default()));
+        let mut args = vec!["rem", "--allow-untrusted-state-volume"];
+        if json {
+            args.push("--json");
+        }
+        args.extend([
+            "tape",
+            "supersede-tail",
+            "--acknowledge-tape",
+            TAPE,
+            "--device",
+            DEVICE,
+            "--allow-device",
+            SERIAL,
+        ]);
+        let code = remanence_cli::run_with_standalone_test_input(
+            &args,
+            &root.join("home"),
+            &root.join("xdg-state"),
+            &root.join("absent-config.toml"),
+            &root.join("locks"),
+            vec![DeviceAttachment {
+                sg_path: DEVICE.into(),
+                sysfs_path: "/virtual/plr-sys".into(),
+            }],
+            |path| {
+                assert_eq!(path, Path::new(DEVICE));
+                Ok(Self::transport(root, &world, &trace))
+            },
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+            true,
+        );
+        let status = if code == ExitCode::SUCCESS {
+            0
+        } else {
+            assert_eq!(code, ExitCode::FAILURE);
+            1
+        };
+        self.evidence(status, fixture, &trace)
+    }
+
+    async fn library(&self, pair: Pair, both: bool) {
+        use std::time::Duration;
+        let (world, fixture) = self.reset();
+        let root = &self.fixture.root;
+        let handle = StateHandle::open_from_config_file(config(root)).unwrap();
+        let mut cfg = handle.config().clone();
+        let library = world.lock().unwrap().library_snapshot();
+        cfg.libraries = vec![remanence_state::LibraryConfig {
+            serial: library.serial.clone(),
+            allow_derived_drive_identity: false,
+        }];
+        cfg.standalone_drives.clear();
+        cfg.daemon.append_staging_mode = remanence_state::AppendStagingMode::Serial;
+        cfg.daemon.append_ring_bytes = 1024 * 1024;
+        cfg.daemon.drive_idle_unload_seconds = 0;
+        let spool = root.join("spool");
+        std::fs::create_dir_all(&spool).unwrap();
+        let trace = Arc::new(Mutex::new(IoTrace::default()));
+        let commands = trace.clone();
+        let base = root.clone();
+        let state = remanence_api::ApiState::with_drive_pool_opener(
+            handle.projection_client(),
+            &cfg,
+            remanence_library::DiscoveryReport {
+                libraries: vec![library.clone()],
+                unattached_drives: vec![],
+                warnings: vec![],
+                complete: true,
+                incomplete_evidence: vec![],
+            },
+            StaticAllowlist::new([library.serial.as_str()]),
+            spool,
+            16 * 1024 * 1024,
+            move |library, policy| {
+                let (world, commands, base) = (world.clone(), commands.clone(), base.clone());
+                library.open_with(policy, move |path| {
+                    let role = world.lock().unwrap().role_for_path(path).unwrap();
+                    Ok(match role {
+                        DeviceRole::Changer => Box::new(ModelTransport::new(world.clone(), role)),
+                        DeviceRole::Drive { bay: BAY } => Self::transport(&base, &world, &commands),
+                        _ => panic!("unexpected drive"),
+                    })
+                })
+            },
+        )
+        .unwrap();
+        let socket = root.join("daemon.sock");
+        let path = socket.clone();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            remanence_daemon::serve(state, &path, None, async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+        });
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(socket.exists(), "daemon must start");
+        let uuid = uuid::Uuid::from_bytes(self.tape).to_string();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rem"));
+        command
+            .env("REM_TEST_NO_LIVE_SCSI", "1")
+            .current_dir(root)
+            .args([
+                "tape",
+                "supersede-tail",
+                "--tape-uuid",
+                &uuid,
+                "--ack-tape-uuid",
+                &uuid,
+                "--endpoint",
+                &format!("unix:{}", socket.display()),
+            ]);
+        let result = tokio::task::spawn_blocking(move || respond(&mut command, pair, both)).await;
+        stop.send(()).unwrap();
+        server.await.unwrap();
+        drop(handle);
+        let t = result.unwrap();
+        check_consent(
+            pair,
+            both,
+            false,
+            &t.out,
+            &t.err,
+            &t.exchanges,
+            self.evidence(t.status, fixture, &trace),
+        );
+    }
+}
+
+#[test]
+fn supersede_replayed_id_consent_pty_library() {
+    for pair in PAIRS {
+        let replay = Replay::new(pair.raw);
+        for both in [false, true] {
+            // Drain the daemon's remaining tasks before restoring the same
+            // paths. A surviving catalogue client would reuse its connection.
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(replay.library(pair, both));
+            let cfg = remanence_state::load_config(config(&replay.fixture.root)).unwrap();
+            drop(remanence_state::StateLockGuard::acquire(cfg.daemon.state_dir).unwrap());
+        }
+    }
+}
+
+#[test]
+fn supersede_replayed_id_consent_pty_standalone() {
+    const CHILD: &str = "PLR_ID_STANDALONE_CHILD";
+    const START: &str = "PLR-ID-BEGIN\n";
+    const END: &str = "PLR-ID-END ";
+    if let Ok(index) = std::env::var(CHILD) {
+        let i = index.parse::<usize>().unwrap();
+        let replay = Replay::new(PAIRS[i].raw);
+        for (both, json) in [(false, false), (false, true), (true, false)] {
+            if json && i != 0 {
+                continue;
+            }
+            if both {
+                eprintln!("PLR-ID-BOTH");
+            }
+            print!("\n{START}");
+            eprint!("{START}");
+            let evidence = replay.standalone(json);
+            println!("{END}{}", serde_json::to_string(&evidence).unwrap());
+            eprintln!("{END}");
+        }
+        println!("PLR-ID-CHILD-COMPLETE");
+        return;
+    }
+    for (i, pair) in PAIRS.into_iter().enumerate() {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "supersede_replayed_id_consent_pty_standalone",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, i.to_string());
+        let t = respond(&mut child, pair, false);
+        assert_eq!(t.status, 0);
+        assert!(t.out.contains("PLR-ID-CHILD-COMPLETE"));
+        let mut outputs = t.out.split(START).skip(1);
+        let mut errors = t.err.split(START).skip(1);
+        let mut exchanges = t.exchanges.chunks(4);
+        for (both, json) in [(false, false), (false, true), (true, false)] {
+            if json && i != 0 {
+                continue;
+            }
+            let (out, proof) = outputs.next().unwrap().split_once(END).unwrap();
+            let err = errors.next().unwrap().split_once(END).unwrap().0;
+            let evidence = serde_json::from_str(proof.lines().next().unwrap()).unwrap();
+            check_consent(
+                pair,
+                both,
+                json,
+                out,
+                err,
+                exchanges.next().unwrap(),
+                evidence,
+            );
+        }
+        assert!(outputs.next().is_none() && errors.next().is_none() && exchanges.next().is_none());
     }
 }

@@ -185,7 +185,7 @@ pub(super) fn dispatch(
                                 }
                                 use std::io::IsTerminal;
                                 confirm_repair(expected, inspection, confirm_supersede.as_deref(), restored_state.as_deref(),
-                                    original_held, !env.test_input && std::io::stdin().is_terminal(), &mut std::io::stdin().lock(), &mut std::io::stderr())
+                                    original_held, !env.test_input && std::io::stdin().is_terminal(), cli.json, &mut std::io::stdin().lock(), &mut std::io::stderr())
                             })();
                             inspection_error = answer.as_ref().err().cloned();
                             return answer.map(Some);

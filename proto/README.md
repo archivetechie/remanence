@@ -139,31 +139,57 @@ returns the required value in `SupersedeTailResponse.tape_log_sequence = 4`
 without requiring confirmation. A later ordinary discard request requires
 confirmation and that sequence; a stale value refuses with `TailPreviewStale`
 if earlier checks permit it to reach the sequence check.
-`SupersedeTailResponse.inspection = 5` (`TornTailInspection`) is present only for
-an inspection result: `found` and `required_confirmation` are empty, `completed`
-is false, and `tape_log_sequence` is the inspected log's sequence. Once earlier
-checks pass, a confirmation request probes the tail again before the ordinary
-sequence check; if it finds an eligible torn tail, the server refuses with
-`SupersedeInspectionOnly: torn-tail inspection cannot confirm a discard`
-instead of returning an inspection, whether the initial response was an ordinary
-preview or an inspection that the client ignored. The CLIs print inspection
-lines only for an initial inspection response. An ordinary preview followed
-by that server refusal exits 1 without those lines.
+`SupersedeTailRequest.repair = 6` carries `SupersedeRepairConfirmation` on
+both library and standalone actors. It echoes `preview_reference`
+(`SupersedeNativeReference`): sequence, record digest and `SupersedePreviewBinding`
+with session ID and cursor partition/LBA. It also carries `RestoredStateAnswer`,
+requested `originals_held`, `SupersedePath` and shape. Confirmation still requires
+the exact phrase, observed tape-log sequence and matching findings. At the
+native reference check, missing, malformed or changed reference fields give
+`TailPreviewStale`. A changed path gives `TailPreviewPathChanged`. The server
+assesses protection afresh. It can accept a different eligible copy or refuse
+on condition or statement checks.
+The CLI stops an incomplete reference locally before sending confirmation.
+Restored state refuses repair; statements must cover exactly the requested IDs.
+
+`SupersedeTailResponse.inspection = 5` (`TornTailInspection`) includes path (14),
+`SupersedeNativeReference native_reference` (15) and optional `rerun` (16).
+Bound previews have empty `found`, a required phrase and `completed=false`.
+REPAIR and COMPLETION success return `completed=true` with inspection.
+COMPLETION repeats proof and finishes records without rewriting. A bound
+WHOLE_END rerun preview also includes inspection; its confirmation needs only
+the phrase and binding and repeats admission without writing. Its successful
+superseded reply omits inspection, as do ordinary previews and superseded
+replies. Pathless inspection has no repair binding or confirmation phrase.
+
+An eligible torn-tail confirmation with no repair payload refuses with
+`SupersedeInspectionOnly: torn-tail inspection cannot confirm a repair without its binding`.
+A pathless inspection cannot authorize discard. Without a repair payload the
+server refuses confirmation with
+`SupersedeInspectionOnly: torn-tail inspection cannot confirm a discard`. With
+a repair payload it returns `TailPreviewPathChanged`. Both actors preserve
+these response shapes.
 
 At site `inspection`, `file_start_lba` and `failing_lba` both identify the single
 boundary READ. A whole block gives `blocks_read = 1`, a partial or empty read
-gives zero. `shape` (12) distinguishes a torn file, a closeout sidecar and
-nothing readable. Only the first two include a SPACE check for a closing
-filemark. `stretch` (13) supplies the first position and count, including
+gives zero. For `REPAIR`, `shape` (12) distinguishes a torn file, a closeout
+sidecar and nothing readable. Only the first two include a SPACE check for a
+closing filemark. For `COMPLETION` and bound `WHOLE_END` previews and for
+`COMPLETION` success, the READ measures end of data, `shape` is
+`TORN_TAIL_SHAPE_UNSPECIFIED` (0) and `rerun` is true. `stretch` (13) supplies
+the first position and count, including
 filemarks, and lists only files with data blocks in that interval.
 `TornTailStretchFile` carries the exact catalogue name (1) and condition (2).
 Parity needs no copy. An object needs a statement unless it has an eligible
 copy elsewhere. Other kinds are uncovered. Only `COPY_ELSEWHERE` supplies
 `copy_tape` (3), a label or UUID, and only a complete latest verification
-can supply `copy_verified_at` (4). Both strings are optional. Clients preserve
-the strings in JSON and mask control characters and Unicode line and paragraph
-separators for human display. The inspection emits `REPAIR` for `path` (14).
-A whole-end preview leaves `inspection` absent.
+can supply `copy_verified_at` (4). Both strings are optional. The wire and
+standalone JSON preserve exact catalogue strings in the stretch. The CLI
+quotes available object IDs in the stretch, questions and missing-flag advice.
+It replaces control characters, U+2028 and U+2029 with `?` in fallback names,
+`copy_tape` and `copy_verified_at` on display. The inspection emits `REPAIR`,
+`COMPLETION` or `WHOLE_END` for `path` (14).
+An ordinary whole-end preview leaves `inspection` absent; a bound rerun does not.
 
 While the ended session
 remains cached, `GetWriteSession` returns its checkpointed receipts. The daemon

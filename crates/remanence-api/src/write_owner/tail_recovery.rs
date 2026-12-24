@@ -374,6 +374,9 @@ impl InspectionStretch {
             (positions, bytes)
         };
         let count = positions.max(bytes.div_ceil(u64::from(size)));
+        #[cfg(feature = "test-support")]
+        let count = crate::engine::drive_adapter::repair_fixture::positions(&tape)
+            .map_or(count, |n| n.max(count));
         let first = (c > count + 1).then(|| c - count);
         let mut placement = None;
         let snapshot = index.stretch_snapshot(&tape, |rows| {

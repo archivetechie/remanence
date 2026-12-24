@@ -341,7 +341,7 @@ For the daemon under systemd, grant the capability in the unit instead:
 check that `/dev/sg*` nodes exist at all (no HBA, no VTL, or the `sg`
 kernel module is not loaded; `sudo modprobe sg` loads it).
 
-<!-- code-anchor: crates/remanence-cli/src/standalone.rs crates/remanence-library/src/discovery.rs crates/remanence-api/src/mount_support.rs @ 01bda1baf13dd4b2060e18ef0959ea8244491e66 -->
+<!-- code-anchor: crates/remanence-cli/src/standalone.rs crates/remanence-library/src/discovery.rs crates/remanence-api/src/mount_support.rs @ a54b3fb6 (checked 2026-12-23) -->
 ## A standalone drive is missing or read-only
 
 Start with:
@@ -379,7 +379,7 @@ standalone refusals are:
 The full setup and first-tape sequence is in [Using a standalone LTO
 drive](guide-standalone-drive.md).
 
-<!-- code-anchor: crates/remanence-library/src/handle/tape_io/readiness.rs crates/remanence-cli/src/lib.rs crates/remanence-api/src/mount_support.rs crates/remanence-state/src/library_runtime.rs crates/remanence-state/src/library_runtime/drive_fence.rs crates/remanence-state/src/library_runtime/native_floor.rs crates/remanence-api/src/write_owner/cleaning_source.rs crates/remanence-api/src/mount.rs crates/remanence-cli/src/standalone.rs crates/remanence-api/src/write_owner/cleaning.rs crates/remanence-api/src/standalone_init.rs crates/remanence-api/src/write_owner/terminal_finalize.rs crates/remanence-state/src/library_runtime/terminal.rs crates/remanence-state/src/library_log/native_view.rs crates/remanence-state/src/library_log/fold.rs crates/remanence-state/src/rebuild_sources.rs crates/remanence-state/src/state.rs crates/remanence-state/src/tape_log/store.rs crates/remanence-state/src/projector/tape_log_projection.rs crates/remanence-state/src/projector/apply.rs crates/remanence-cli/src/top.rs @ 4f804c6c2c9d33d333e71c79eaed2344c8835bf3 -->
+<!-- code-anchor: crates/remanence-library/src/handle/tape_io/readiness.rs crates/remanence-cli/src/lib.rs crates/remanence-api/src/mount_support.rs crates/remanence-state/src/library_runtime.rs crates/remanence-state/src/library_runtime/drive_fence.rs crates/remanence-state/src/library_runtime/native_floor.rs crates/remanence-api/src/write_owner/cleaning_source.rs crates/remanence-api/src/mount.rs crates/remanence-cli/src/standalone.rs crates/remanence-api/src/write_owner/cleaning.rs crates/remanence-api/src/standalone_init.rs crates/remanence-api/src/write_owner/terminal_finalize.rs crates/remanence-state/src/library_runtime/terminal.rs crates/remanence-state/src/library_log/native_view.rs crates/remanence-state/src/library_log/fold.rs crates/remanence-state/src/rebuild_sources.rs crates/remanence-state/src/state.rs crates/remanence-state/src/tape_log/store.rs crates/remanence-state/src/projector/tape_log_projection.rs crates/remanence-state/src/projector/apply.rs crates/remanence-cli/src/top.rs crates/remanence-api/src/write_owner/tail_recovery.rs crates/remanence-api/src/write_owner/mounted_commands.rs @ a54b3fb6 (checked 2026-12-23) -->
 ## Tape-I/O fences
 
 The daemon starts with tape-scoped and drive-scoped tape-I/O fences. Each fence
@@ -496,8 +496,14 @@ start. A drive whose host connection is down does not cause this identity
 refusal.
 
 A write, finalize or tail replacement on a standalone drive that ends in a
-write fence also holds the drive, including when the tape fence itself cannot
-be recorded and when a read during the write contradicts what was recorded.
+write fence also holds the drive, except for fences with cause
+`append_admission_refused`. An append-admission refusal fences only the tape.
+This includes `repair` and `repair-failure`. While the `repair` fence is
+active, the repair handles its own failures without placing a drive hold
+through abandoned-write settlement. A separate
+session-suffix contradiction or ambiguous publication can still hold it.
+Outside that exception, the hold also applies when the tape fence cannot be
+recorded and when a read during the write contradicts what was recorded.
 The hold refuses `put`,
 `tape finalize`, `tape supersede-tail`, `tape init`, `tape adopt`,
 `tape assign-pool`, `tape rebind` and `tape set-generation` in that drive,
@@ -693,7 +699,7 @@ rem tape quarantine release <id> --after-settled-inventory \
 The fence exists so that nobody writes to a tape whose state was last seen
 mid-uncertainty.
 
-<!-- code-anchor: crates/remanence-api/src/startup_media_readiness.rs crates/remanence-api/src/mount.rs crates/remanence-api/src/write_owner/write_session.rs crates/remanence-api/src/append_admission.rs crates/remanence-library/src/transport.rs crates/remanence-library/src/handle/tape_io/media_gate.rs @ cc8d69d5ed17e668613a3691f4b4496322ebc9ad -->
+<!-- code-anchor: crates/remanence-api/src/startup_media_readiness.rs crates/remanence-api/src/mount.rs crates/remanence-api/src/write_owner/write_session.rs crates/remanence-api/src/append_admission.rs crates/remanence-library/src/transport.rs crates/remanence-library/src/handle/tape_io/media_gate.rs @ a54b3fb6 (checked 2026-12-23) -->
 ## A drive stays not ready after a daemon crash
 
 A drive that answers `02/04/02` holds a cartridge it has not threaded. This

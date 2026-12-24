@@ -263,8 +263,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          extra=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            warning="$GITHUB_REF_NAME test build — not for tapes you cannot afford to lose"
+            extra=(--prerelease --title "$warning" --notes "$warning")
+          fi
           gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.json \
-            dist/THIRD-PARTY-LICENSES.html dist/SHA256SUMS --verify-tag --generate-notes
+            dist/THIRD-PARTY-LICENSES.html dist/SHA256SUMS --verify-tag --generate-notes "${extra[@]}"
 
   check-published:
     name: Check the published release as a user would

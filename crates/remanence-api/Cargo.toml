@@ -50,7 +50,10 @@ tonic-prost-build.workspace = true
 [features]
 default = []
 field-kit = ["remanence-library/field-kit", "remanence-parity/field-kit"]
-# In-process inventory injection for cross-crate RPC/printer regressions.
+# Enables inventory injection and reduces the repair stretch from 256 positions
+# and 64 MiB to 2 positions and 0 bytes. The repair ID fixture can widen that
+# stretch and record supersede requests for a selected tape UUID.
+# No shipped build may enable this feature.
 test-support = []
 
 [dev-dependencies]

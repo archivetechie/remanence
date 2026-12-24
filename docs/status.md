@@ -18,11 +18,13 @@ torn tail (one possible cause is a power cut during a write), the refusal names
 `rem tape supersede-tail` for the
 [standalone](reference-cli.md#rem-tape-supersede-tail-standalone) or
 [library](reference-cli.md#rem-tape-supersede-tail-library) route.
-On an eligible tail, that command's first run prints its inspection, writes
-nothing to the tape and exits 1, even with confirmation. Other refusals,
-including eligibility checks, automatic finalization failures and a
-confirmation rescan, end without an inspection report. Repair for further
-writing is planned for 0.3.0.
+In the 0.3.0-rc.1 test build, the command previews an eligible torn tail and
+repairs it only after your exact confirmation and protection statements.
+It checks the saved stretch and end of data before allowing append again.
+Declining exits 1 without writing; a successful repair exits 0. After an
+interruption, run it again and read the fresh preview. The
+[power-loss repair guide](guide-power-loss-repair.md) explains the risks,
+refusals and rerun paths on both routes.
 
 The parts that put bytes on tape and get them back are the most mature. A tape
 written today can be recovered without the catalog, without the daemon, and
@@ -44,6 +46,10 @@ formats are final.
 <!-- code-anchor: Cargo.toml crates/remanence-cli/Cargo.toml .github/workflows/release.yml crates/remanence-state/src/authority_manifest.rs crates/remanence-state/src/state.rs crates/remanence-state/src/projector/tape_log_projection.rs @ b00887a25e94ec016ace10ac726a3296346b0454 -->
 ## Releases and versions
 
+0.3.0-rc.1 is a GitHub pre-release for testing the power-loss repair on both
+standalone and library routes. It remains alpha software. Keep originals and
+read the [repair guide](guide-power-loss-repair.md) before confirmation.
+
 0.2.0, released on 23 November 2026, is the first binary release. It is
 published on [GitHub Releases](https://github.com/archivetechie/remanence/releases/tag/v0.2.0)
 as statically linked Linux x86-64 binaries in
@@ -60,9 +66,10 @@ was renumbered to v0.1.0 and remains on GitHub marked superseded;
 [CHANGELOG.md](https://github.com/archivetechie/remanence/blob/v0.2.0/CHANGELOG.md)
 records the history.
 
-`rem --version`, `rem-debug --version` and `rem-daemon --version` report
-0.2.0. A source build reports the same workspace version; its audit build
-identity may differ from the release binaries'.
+For the 0.2.0 release, `rem --version`, `rem-debug --version` and
+`rem-daemon --version` report 0.2.0. A source or test build reports its
+workspace version, which need not match a release label. Check the audit build
+identity for a source revision when available.
 
 The format specifications are versioned separately from the software and are
 at 1.0: REM-OBJECT Core Format 1.0, REM-ENCRYPT 1.0 and REM-PARITY 1.0.
@@ -357,9 +364,9 @@ failure in either is not by itself evidence of a regression.
 | QuadStor virtual tape library (VTL) | Library integration and failure-recovery tests. A VTL configuration that exposes a drive without a changer is pending qualification; it does not establish real standalone-drive support. |
 | HPE MSL3040 with LTO-9 drives | Physical library reads, writes and recovery testing. The October 2026 sessions covered reads and writes with SHA-256 read-back, encrypted round trips, partial-file restore, recovery after a daemon killed during a write, a refused overwrite of a written tape, retire and rebind, a catalog rebuild, finalization and full verification of tapes with and without parity, cancelled verifications, robot moves, a wait for an open magazine, drive cleaning, and an overnight soak. Physical test time is episodic. |
 | HP Ultrium 7 | INQUIRY and VPD (vital product data) captures for discovery and identity. These captures do not establish media read or write coverage. |
-| Real hardware below LTO-7 | No testing. That `--generation` accepts L5 and L6 is not a hardware qualification. |
+| Real hardware below LTO-7 | On one standalone LTO-6 drive, the measurement covers a manual filemark rewrite. This does not qualify the repair command or other L5/L6 operations. |
 | Autoloader | No testing. |
-| Real standalone drive | No testing yet. Model tests and a VTL view do not substitute for a physical standalone drive. |
+| Real standalone drive | Command tests cover a simulated drive and virtual libraries. On one standalone LTO-6 drive, the measurement covers a manual filemark rewrite. |
 | WORM cartridges | Not accepted for object writes or initialization; finalizing a WORM tape already in a catalog uses an append-only path. Reading, adoption and restore are designed for but untested on a physical WORM cartridge. Buy rewritable media for writing. |
 | Drives with an untyped MODE SENSE header | Supported through the Medium Configuration page for WORM decisions. Tested by model and one outside report. |
 
