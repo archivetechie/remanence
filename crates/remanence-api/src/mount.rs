@@ -5415,6 +5415,57 @@ mod tests {
         );
     }
 
+    /// Sutradhara's writing window matches these refusals whole (its
+    /// `media_readiness.py`, Update 10 item 35): a changed word or code makes it
+    /// count a wait for a restore as a failed write. Change both sides together.
+    #[tokio::test]
+    async fn refusals_the_archive_window_reads_keep_their_words() {
+        let harness = three_bay_two_pool_harness(
+            vec![
+                drive_bay(0x0101, true, Some("FTA001L9")),
+                drive_bay(0x0102, true, Some("OTHER2")),
+                drive_bay(0x0103, true, Some("OTHER3")),
+            ],
+            vec![slot(0x0402, "FTB001L9")],
+        );
+        let mut reservations = Vec::new();
+        for (bay, serial, id) in [
+            (0x0101, Some("FIXDRV01"), 1),
+            (0x0102, Some("FIXDRV02"), 2),
+            (0x0103, None, 3),
+        ] {
+            let drive = crate::drive_pool::DriveKey::new("LIB001", bay);
+            reservations.push(harness.pool.reserve_drive(&drive).unwrap());
+            harness
+                .pool
+                .set_holder(&drive, serial, "read session", Uuid::from_u128(id));
+        }
+        let error =
+            resolve_and_reserve_actor_mount(&harness.state, &harness.pool, "LIB001", &POOL_TAPE_B)
+                .await
+                .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            error.message(),
+            "no free drive bay available to load cartridge FTB001L9; held by: \
+             bay 0x0103 of library LIB001 held by read session 00000000-0000-0000-0000-000000000003, \
+             drive FIXDRV01 held by read session 00000000-0000-0000-0000-000000000001, \
+             drive FIXDRV02 held by read session 00000000-0000-0000-0000-000000000002"
+        );
+
+        let error = crate::write_owner::status_from_select_tape_error(
+            crate::SelectTapeError::NoUnreservedWritableTapes {
+                pool_id: "backup-tape".to_string(),
+                reserved_tape_count: 1,
+            },
+        );
+        assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(
+            error.message(),
+            "pool backup-tape has no unreserved writable tapes (1 reserved by live write session(s))"
+        );
+    }
+
     /// Inventory and tail recovery publish their internal identity before actor work.
     #[tokio::test]
     async fn inventory_and_supersede_tail_reservations_name_holders() {
