@@ -34,11 +34,11 @@ pub(crate) fn repair_success(before: pb::TornTailShape, after: pb::TornTailShape
 }
 
 pub(crate) const LOOK_ESTIMATE: &str =
-    "Looking after the committed boundary. This can take minutes, up to 3,600 s.";
+    "Looking after the committed boundary. A READ and a SPACE there can each take up to 3,600 s.";
 pub(crate) const REPAIR_ESTIMATE: &str =
-    "Looking after C on each call can take minutes, up to 3,600 s. Reload time is unmeasured.\n\
-     Allow 30-77 s each for four long LOCATEs and five REWINDs (six on standalone), measured near BOT on one drive.\n\
-     The final SPACE to end of data can take up to 3,600 s.";
+    "Looking after C on each call, a READ and a SPACE can each take up to 3,600 s. Reload time is unmeasured.\n\
+     The repair also rewinds and locates the tape several times, 30-77 s each, measured near BOT on one drive.\n\
+     The final SPACE to end of data can take up to 3,600 s. Allow several hours and do not interrupt the command.";
 
 fn prompt(
     input: &mut dyn std::io::BufRead,
@@ -164,6 +164,11 @@ pub(crate) fn confirm_repair(
             }
         }
         if !missing.is_empty() {
+            let objects = missing
+                .iter()
+                .map(|id| format!("object {}", quoted_repair_id(id)))
+                .collect::<Vec<_>>()
+                .join(", ");
             let flags = |display: fn(&str) -> String| {
                 missing
                     .iter()
@@ -172,7 +177,7 @@ pub(crate) fn confirm_repair(
                     .join(" ")
             };
             let advice = format!(
-                "supply {} (pass raw ids, without display quoting or escapes)",
+                "the repair needs your statement that you hold the original of {objects}. Copy each object you do not hold off this tape first with rem get <id> --out <DIR>, then run this command again: answer yes on a terminal, or supply {} (pass raw ids, without display quoting or escapes)",
                 flags(quoted_repair_id)
             );
             if json_output {
@@ -425,7 +430,7 @@ pub(crate) fn render(tape: &str, inspection: &Value) -> String {
         },
     );
     if text("path") == "repair" {
-        writeln!(out, "C is the committed boundary at block {}. The repair will record the end of data again after the filemark at C−1, discarding everything after C.",inspection["cursor_lba"]).unwrap();
+        writeln!(out, "C is the committed boundary at block {}. The repair will record the end of data again after the filemark at C−1, discarding everything from C onwards.",inspection["cursor_lba"]).unwrap();
         writeln!(
             out,
             "If an orchestrator wrote this tape, the repair runs on your statement only."
@@ -646,7 +651,7 @@ mod tests {
             assert!(token.bytes().all(|b| (32..=126).contains(&b)) && seen.insert(token));
             assert_eq!(value["stretch"]["files"][0]["name"], name);
             let prompt = format!("Do you hold the original of object {token}? (yes/no) ");
-            let missing = format!("inspection only: nothing was written; supply --original-held {token} (pass raw ids, without display quoting or escapes)");
+            let missing = format!("inspection only: nothing was written; the repair needs your statement that you hold the original of object {token}. Copy each object you do not hold off this tape first with rem get <id> --out <DIR>, then run this command again: answer yes on a terminal, or supply --original-held {token} (pass raw ids, without display quoting or escapes)");
             let (declined, asked) = confirm(&inspection, &[], "no\n");
             assert_eq!(asked, prompt);
             assert_eq!(declined.unwrap_err(), missing);

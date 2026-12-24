@@ -6997,7 +6997,7 @@ fn plr2bw_a7_standalone_callback_and_phases() {
         let count = if proceed { 6 } else { 1 };
         let observed = phases.lock().unwrap().clone();
         assert_eq!(observed.len(), count);
-        let look = "Looking after the committed boundary. This can take minutes, up to 3,600 s.";
+        let look = "Looking after the committed boundary. A READ and a SPACE there can each take up to 3,600 s.";
         let expected = [
             look,
             look,

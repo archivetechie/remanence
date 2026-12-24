@@ -902,7 +902,7 @@ preview order and stops before sending confirmation. Human output can
 look like this.
 
 ```text
-error: inspection only: nothing was written; supply --original-held "a\u{a}b" --original-held "a\\u{a}b" (pass raw ids, without display quoting or escapes)
+error: inspection only: nothing was written; the repair needs your statement that you hold the original of object "a\u{a}b", object "a\\u{a}b". Copy each object you do not hold off this tape first with rem get <id> --out <DIR>, then run this command again: answer yes on a terminal, or supply --original-held "a\u{a}b" --original-held "a\\u{a}b" (pass raw ids, without display quoting or escapes)
 ```
 
 The saved stretch, question and advice show each available object ID in
@@ -2033,7 +2033,7 @@ CLI lists them in preview order and stops before sending confirmation.
 Human output can look like this.
 
 ```text
-error: inspection only: nothing was written; supply --original-held "a\u{a}b" --original-held "a\\u{a}b" (pass raw ids, without display quoting or escapes)
+error: inspection only: nothing was written; the repair needs your statement that you hold the original of object "a\u{a}b", object "a\\u{a}b". Copy each object you do not hold off this tape first with rem get <id> --out <DIR>, then run this command again: answer yes on a terminal, or supply --original-held "a\u{a}b" --original-held "a\\u{a}b" (pass raw ids, without display quoting or escapes)
 ```
 
 The saved stretch, question and advice show each available object ID in

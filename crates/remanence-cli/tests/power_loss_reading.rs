@@ -1450,11 +1450,11 @@ Files with data in the stretch:
   parity_sidecar file 6: parity data; needs no other copy.
 Path a repair would take: repair.
 One SPACE probed for the closing filemark and crossed none.
-C is the committed boundary at block {c}. The repair will record the end of data again after the filemark at C−1, discarding everything after C.
+C is the committed boundary at block {c}. The repair will record the end of data again after the filemark at C−1, discarding everything from C onwards.
 If an orchestrator wrote this tape, the repair runs on your statement only.
-Looking after C on each call can take minutes, up to 3,600 s. Reload time is unmeasured.
-Allow 30-77 s each for four long LOCATEs and five REWINDs (six on standalone), measured near BOT on one drive.
-The final SPACE to end of data can take up to 3,600 s.\n",c-2));
+Looking after C on each call, a READ and a SPACE can each take up to 3,600 s. Reload time is unmeasured.
+The repair also rewinds and locates the tape several times, 30-77 s each, measured near BOT on one drive.
+The final SPACE to end of data can take up to 3,600 s. Allow several hours and do not interrupt the command.\n",c-2));
     assert!(output.out.ends_with('\n'));
     assert_eq!(
         output.err.lines().last().unwrap(),
@@ -2525,7 +2525,7 @@ fn check_consent(
         assert_eq!(evidence.status, 1);
         assert_eq!(evidence.requests, [None]);
         assert!(evidence.writes.is_empty());
-        let advice = format!("inspection only: nothing was written; supply{missing} (pass raw ids, without display quoting or escapes)");
+        let advice = format!("inspection only: nothing was written; the repair needs your statement that you hold the original of object {}. Copy each object you do not hold off this tape first with rem get <id> --out <DIR>, then run this command again: answer yes on a terminal, or supply{missing} (pass raw ids, without display quoting or escapes)", missing.strip_prefix(" --original-held ").unwrap().replace(" --original-held ", ", object "));
         assert_eq!(
             err.matches("--original-held").count(),
             missing.matches("--original-held").count()

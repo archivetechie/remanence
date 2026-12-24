@@ -1765,7 +1765,7 @@ pub(crate) fn supersede_mounted_tail(
             phase(line);
         }
     };
-    announce("Looking after the committed boundary. This can take minutes, up to 3,600 s.");
+    announce("Looking after the committed boundary. A READ and a SPACE there can each take up to 3,600 s.");
     let repair = input.as_ref().and_then(|input| input.confirmation);
     use pb::SupersedePath;
     let mut path = SupersedePath::Repair;

@@ -525,7 +525,7 @@ Files the tape log names after the boundary (from the log, not read from the tap
 Whether a filemark or end-of-data mark follows the boundary was not measured.\n");
         assert_eq!(
             err,
-            "Looking after the committed boundary. This can take minutes, up to 3,600 s.\nerror: inspection only: this build cannot discard this tail; this command changed nothing on the tape\n"
+            "Looking after the committed boundary. A READ and a SPACE there can each take up to 3,600 s.\nerror: inspection only: this build cannot discard this tail; this command changed nothing on the tape\n"
         );
         assert!(!out.contains("Tail to discard") && !err.contains("Tail to discard"));
     }
@@ -542,7 +542,7 @@ Whether a filemark or end-of-data mark follows the boundary was not measured.\n"
         assert_eq!(code, ExitCode::FAILURE);
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].confirm_supersede, None);
-        assert_eq!(err, "Looking after the committed boundary. This can take minutes, up to 3,600 s.\nerror: SupersedeInspectionOnly: --confirm-supersede cannot discard a torn tail in this build\n");
+        assert_eq!(err, "Looking after the committed boundary. A READ and a SPACE there can each take up to 3,600 s.\nerror: SupersedeInspectionOnly: --confirm-supersede cannot discard a torn tail in this build\n");
         assert_eq!(out, "Tape 07070707-0707-0707-0707-070707070707: inspection only; this command wrote nothing to the tape and discarded nothing.\n\
 Site: open-scan.\n\
 Committed boundary: partition 2, block 100.\n\
@@ -578,7 +578,7 @@ Whether a filemark or end-of-data mark follows the boundary was not measured.\n"
             out,
             "Tape 07070707-0707-0707-0707-070707070707 tail superseded; append is available.\n"
         );
-        assert_eq!(err, "Looking after the committed boundary. This can take minutes, up to 3,600 s.\nTail to discard: object-id\n");
+        assert_eq!(err, "Looking after the committed boundary. A READ and a SPACE there can each take up to 3,600 s.\nTail to discard: object-id\n");
     }
 
     /// Assert the complete output including newlines, unknowns, and both copy verdicts.
@@ -722,11 +722,11 @@ Files with data in the stretch:
   tape_index_replica file 6: not covered by a repair in this build.
 Path a repair would take: repair.
 {last}
-C is the committed boundary at block 100. The repair will record the end of data again after the filemark at C−1, discarding everything after C.
+C is the committed boundary at block 100. The repair will record the end of data again after the filemark at C−1, discarding everything from C onwards.
 If an orchestrator wrote this tape, the repair runs on your statement only.
-Looking after C on each call can take minutes, up to 3,600 s. Reload time is unmeasured.
-Allow 30-77 s each for four long LOCATEs and five REWINDs (six on standalone), measured near BOT on one drive.
-The final SPACE to end of data can take up to 3,600 s.\n"));
+Looking after C on each call, a READ and a SPACE can each take up to 3,600 s. Reload time is unmeasured.
+The repair also rewinds and locates the tape several times, 30-77 s each, measured near BOT on one drive.
+The final SPACE to end of data can take up to 3,600 s. Allow several hours and do not interrupt the command.\n"));
         }
         i.shape = 99;
         i.path = 99;
@@ -843,14 +843,14 @@ Shape: not classified.";
         );
         assert_eq!(code, ExitCode::FAILURE);
         assert!(out.contains("  object \"retained\": no copy on another tape"));
-        assert!(out.contains("C is the committed boundary at block 100. The repair will record the end of data again after the filemark at C−1, discarding everything after C.
+        assert!(out.contains("C is the committed boundary at block 100. The repair will record the end of data again after the filemark at C−1, discarding everything from C onwards.
 If an orchestrator wrote this tape, the repair runs on your statement only.
-Looking after C on each call can take minutes, up to 3,600 s. Reload time is unmeasured.
-Allow 30-77 s each for four long LOCATEs and five REWINDs (six on standalone), measured near BOT on one drive.
-The final SPACE to end of data can take up to 3,600 s."));
-        assert!(err.starts_with("Looking after the committed boundary. This can take minutes, up to 3,600 s.\nLooking after C on each call can take minutes, up to 3,600 s. Reload time is unmeasured.
-Allow 30-77 s each for four long LOCATEs and five REWINDs (six on standalone), measured near BOT on one drive.
-The final SPACE to end of data can take up to 3,600 s.\nerror: "),"{err}");
+Looking after C on each call, a READ and a SPACE can each take up to 3,600 s. Reload time is unmeasured.
+The repair also rewinds and locates the tape several times, 30-77 s each, measured near BOT on one drive.
+The final SPACE to end of data can take up to 3,600 s. Allow several hours and do not interrupt the command."));
+        assert!(err.starts_with("Looking after the committed boundary. A READ and a SPACE there can each take up to 3,600 s.\nLooking after C on each call, a READ and a SPACE can each take up to 3,600 s. Reload time is unmeasured.
+The repair also rewinds and locates the tape several times, 30-77 s each, measured near BOT on one drive.
+The final SPACE to end of data can take up to 3,600 s. Allow several hours and do not interrupt the command.\nerror: "),"{err}");
         assert!(err.contains("TornTailRepairFailed:"));
         for (answer, originals, missing) in [
             (None, &ids[..], "--restored-state"),

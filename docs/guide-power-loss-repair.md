@@ -97,6 +97,9 @@ reads `rem tape inventory` and `rem tape verify-index` are refused; see
 <!-- code-anchor: crates/remanence-api/src/tape_admission.rs crates/remanence-api/src/write_owner/tail_recovery.rs crates/remanence-cli/src/lib.rs @ a54b3fb6 (checked 2026-12-23) -->
 ## What not to do
 
+- Do not finalize the tape with `rem tape finalize` before it is repaired.
+  Once a finalization has begun, `rem tape supersede-tail` refuses to
+  repair the tape.
 - Do not erase or initialize the cartridge, and do not issue an ERASE or
   any other write by hand. A mark written at the wrong position destroys
   committed files.
@@ -148,7 +151,7 @@ standard error, where "looking after" means looking beyond the boundary. A
 warning about active fences can come before it.
 
 ```text
-Looking after the committed boundary. This can take minutes, up to 3,600 s.
+Looking after the committed boundary. A READ and a SPACE there can each take up to 3,600 s.
 ```
 
 The preview follows on standard output. In this preview of a torn file,
@@ -168,11 +171,11 @@ Files with data in the stretch:
   object "<id>": another copy on tape <label-or-uuid>, latest verification complete at <time>.
 Path a repair would take: repair.
 One SPACE probed for the closing filemark and crossed none.
-C is the committed boundary at block <lba>. The repair will record the end of data again after the filemark at C−1, discarding everything after C.
+C is the committed boundary at block <lba>. The repair will record the end of data again after the filemark at C−1, discarding everything from C onwards.
 If an orchestrator wrote this tape, the repair runs on your statement only.
-Looking after C on each call can take minutes, up to 3,600 s. Reload time is unmeasured.
-Allow 30-77 s each for four long LOCATEs and five REWINDs (six on standalone), measured near BOT on one drive.
-The final SPACE to end of data can take up to 3,600 s.
+Looking after C on each call, a READ and a SPACE can each take up to 3,600 s. Reload time is unmeasured.
+The repair also rewinds and locates the tape several times, 30-77 s each, measured near BOT on one drive.
+The final SPACE to end of data can take up to 3,600 s. Allow several hours and do not interrupt the command.
 ```
 
 `Site: inspection.` means that the lines come from the inspection at C;
@@ -345,7 +348,7 @@ Do you hold the original of object "<id>"? (yes/no)
    this error in human output.
 
    ```text
-   error: inspection only: nothing was written; supply --original-held "a\u{a}b" --original-held "a\\u{a}b" (pass raw ids, without display quoting or escapes)
+   error: inspection only: nothing was written; the repair needs your statement that you hold the original of object "a\u{a}b", object "a\\u{a}b". Copy each object you do not hold off this tape first with rem get <id> --out <DIR>, then run this command again: answer yes on a terminal, or supply --original-held "a\u{a}b" --original-held "a\\u{a}b" (pass raw ids, without display quoting or escapes)
    ```
 
    The saved stretch, question and advice show each available object ID in
@@ -492,8 +495,8 @@ LOCATE and SPACE may each take up to an hour; REWIND up to 15 minutes;
 LOAD and UNLOAD up to 10 minutes each; and a drive status check up to one
 minute. A READ and a SPACE at a torn tail can each use their full hour on
 each call, so a drive that answers slowly can take several hours in all.
-The preview's last three lines remain the printed estimate; its rewind
-count understates the invocation above. BOT is the beginning of tape.
+The preview's last three lines give these limits in short. BOT is the
+beginning of tape.
 
 <!-- code-anchor: crates/remanence-api/src/write_owner/tail_recovery.rs crates/remanence-cli/src/torn_tail_inspection.rs proto/layer5.proto @ a54b3fb6 (checked 2026-12-23) -->
 ## If the power fails again or the repair fails
