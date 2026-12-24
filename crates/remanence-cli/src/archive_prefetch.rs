@@ -37,27 +37,54 @@ fn utc_left(end: OffsetDateTime, now: OffsetDateTime) -> Duration {
 
 impl WaitBudget {
     pub(super) fn start(seconds: u64, end: Option<OffsetDateTime>) -> Self {
-        #[cfg(test)]
-        if let Some(hooks) = test_support::current() {
-            let (origin, utc) = hooks.invocation(end);
-            return Self::new(seconds, end, origin, utc);
-        }
-        Self::new(seconds, end, Instant::now(), OffsetDateTime::now_utc())
-    }
-
-    fn new(
-        seconds: u64,
-        end: Option<OffsetDateTime>,
-        origin: Instant,
-        utc: OffsetDateTime,
-    ) -> Self {
-        Self {
+        let budget = Self {
             allowance: Duration::from_secs(seconds),
-            window: end.map(|end| Window {
+            window: None,
+        };
+        if seconds == 0 && end.is_none() {
+            return budget;
+        }
+
+        let mut context = PrefetchContext {
+            budget,
+            #[cfg(test)]
+            hooks: test_support::current(),
+        };
+        // A wide bracket can charge time before the UTC sample twice. Retry
+        // twice at most, always using the leading instant of the chosen pair.
+        let mut earlier = [None; 2];
+        let mut rejected = 0;
+        loop {
+            let origin = context.now();
+            let utc = context.utc();
+            let Some(end) = end else {
+                return context.budget;
+            };
+            let trailing = context.now();
+            let mut initial = utc_left(end, utc);
+            if trailing.duration_since(origin) > Duration::from_millis(1)
+                && rejected < earlier.len()
+            {
+                earlier[rejected] = Some((trailing, initial));
+                rejected += 1;
+                continue;
+            }
+
+            // Even a rejected sample bounds the window on rollback. Only
+            // elapsed time after its trailing instant is certain.
+            for (at, left) in earlier.into_iter().flatten() {
+                initial = initial.min(left.saturating_sub(origin.duration_since(at)));
+            }
+            #[cfg(test)]
+            if let Some(hooks) = &context.hooks {
+                hooks.invocation(origin, utc, end);
+            }
+            context.budget.window = Some(Window {
                 end,
                 origin,
-                initial: utc_left(end, utc),
-            }),
+                initial,
+            });
+            return context.budget;
         }
     }
 }
@@ -306,6 +333,12 @@ impl Drop for PayloadFile {
 
 const SOURCE_DROP_ERRNOS: [i32; 12] = [4, 5, 11, 100, 101, 103, 104, 107, 110, 112, 113, 116];
 
+fn source_drop_errno(error: &io::Error) -> Option<i32> {
+    error
+        .raw_os_error()
+        .filter(|n| SOURCE_DROP_ERRNOS.contains(n))
+}
+
 #[derive(serde::Serialize, Debug)]
 pub(super) struct SourceWait {
     member_index: usize,
@@ -326,7 +359,9 @@ impl PrefetchContext {
     fn now(&self) -> Instant {
         #[cfg(test)]
         if let Some(hooks) = &self.hooks {
-            return hooks.origin + hooks.state.lock().unwrap().elapsed;
+            let mut s = hooks.state.lock().unwrap();
+            s.rfu_reads.0 += 1;
+            return hooks.origin + s.elapsed;
         }
         Instant::now()
     }
@@ -334,16 +369,24 @@ impl PrefetchContext {
     fn utc(&self) -> OffsetDateTime {
         #[cfg(test)]
         if let Some(hooks) = &self.hooks {
-            return hooks.state.lock().unwrap().utc();
+            let mut s = hooks.state.lock().unwrap();
+            s.rfu_reads.1 += 1;
+            if s.invocation.is_none() {
+                if let Some((elapsed, shift)) = s.rfu_entry.pop_front() {
+                    s.elapsed += elapsed;
+                    s.utc_shift += shift;
+                }
+            }
+            return s.utc();
         }
         OffsetDateTime::now_utc()
     }
 
-    fn left(&self, episode: &Episode, now: Instant) -> Duration {
+    fn left(&self, start: Instant, now: Instant) -> Duration {
         let allowance = self
             .budget
             .allowance
-            .saturating_sub(now.duration_since(episode.start));
+            .saturating_sub(now.duration_since(start));
         let Some(window) = &self.budget.window else {
             return allowance;
         };
@@ -361,7 +404,7 @@ impl PrefetchContext {
             return Ok(Duration::ZERO);
         };
         let now = self.now();
-        if self.left(wait, now).is_zero() {
+        if self.left(wait.start, now).is_zero() {
             return Err(Failure {
                 event: episode.take().unwrap().saved,
                 retry: None,
@@ -379,16 +422,30 @@ impl PrefetchContext {
     }
 
     // Only payload open, descriptor stat and read can start or extend an episode.
-    fn failure(&self, error: io::Error, operation: Option<(&str, &std::path::Path)>) -> Failure {
-        let at = self.now();
-        let errno = error
-            .raw_os_error()
-            .filter(|n| SOURCE_DROP_ERRNOS.contains(n));
+    fn failure(
+        &self,
+        error: io::Error,
+        operation: Option<(&str, &std::path::Path)>,
+        episode: Option<&Episode>,
+    ) -> Failure {
+        let retry = source_drop_errno(&error).and_then(|errno| {
+            if self.budget.allowance.is_zero() {
+                return None;
+            }
+            let at = self.now();
+            // Latch exhaustion before formatting or closing the descriptor.
+            // UTC can roll back before backoff gets another look.
+            let start = episode.map_or(at, |wait| wait.start);
+            if self.left(start, at).is_zero() {
+                return None;
+            }
+            Some((at, errno))
+        });
         let diagnostic =
             operation.map(|(op, path)| format!("{op} input {}: {error}", path.display()));
         Failure {
             event: Event::Error(error, diagnostic),
-            retry: errno.map(|n| (at, n)),
+            retry,
         }
     }
 
@@ -402,7 +459,7 @@ impl PrefetchContext {
                 return false;
             }
             let now = self.now();
-            let left = self.left(episode, now);
+            let left = self.left(episode.start, now);
             if left.is_zero() {
                 return false;
             }
@@ -447,9 +504,10 @@ fn open_payload(
     if let Some(h) = &context.hooks {
         h.before_open(member);
         h.operation(test_support::Op::Open, member, offset)
-            .map_err(|e| context.failure(e, Some(("open", path))))?;
+            .map_err(|e| context.failure(e, Some(("open", path)), episode.as_ref()))?;
     }
-    let file = File::open(path).map_err(|e| context.failure(e, Some(("open", path))))?;
+    let file =
+        File::open(path).map_err(|e| context.failure(e, Some(("open", path)), episode.as_ref()))?;
     #[cfg(test)]
     if let Some(h) = &context.hooks {
         h.file_opened();
@@ -463,12 +521,12 @@ fn open_payload(
     #[cfg(test)]
     if let Some(h) = &context.hooks {
         h.operation(test_support::Op::Stat, member, offset)
-            .map_err(|e| context.failure(e, Some(("stat", path))))?;
+            .map_err(|e| context.failure(e, Some(("stat", path)), episode.as_ref()))?;
     }
     let metadata = file
         .file
         .metadata()
-        .map_err(|e| context.failure(e, Some(("stat", path))))?;
+        .map_err(|e| context.failure(e, Some(("stat", path)), episode.as_ref()))?;
     context.check(episode)?;
     let changed = |field: &str| {
         Failure::invalid(format!(
@@ -606,7 +664,9 @@ fn produce(
                     }
                     let count = match read {
                         Ok(count) => count,
-                        Err(error) => break 'payload context.failure(error, None),
+                        Err(error) => {
+                            break 'payload context.failure(error, None, episode.as_ref())
+                        }
                     };
                     let elapsed = match context.check(&mut episode) {
                         Ok(elapsed) => elapsed,
@@ -679,7 +739,10 @@ fn produce(
             } else {
                 failure.event
             };
-            if (recovering || failure.retry.is_some()) && cancelled.load(Ordering::Acquire) {
+            // An eligible first error can already have exhausted the window.
+            let eligible =
+                matches!(&event, Event::Error(error, _) if source_drop_errno(error).is_some());
+            if (recovering || eligible) && cancelled.load(Ordering::Acquire) {
                 return;
             }
             send(&sender, Packet { member, event }, &context);
@@ -786,6 +849,12 @@ pub(super) mod test_support {
         pub(crate) ranges: Vec<(usize, u64, u64)>,
         pub(crate) elapsed: Duration,
         pub(crate) utc_shift: time::Duration,
+        // Monotonic and UTC read counts, also captured at pair acceptance.
+        pub(crate) rfu_reads: (usize, usize),
+        pub(crate) rfu_entry_reads: (usize, usize),
+        // Advance elapsed time and adjust UTC relative to it before each entry UTC read.
+        pub(crate) rfu_entry: std::collections::VecDeque<(Duration, time::Duration)>,
+        pub(crate) rfu_close: Option<(usize, Duration, time::Duration)>,
         pub(crate) invocation: Option<(Duration, OffsetDateTime, Option<OffsetDateTime>)>,
         pub(crate) sleeps: Vec<Duration>,
         pub(crate) oversleep: Duration,
@@ -845,11 +914,10 @@ pub(super) mod test_support {
             })
         }
 
-        pub(super) fn invocation(&self, end: Option<OffsetDateTime>) -> (Instant, OffsetDateTime) {
+        pub(super) fn invocation(&self, origin: Instant, utc: OffsetDateTime, end: OffsetDateTime) {
             let mut s = self.state.lock().unwrap();
-            let utc = s.utc();
-            s.invocation = Some((s.elapsed, utc, end));
-            (self.origin + s.elapsed, utc)
+            s.rfu_entry_reads = s.rfu_reads;
+            s.invocation = Some((origin.duration_since(self.origin), utc, Some(end)));
         }
 
         pub(crate) fn set_before_open(&self, action: impl FnOnce() + Send + 'static) {
@@ -857,7 +925,14 @@ pub(super) mod test_support {
         }
 
         pub(crate) fn script(steps: impl IntoIterator<Item = Step>) -> Arc<Self> {
-            let hooks = Self::new(7, Behavior::Count);
+            Self::rfu_script(7, steps)
+        }
+
+        pub(crate) fn rfu_script(
+            member: usize,
+            steps: impl IntoIterator<Item = Step>,
+        ) -> Arc<Self> {
+            let hooks = Self::new(member, Behavior::Count);
             hooks.state.lock().unwrap().script = steps.into_iter().collect();
             hooks
         }
@@ -982,6 +1057,13 @@ pub(super) mod test_support {
             let mut s = self.state.lock().unwrap();
             s.open -= 1;
             s.closes += 1;
+            if let Some((close, elapsed, shift)) = s.rfu_close {
+                if s.closes == close {
+                    s.elapsed += elapsed;
+                    s.utc_shift += shift;
+                    s.rfu_close = None;
+                }
+            }
         }
         pub(super) fn buffer_opened(&self) {
             let mut s = self.state.lock().unwrap();
@@ -1130,6 +1212,12 @@ pub(super) mod test_support {
             *active.borrow_mut() = Some(hooks.clone());
         });
         let _reset = Reset;
+        {
+            let mut s = hooks.state.lock().unwrap();
+            s.rfu_reads = (0, 0);
+            s.rfu_entry_reads = (0, 0);
+            s.invocation = None;
+        }
         body()
     }
 

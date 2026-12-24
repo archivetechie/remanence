@@ -3031,6 +3031,7 @@ enum RemArchiveCommand {
     Reseal(ArchiveResealArgs),
 
     /// Build a portable REM-OBJECT object file from local inputs.
+    #[command(after_help = MAPPED_RECOVERY_HELP)]
     Build(RemArchiveBuildArgs),
 
     /// Inspect a portable REM-OBJECT object file.
@@ -3086,9 +3087,25 @@ fn parse_source_wait_secs(value: &str) -> Result<u64, String> {
 }
 
 fn parse_source_wait_until(value: &str) -> Result<OffsetDateTime, String> {
+    if !matches!(value.as_bytes().get(10).copied(), Some(b'T' | b't')) {
+        return Err(
+            "expected RFC3339 with an explicit offset: separate date and time with T or t".into(),
+        );
+    }
     OffsetDateTime::parse(value, &Rfc3339)
         .map_err(|error| format!("expected RFC3339 with an explicit offset: {error}"))
 }
+
+const MAPPED_RECOVERY_HELP: &str = "Mapped source recovery
+  Use --source-wait-secs alone or add --source-wait-until.
+  Blocking calls can overrun. Healthy reads continue.
+
+  Each retry reopens the planned path and checks file type, size and
+  modification time. The inode may change. Successful builds report
+  each recovery in source_waits.
+
+  The writer checks the delivered bytes only against the catalogue SHA-256.
+  The path and attributes may have changed.";
 
 /// Arguments for `rem archive build`.
 #[derive(Args, Debug)]
@@ -3125,10 +3142,8 @@ struct RemArchiveBuildArgs {
     )]
     source_wait_secs: u64,
 
-    /// Limit recovery to before T (RFC3339 with explicit offset, including Z).
-    /// Requires --map and positive --source-wait-secs. Blocking calls can overrun.
-    /// Healthy reads continue. SHA-256 verifies the delivered bytes only.
-    /// The path and attributes may have changed.
+    /// Limit recovery to before T (RFC3339 with T or t and an explicit offset, including Z).
+    /// Requires --map and positive --source-wait-secs.
     #[arg(long, value_name = "T", requires = "map", value_parser = parse_source_wait_until)]
     source_wait_until: Option<OffsetDateTime>,
 
@@ -3717,6 +3732,7 @@ enum ArchiveCommand {
     Reseal(ArchiveResealArgs),
 
     /// Build a portable REM-OBJECT object file from local inputs.
+    #[command(after_help = MAPPED_RECOVERY_HELP)]
     Build(ArchiveBuildArgs),
 
     /// Inspect a portable REM-OBJECT object file.
@@ -3866,10 +3882,8 @@ struct ArchiveBuildArgs {
     )]
     source_wait_secs: u64,
 
-    /// Limit recovery to before T (RFC3339 with explicit offset, including Z).
-    /// Requires --map and positive --source-wait-secs. Blocking calls can overrun.
-    /// Healthy reads continue. SHA-256 verifies the delivered bytes only.
-    /// The path and attributes may have changed.
+    /// Limit recovery to before T (RFC3339 with T or t and an explicit offset, including Z).
+    /// Requires --map and positive --source-wait-secs.
     #[arg(long, value_name = "T", requires = "map", value_parser = parse_source_wait_until)]
     source_wait_until: Option<OffsetDateTime>,
 
@@ -28421,6 +28435,230 @@ tape_catalog_dir = "{0}/cache/tapes"
         }
 
         #[test]
+        fn rfu_failure() {
+            for op in [Read, Stat] {
+                let f = small();
+                let h = Hooks::script([
+                    (Read, 0, 0, Fail(112)),
+                    (op, 0, 0, Timed(1000, 9000, Box::new(Fail(5)))),
+                ]);
+                // Failure at mono 2 / UTC 10, cleanup at mono 3 / UTC 3.
+                let second = Duration::from_secs(1);
+                h.state.lock().unwrap().rfu_close = Some((2, second, time::Duration::seconds(-8)));
+                let err = invoke_until(&f, &h, false, Some(60), Some(END)).unwrap_err();
+                if op == Read {
+                    assert_eq!(err, io_error(0, raw(5)));
+                } else {
+                    assert_eq!(
+                        err,
+                        format!("stat input {}: {}", path(&f, 0).display(), raw(5))
+                    );
+                }
+                let s = h.state.lock().unwrap();
+                assert_eq!(s.closes, 2);
+                assert!(s.rfu_close.is_none());
+                assert_eq!((s.elapsed, s.utc_shift), (second * 3, time::Duration::ZERO));
+                assert_eq!(s.sleeps, [second]);
+                assert!(s.script.is_empty());
+                assert_eq!(s.trace.last(), Some(&(op, 0, 0, 1000)));
+                assert!(s.ranges.is_empty());
+            }
+        }
+
+        #[test]
+        fn rfu_pair() {
+            let epoch = OffsetDateTime::UNIX_EPOCH;
+            let second = Duration::from_secs(1);
+            let end = Some(epoch + second * 10);
+            let f = small();
+            let h = Hooks::script([
+                (Read, 0, 0, Fail(112)),
+                (Read, 0, 0, Timed(2000, 2000, Box::new(Pass))),
+            ]);
+            h.state
+                .lock()
+                .unwrap()
+                .rfu_entry
+                .push_back((second * 4, time::Duration::ZERO));
+            let report = invoke_until(&f, &h, false, Some(60), Some(END)).unwrap();
+            verify(&f, &h, &report, &[record(0, 0, 112, 3.)], None);
+            {
+                let s = h.state.lock().unwrap();
+                assert_eq!(s.elapsed, second * 7);
+                assert_eq!(s.invocation, Some((second * 4, epoch + second * 4, end)));
+                assert_eq!(s.rfu_entry_reads, (4, 2));
+            }
+
+            let limit = Duration::from_millis(1);
+            let wide = limit + Duration::from_nanos(1);
+            for (spans, origin) in [
+                (vec![limit], Duration::ZERO),
+                (vec![wide, Duration::ZERO], wide),
+                (vec![wide; 3], wide * 2),
+            ] {
+                let f = small();
+                let h = Hooks::script([]);
+                let pairs = spans.len();
+                let elapsed = spans.iter().copied().sum::<Duration>();
+                h.state.lock().unwrap().rfu_entry = spans
+                    .into_iter()
+                    .map(|span| (span, time::Duration::ZERO))
+                    .collect();
+                let report = invoke_until(&f, &h, false, Some(60), Some(END)).unwrap();
+                verify(&f, &h, &report, &[], None);
+                let s = h.state.lock().unwrap();
+                assert_eq!(s.rfu_entry_reads, (2 * pairs, pairs));
+                assert_eq!(s.invocation, Some((origin, epoch + elapsed, end)));
+            }
+
+            // Rollback cannot revive an expired sample or refund the two
+            // seconds between the first trailing instant and the third pair.
+            for (shift, delay, sleeps) in
+                [(8, Duration::ZERO, vec![]), (5, second * 2, vec![second])]
+            {
+                let f = small();
+                let h = Hooks::script([(Read, 0, 0, Fail(112))]);
+                h.state.lock().unwrap().rfu_entry = [
+                    (second * 2, time::Duration::seconds(shift)),
+                    (delay, time::Duration::seconds(-shift)),
+                ]
+                .into();
+                let err = invoke_until(&f, &h, false, Some(60), Some(END)).unwrap_err();
+                assert_eq!(err, io_error(0, raw(112)));
+                let s = h.state.lock().unwrap();
+                let accepted = second * 2 + delay;
+                assert_eq!(s.invocation, Some((accepted, epoch + accepted, end)));
+                assert_eq!(
+                    s.rfu_entry_reads,
+                    if delay.is_zero() { (4, 2) } else { (6, 3) }
+                );
+                assert_eq!(s.sleeps, sleeps);
+                assert!(s.script.is_empty() && s.ranges.is_empty());
+                assert_eq!(
+                    s.trace.last(),
+                    Some(&(Read, 0, 0, accepted.as_millis() as u64))
+                );
+            }
+        }
+
+        #[test]
+        fn rfu_off() {
+            for debug in [false, true] {
+                for wait in [None, Some(0)] {
+                    let f = small();
+                    let h = Hooks::script([]);
+                    let report = invoke(&f, &h, debug, wait).unwrap();
+                    verify(&f, &h, &report, &[], None);
+                    assert_eq!(h.state.lock().unwrap().rfu_reads, (0, 0));
+
+                    let f = small();
+                    let h = Hooks::script([(Read, 0, 0, Fail(112))]);
+                    let err = invoke(&f, &h, debug, wait).unwrap_err();
+                    assert_eq!(err, io_error(0, raw(112)));
+                    let s = h.state.lock().unwrap();
+                    assert_eq!(s.rfu_reads, (0, 0));
+                    assert!(s.script.is_empty() && s.sleeps.is_empty() && s.ranges.is_empty());
+                    assert_eq!(s.trace.last(), Some(&(Read, 0, 0, 0)));
+                    assert_eq!(s.opens, 1);
+                }
+                let f = small();
+                let h = Hooks::script([(Read, 0, 0, Fail(112))]);
+                let report = invoke_until(&f, &h, debug, Some(60), Some(END)).unwrap();
+                verify(&f, &h, &report, &[record(0, 0, 112, 1.)], None);
+                let (mono, utc) = h.state.lock().unwrap().rfu_reads;
+                assert!(mono > 0 && utc > 0);
+            }
+        }
+
+        #[test]
+        fn rfu_separator() {
+            let f = small();
+            for debug in [false, true] {
+                for wait in [None, Some(60)] {
+                    for bad in ["2030-01-01X00:00:00Z", "2030-01-01 00:00:00Z"] {
+                        let args = until(argv(&f, debug, wait), bad);
+                        let error = parse(debug, &args).unwrap_err();
+                        assert_eq!(error.exit_code(), 2);
+                        assert!(error
+                            .to_string()
+                            .contains("expected RFC3339 with an explicit offset:"));
+                    }
+                }
+                for separator in ['T', 't'] {
+                    for offset in ["Z", "+05:30", "-04:00"] {
+                        let end = format!("2030-01-01{separator}00:00:00{offset}");
+                        parse(debug, &until(argv(&f, debug, Some(60)), &end)).unwrap();
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn rfu_help() {
+            let f = small();
+            let heading = "Mapped source recovery";
+            let footer = |debug| {
+                let mut args = argv(&f, debug, None)[..3].to_vec();
+                args.push("--help".into());
+                let text = parse(debug, &args).unwrap_err().to_string();
+                assert!(text.contains(heading), "{text}");
+                assert_eq!(text.matches(heading).count(), 1);
+                let (options, note) = text.split_once(heading).unwrap();
+                for flag in [
+                    "--source-wait-secs <N>",
+                    "--source-wait-until <T>",
+                    "--help",
+                ] {
+                    assert!(options.contains(flag), "{text}");
+                }
+                let normalized = note.split_whitespace().collect::<Vec<_>>().join(" ");
+                let options = options.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(options.contains("Expected SHA-256 of the source-map TSV"));
+                for sentence in [
+                    "Use --source-wait-secs alone or add --source-wait-until.",
+                    "Blocking calls can overrun.",
+                    "Healthy reads continue.",
+                    "Each retry reopens the planned path and checks file type, size and modification time.",
+                    "The inode may change.",
+                    "Successful builds report each recovery in source_waits.",
+                    "The writer checks the delivered bytes only against the catalogue SHA-256.",
+                    "The path and attributes may have changed.",
+                ] {
+                    assert_eq!(normalized.matches(sentence).count(), 1, "{text}");
+                    assert!(!options.contains(sentence), "{text}");
+                }
+                note.to_owned()
+            };
+            assert_eq!(footer(false), footer(true));
+
+            let build = include_str!("../../../docs/reference-cli.md")
+                .split_once("### rem archive build\n")
+                .unwrap()
+                .1
+                .split_once("- `--out <PATH>`")
+                .unwrap()
+                .0;
+            let (options, common) = build
+                .split_once("\n\n**Mapped source recovery**\n\n")
+                .unwrap();
+            assert!(options.contains("The deadline has nanosecond precision and ignores fractional digits after the ninth."));
+            assert!(options.contains("`T` or `t`"));
+            assert!(common.lines().all(|line| !line.starts_with(' ')));
+            let common = common.split_whitespace().collect::<Vec<_>>().join(" ");
+            for term in [
+                "Blocking calls can overrun",
+                "Healthy reads",
+                "Each retry reopens",
+                "inode may change",
+                "pathname snapshot",
+                "source_waits",
+            ] {
+                assert!(common.contains(term), "{common}");
+                assert!(!options.contains(term));
+            }
+        }
+
+        #[test]
         fn window_parsers() {
             let f = small();
             let public = parse(false, &until(argv(&f, false, Some(12)), END));
@@ -28607,25 +28845,29 @@ tape_catalog_dir = "{0}/cache/tapes"
             ] {
                 for extra in [0, 125] {
                     let f = small();
-                    let h = Hooks::script([
-                        (Read, 0, 0, Fail(112)),
-                        (
-                            op,
-                            0,
-                            0,
-                            Timed(mono + extra, utc + extra as i64, Box::new(result())),
-                        ),
-                    ]);
+                    let h = Hooks::rfu_script(
+                        0,
+                        [
+                            (Read, 0, 0, Fail(112)),
+                            (
+                                op,
+                                0,
+                                0,
+                                Timed(mono + extra, utc + extra as i64, Box::new(result())),
+                            ),
+                        ],
+                    );
                     let p = path(&f, 0);
                     h.on_edit(move || fs::write(p, b"x").unwrap());
-                    let err = invoke_until(&f, &h, false, Some(n), end).unwrap_err();
-                    assert_eq!(err, io_error(0, raw(expected)));
+                    let result = invoke_until(&f, &h, false, Some(n), end);
                     let s = h.state.lock().unwrap();
+                    assert_eq!((s.enqueues, s.delivered), (0, 0));
+                    let err = result.unwrap_err();
+                    assert_eq!(err, io_error(0, raw(expected)));
                     assert!(s.script.is_empty());
                     assert_eq!(s.trace.last(), Some(&(op, 0, 0, 1000)));
                     assert_eq!(s.sleeps, [Duration::from_secs(1)]);
                     assert!(s.ranges.is_empty());
-                    assert_eq!((s.enqueues, s.delivered), (0, 0));
                 }
             }
         }

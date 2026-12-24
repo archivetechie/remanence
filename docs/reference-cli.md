@@ -2469,34 +2469,44 @@ rem archive build [OPTIONS]
   by a trusted planner instead of `--inputs`.
 - `--source-wait-secs <N>` requires `--map`. Give a nonnegative decimal number of
   seconds shared across all members in this build. The default of 0 disables waiting.
-  For transient errors opening, checking or reading a payload, the build waits
-  1, 2, 4 and then 5 seconds between attempts, up to the remaining allowance.
-  Recovery time counts from the first transient failure through the next positive
-  read. Planning, extended attributes and output do not spend this allowance.
-- `--source-wait-until <T>` adds an absolute recovery deadline. Use RFC3339 with
-  an explicit offset such as `Z` or `+05:30`. A missing offset, malformed or repeated
-  end, or use without `--map` is a usage error (exit 2). With a map, omitting
-  `--source-wait-secs` or setting it to zero with an end fails the build (exit 1).
   Without an end, only the seconds allowance limits recovery.
-  The build uses the least of the unspent allowance, time left by the UTC clock
-  and time left at invocation minus monotonic elapsed time, including planning
-  and healthy reads. Moving the clock back cannot extend the original window.
-  Recovery must finish strictly before time runs out, so 1 second permits no
-  retry. Blocking calls can overrun. Late successes are discarded and exhaustion
-  reports the last transient error without publishing the object. Healthy reads
-  and tape writes can continue past the end.
+- `--source-wait-until <T>` adds an absolute recovery deadline. Use RFC3339 with
+  `T` or `t` between the date and time and an explicit offset such as `Z` or `+05:30`.
+  The deadline has nanosecond precision and ignores fractional digits after the ninth.
+  A missing offset, malformed or repeated end, or use without `--map` is a usage
+  error (exit 2). With a map, omitting `--source-wait-secs` or setting it to zero
+  with an end fails the build (exit 1).
+  With an end, the build uses the least of the unspent allowance, time left by
+  the UTC clock and time left at invocation minus monotonic elapsed time,
+  including planning and healthy reads. Moving the clock back cannot extend
+  the original window.
 
-  Each retry reopens the planned path and checks for a regular file. Before
-  the first successful descriptor check, it verifies the planned size and
-  starts at zero. Thereafter size and nanosecond modification time must match
-  that first check. The inode may change. Reading resumes after all bytes
-  already queued or delivered. The writer verifies the entire delivered payload
-  against the map's SHA-256. This proves neither a pathname snapshot nor
-  attribute freshness. A new invocation starts from the beginning.
-  After recovery, the success report includes a `source_waits` array with one entry
-  per outage. Each gives the zero-based `member_index`, byte `offset`, last eligible
-  `errno`, elapsed `seconds` including fractions and `outcome` of `"resumed"`.
-  The report omits this array when the build never waited.
+**Mapped source recovery**
+
+Use `--source-wait-secs` alone or add `--source-wait-until`. For transient errors
+opening, checking or reading a payload, the build waits 1, 2, 4 and then 5 seconds
+between attempts, up to the remaining recovery time. Recovery time counts from
+the first transient failure through the next positive read. Planning, extended
+attributes and output do not spend the seconds allowance.
+
+Recovery must finish strictly before time runs out, so 1 second permits no
+retry. Blocking calls can overrun. The build discards late successes and reports
+the last transient error on exhaustion without publishing the object. Healthy reads
+and tape writes can continue past the end.
+
+Each retry reopens the planned path and checks for a regular file. Before
+the first successful descriptor check, it verifies the planned size and
+starts at zero. Thereafter size and nanosecond modification time must match
+that first check. The inode may change. Reading resumes after all bytes
+already queued or delivered. The writer verifies the entire delivered payload
+against the map's SHA-256. This proves neither a pathname snapshot nor
+attribute freshness. A new invocation starts from the beginning.
+
+After recovery, the success report includes a `source_waits` array with one entry
+per outage. Each gives the zero-based `member_index`, byte `offset`, last eligible
+`errno`, elapsed `seconds` including fractions and `outcome` of `"resumed"`.
+The report omits this array when the build never waited.
+
 - `--out <PATH>` is the output object file.
 - `--recipient <REMR>`, repeated 2 to 8 times with distinct, nonzero epochs in ascending
   slot order, writes the encrypted envelope. Without it the output is the plaintext
