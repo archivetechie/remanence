@@ -535,6 +535,7 @@ async fn local_close_prefix(client: &Client, fixture: &Harness, session: &pb::Wr
         })
         .await
         .unwrap();
+    local_wait_released(client, session).await;
     let authority = remanence_state::TapeAuthority::open(
         fixture.config.journal.dir.join("tapes"),
         UUID,
