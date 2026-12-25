@@ -2706,7 +2706,29 @@ fn supersede_replayed_id_consent_pty_library() {
                 .unwrap()
                 .block_on(replay.library(pair, both));
             let cfg = remanence_state::load_config(config(&replay.fixture.root)).unwrap();
-            drop(remanence_state::StateLockGuard::acquire(cfg.daemon.state_dir).unwrap());
+            retake_state_lock(&cfg.daemon.state_dir);
+        }
+    }
+}
+
+/// Take the state lock again after the daemon's runtime is dropped. Its actor threads
+/// release their runtime owners asynchronously, so wait for them within a bound.
+fn retake_state_lock(state_dir: &std::path::Path) {
+    let start = std::time::Instant::now();
+    let deadline = start + std::time::Duration::from_secs(10);
+    loop {
+        match remanence_state::StateLockGuard::acquire(state_dir) {
+            Ok(lock) => {
+                drop(lock);
+                return;
+            }
+            Err(error) if error.is_state_lock_held() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => panic!(
+                "state root still locked {:?} after the daemon was dropped: {error:?}",
+                start.elapsed()
+            ),
         }
     }
 }
